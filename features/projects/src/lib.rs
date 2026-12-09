@@ -475,6 +475,14 @@ pub fn open_project_dialog(host: &mut dyn ProjectsHost, tx: &mut Tx) {
         if h.active_server() != target {
             h.switch_server(&target);
         }
+        // When the user picks/creates a folder while already on a New Session draft tab,
+        // register the folder without eagerly spawning a second empty session tab — matching
+        // `pick_remote_project_folder` so the current draft updates in place.
+        if matches!(h.current_route(), opencode_kit::servers::Route::Draft(_)) {
+            open_project_dir(h, &dir, false, tx);
+            h.open_draft_in(&target, &dir, tx);
+            return;
+        }
         open_project_dir(h, &dir, true, tx);
     });
     let on_cancel: Option<remote_picker::OnCancel> = restore_composer.then(|| {
