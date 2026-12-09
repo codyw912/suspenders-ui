@@ -346,9 +346,9 @@ fn probe_initial() -> Option<HttpBase> {
     let file = registration_file(reuse, isolated, None)?;
     let required = if reuse || isolated { None } else { cli::bundled_probe_version() };
     let endpoint = service::discover(&file, required.as_deref())?;
-    let password = endpoint.password.filter(|p| !p.is_empty())?;
+    let password = endpoint.password.filter(|p| !p.is_empty());
     let origin = service::normalize_origin(&endpoint.url)?;
-    Some(HttpBase { url: origin, password: Some(password) })
+    Some(HttpBase { url: origin, password })
 }
 
 fn server_flags() -> (bool, bool) {
@@ -380,12 +380,12 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
         if let Some(custom) = var("OPENCODE_DESKTOP_REUSE_SERVICE_FILE").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(custom));
         }
-        return service::state_dir_with(var).map(|d| d.join("opencode").join("service.json"));
+        return service::state_dir_with(var).map(|d| d.join("suspenders").join("service.json"));
     }
     let state = if isolated { crate::dirs::data()? } else { service::state_dir_with(var)? };
     let local = var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|v| v == "local");
     let name = if local { "service-local.json" } else { "service.json" };
-    Some(state.join("opencode").join(name))
+    Some(state.join("suspenders").join(name))
 }
 
 /// BackgroundService.ensure (packages/desktop/src/main/service/background-service.ts:52-156).
@@ -403,16 +403,8 @@ fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, 
     };
 
     let mut command = resolved.command.clone();
-    command.push("serve".into());
-    command.push("--service".into());
-    if isolated {
-        // 0x0c0c = 3084 (background-service.ts:67): fixed port prevents two isolated servers
-        // from booting against the same database.
-        command.push("--hostname".into());
-        command.push("0.0.0.0".into());
-        command.push("--port".into());
-        command.push(0x0c0c_u16.to_string());
-    }
+    command.push("--bind".into());
+    command.push(if isolated { "127.0.0.1:7701".into() } else { "127.0.0.1:7700".into() });
 
     let run = |req_version: Option<&str>| {
         service::ensure(
@@ -440,10 +432,7 @@ fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, 
         Err(err) => return Err(err),
     };
 
-    let password = endpoint
-        .password
-        .filter(|p| !p.is_empty())
-        .ok_or_else(|| "V2 CLI background service did not provide authentication".to_owned())?;
+    let password = endpoint.password.filter(|p| !p.is_empty());
     let origin = service::normalize_origin(&endpoint.url)
         .ok_or_else(|| format!("Invalid background service URL: {}", endpoint.url))?;
 
@@ -458,5 +447,5 @@ fn ensure_service(mode: ConnectMode, disposed: &AtomicBool) -> Result<HttpBase, 
             .spawn(move || cli::clean_stages(&staged, &keep));
     }
 
-    Ok(HttpBase { url: origin, password: Some(password) })
+    Ok(HttpBase { url: origin, password })
 }

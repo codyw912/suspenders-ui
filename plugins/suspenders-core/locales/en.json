@@ -1,0 +1,18 @@
+{
+  "title": "Hands & Durability",
+  "command.setup": "Suspenders: Hands & Durability Setup",
+  "command.checkpoint": "Suspenders: Create Checkpoint",
+  "pill.local": "Local Hand",
+  "pill.degraded": "Durability degraded",
+  "popover.title": "Suspenders Compute & Durability",
+  "popover.checkpoint": "Create Checkpoint",
+  "popover.setup": "Setup...",
+  "popover.refresh": "Refresh",
+  "dialog.title": "Hands & Durability Setup",
+  "dialog.save": "Save Durability Settings",
+  "dialog.close": "Close",
+  "toast.checkpoint.ok": "Checkpoint created",
+  "toast.checkpoint.err": "Checkpoint failed",
+  "toast.setup.ok": "Durability settings saved",
+  "toast.setup.err": "Could not save durability settings"
+}

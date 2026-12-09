@@ -58,9 +58,9 @@ fn candidate_paths(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let local = var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|c| c == "local");
     let registration = if local { "service-local.json" } else { "service.json" };
     [
-        xdg("XDG_STATE_HOME", &[".local", "state"]).map(|d| d.join("opencode").join(registration)),
-        set("OPENCODE_CONFIG_DIR").map(|d| d.join("service.json")),
-        xdg("XDG_CONFIG_HOME", &[".config"]).map(|d| d.join("opencode").join("service.json")),
+        xdg("XDG_STATE_HOME", &[".local", "state"]).map(|d| d.join("suspenders").join(registration)),
+        set("SUSPENDERS_CONFIG_DIR").map(|d| d.join("service.json")),
+        xdg("XDG_CONFIG_HOME", &[".config"]).map(|d| d.join("suspenders").join("service.json")),
     ]
     .into_iter()
     .flatten()

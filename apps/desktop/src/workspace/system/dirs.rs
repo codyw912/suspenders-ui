@@ -30,8 +30,8 @@ use rune::dirs::AppDirs;
 
 use crate::App;
 
-const APP_ID: &str = "rune-opencode";
-const DEBUG_APP_ID: &str = "rune-opencode.debug";
+const APP_ID: &str = "suspenders-desktop";
+const DEBUG_APP_ID: &str = "suspenders-desktop.debug";
 
 /// The app's folders, for code that removes them (`install`).
 pub(crate) fn app() -> Option<&'static AppDirs> {
@@ -90,7 +90,7 @@ pub fn cache() -> Option<PathBuf> {
 /// macOS keeps the folder it always had.
 pub fn logs() -> Option<PathBuf> {
     let app = app()?;
-    Some(if cfg!(target_os = "macos") { app.sibling("opencode-rune").logs().to_owned() } else { app.logs().to_owned() })
+    Some(if cfg!(target_os = "macos") { app.sibling("suspenders-desktop").logs().to_owned() } else { app.logs().to_owned() })
 }
 
 /// The motion log (`motion.jsonl`).

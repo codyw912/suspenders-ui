@@ -156,15 +156,15 @@ fn packaged() -> bool {
 }
 
 fn executable_name() -> &'static str {
-    if cfg!(windows) { "opencode-cli.exe" } else { "opencode-cli" }
+    if cfg!(windows) { "suspendersd.exe" } else { "suspendersd" }
 }
 
 fn dev_executable_name() -> &'static str {
-    if cfg!(windows) { "opencode-cli-dev.exe" } else { "opencode-cli-dev" }
+    if cfg!(windows) { "suspendersd.exe" } else { "suspendersd" }
 }
 
 fn cli_binary_name() -> &'static str {
-    if cfg!(windows) { "opencode.exe" } else { "opencode" }
+    if cfg!(windows) { "suspendersd.exe" } else { "suspendersd" }
 }
 
 fn current_arch() -> &'static str {
@@ -297,7 +297,7 @@ fn resolve_uncached(env: &BTreeMap<String, String>, isolated: bool) -> Result<Re
         return Ok(ResolvedCli { version: None, command, staged_binary: None, bundled: false });
     }
 
-    Err("OpenCode CLI executable not found. Install OpenCode or run opencode serve --service.".into())
+    Err("suspendersd executable not found. Install suspenders or start suspendersd manually.".into())
 }
 
 fn find_bundled_cli(isolated: bool) -> Option<PathBuf> {

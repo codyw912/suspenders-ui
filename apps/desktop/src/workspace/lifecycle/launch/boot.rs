@@ -152,12 +152,7 @@ pub fn unwind_check_if_asked() {
 }
 /// Window title (`"OpenCode (Rune)"` on `main`, `"OpenCode (Rune) · <branch>"` on PR builds).
 pub fn window_title() -> &'static str {
-    // Stable and beta builds name themselves after their channel (`win_install::default_name`).
-    #[cfg(not(target_arch = "wasm32"))]
-    let fallback = win_install::default_name(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"));
-    #[cfg(target_arch = "wasm32")]
-    let fallback = "OpenCode (Rune)";
-    option_env!("OPENCODE_RUNE_WINDOW_TITLE").unwrap_or(fallback)
+    option_env!("OPENCODE_RUNE_WINDOW_TITLE").unwrap_or("Suspenders")
 }
 
 /// The build's identity: its name, its app id (the Windows AppUserModelID, the uninstall
@@ -217,7 +212,7 @@ pub fn apply_app_icon() {
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 pub fn apply_app_icon() {
     #[cfg(target_os = "linux")]
-    rune::set_app_id("opencode-rune");
+    rune::set_app_id("suspenders-desktop");
     #[cfg(all(target_os = "macos", not(bundle_assets)))]
     {
         let bundled = std::env::current_exe()
