@@ -9,14 +9,13 @@
 //! first read. A loaded message that was still running when its events were missed is read
 //! again by itself.
 
-use opencode_kit::client::Request;
 use opencode_kit::model::{CompactionStatus, Message, Part, ToolStatus, Transcript};
 use opencode_kit::wire_error::{WireError, WireKind};
 use rune::time::Instant;
 
 use super::machines::{Bridge, BridgeEffect, BridgeEvent, HistoryEvent};
-use super::{Job, Key, Page};
-use crate::{App, Route, Source};
+use super::{Job, Key, OwnedMessages, OwnedPage, Page};
+use crate::{App, Route};
 
 /// Which read a page answers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -72,6 +71,7 @@ impl super::State {
     }
 
     /// Disjoint container/metadata heap bytes of held reconnect bridges (excluding message bodies).
+    #[cfg(feature = "perf-monitor")]
     pub(crate) fn bridge_overhead_bytes(&self) -> usize {
         let bucket = size_of::<String>() + size_of::<Held>() + 1;
         let mut total = self.bridges.capacity().saturating_mul(bucket);
@@ -97,30 +97,25 @@ impl super::State {
 const REFRESH: usize = 16;
 
 impl App {
-    /// Shows an owned `Arc<Page>`, first demoting any matching `Pages::ready` `Loaded` slot to a
-    /// metadata stub via `pool.adopt` so `Arc::try_unwrap` moves `page.messages` with zero clone
-    /// unless an external reference remains (such as `open_page` racing an undrained `pool.results`
-    /// entry or a story fixture holding `Arc<Page>`).
-    pub(super) fn show_page_arc(&mut self, page: std::sync::Arc<Page>, tx: &mut rune::Tx) {
-        if let Some(pool) = &self.pages.pool {
-            pool.adopt(&page);
-        }
-        match std::sync::Arc::try_unwrap(page) {
-            Ok(mut p) => {
-                let msgs = std::mem::take(&mut p.messages);
-                self.show_page_with(&p, Some(msgs), tx);
-            }
-            Err(p) => self.show_page_with(&p, None, tx),
-        }
+    /// Shows a sole-owner [`OwnedPage`] delivered from the worker or taken from `Pages::ready`,
+    /// moving its messages (or worker-prepared `Transcript`) directly with zero `Vec<Message>` clone.
+    pub(super) fn show_page_owned(&mut self, owned: OwnedPage, from_cache: bool, tx: &mut rune::Tx) {
+        rune::Tracked::untracked(&self.pages).sync_protected_tabs(
+            rune::Tracked::version(&self.tabs),
+            crate::servers::runtime::active(self),
+            rune::Tracked::untracked(&self.tabs),
+        );
+        let (page, msgs) = owned.into_parts();
+        self.show_page_with(&page, Some(msgs), from_cache, tx);
     }
 
     /// A page landed: into the transcript, unless it has to wait for the pages between it and
     /// the loaded messages.
-    pub(super) fn merge_page(&mut self, page: &Page, owned: Option<Vec<Message>>, tx: &mut rune::Tx) {
+    pub(super) fn merge_page(&mut self, page: &Page, owned: Option<OwnedMessages>, from_cache: bool, tx: &mut rune::Tx) {
         let id = page.key.id.clone();
         match &page.read_of {
             ReadOf::One => {
-                let messages = owned.unwrap_or_else(|| page.messages.clone());
+                let messages = owned.map_or_else(|| page.messages.clone(), OwnedMessages::into_vec);
                 self.transcript_edits.edit(&mut self.transcripts, &id, |t| {
                     let from = t.merge_from(messages);
                     ((from != usize::MAX).then_some(from), ())
@@ -129,14 +124,14 @@ impl App {
             ReadOf::Before(cursor) if self.pages.bridges.get(&id).is_some_and(|h| h.awaits(cursor)) => {
                 self.pages.cursor_recovered.remove(&id);
                 let Some(held) = self.pages.remove_bridge(&id) else { return };
-                let mut messages = owned.unwrap_or_else(|| page.messages.clone());
+                let mut messages = owned.map_or_else(|| page.messages.clone(), OwnedMessages::into_vec);
                 messages.extend(held.messages);
-                let meets = self.transcripts.get(&id).is_none_or(|t| !apart(t, &messages));
+                let meets = self.transcripts.get(&id).is_none_or(|t| !self.is_apart(&id, t, &messages));
                 self.step_bridge(Some(&held.bridge), held.newest, messages, BridgeEvent::Landed { meets, cursor: page.cursor.clone() }, tx);
             }
             ReadOf::Before(cursor) if self.pages.awaits_history(&id, cursor) => {
                 self.pages.cursor_recovered.remove(&id);
-                self.merge_joined(page, owned, tx);
+                self.merge_joined(page, owned, from_cache, tx);
             }
             ReadOf::Before(_) => {}
             ReadOf::Newest => {
@@ -146,10 +141,22 @@ impl App {
                     self.pages.cursor_recovered.remove(&id);
                 }
                 let cold = self.launch.cold_transcripts.contains_key(&id);
-                let stale = self.page_key(&id).updated > page.key.updated;
-                let slice = owned.as_deref().unwrap_or(&page.messages);
-                if !cold && !stale && self.transcripts.get(&id).is_some_and(|t| apart(t, slice)) {
-                    let messages = owned.unwrap_or_else(|| page.messages.clone());
+                let cur_epoch = self.pages.pool.as_ref().map_or(0, super::Pages::epoch);
+                let stale_cache = !page.explicit_open
+                    || (from_cache && (page.epoch != cur_epoch || self.page_key(&id).updated > page.key.updated));
+                let revert_stale = if stale_cache { None } else { self.pages.revert_replace.remove(&id) };
+                let slice = owned.as_ref().map_or(page.messages.as_slice(), OwnedMessages::as_slice);
+                if let Some(drop_ids) = revert_stale {
+                    let fresh_ids: std::collections::HashSet<&str> = slice.iter().map(Message::id).collect();
+                    self.transcript_edits.edit(&mut self.transcripts, &id, |t| {
+                        let had_cold = t.has_cold();
+                        t.clear_cold();
+                        let before = t.messages.len();
+                        t.messages.retain(|m| !drop_ids.contains(m.id()) || fresh_ids.contains(m.id()));
+                        ((had_cold || t.messages.len() != before).then_some(0), ())
+                    });
+                } else if !cold && !stale_cache && self.transcripts.get(&id).is_some_and(|t| self.is_apart(&id, t, slice)) {
+                    let messages = owned.map_or_else(|| page.messages.clone(), OwnedMessages::into_vec);
                     let meta = Page {
                         epoch: page.epoch,
                         explicit_open: page.explicit_open,
@@ -167,7 +174,7 @@ impl App {
                     return self.step_bridge(None, meta, messages, BridgeEvent::Apart { cursor: page.cursor.clone() }, tx);
                 }
                 let first_id = slice.first().map(|m| m.id().to_owned());
-                self.merge_joined(page, owned, tx);
+                self.merge_joined(page, owned, from_cache, tx);
                 self.read_unsettled(&page.key, first_id.as_deref());
             }
         }
@@ -185,7 +192,7 @@ impl App {
         for effect in effects {
             match effect {
                 BridgeEffect::Read { cursor, limit } => {
-                    if let Some(pool) = &self.pages.pool { pool.history(newest.key.clone(), cursor, limit); }
+                    if let Some(pool) = &self.pages.pool { pool.bridge(newest.key.clone(), cursor, limit); }
                 }
                 BridgeEffect::Join => landed = Some(false),
                 BridgeEffect::Replace => landed = Some(true),
@@ -195,28 +202,66 @@ impl App {
             (Some(bridge), _) => {
                 self.pages.insert_bridge(id, Held { bridge, newest, messages });
             }
-            (None, Some(replace)) => self.finish_bridge(newest, messages, replace, above, tx),
+            (None, Some(replace)) => self.finish_bridge(newest, messages, replace, above, None, tx),
             (None, None) => {}
         }
     }
 
-    fn finish_bridge(&mut self, newest: Page, messages: Vec<Message>, replace: bool, above: Option<String>, tx: &mut rune::Tx) {
+    fn finish_bridge(
+        &mut self,
+        newest: Page,
+        messages: Vec<Message>,
+        replace: bool,
+        above: Option<String>,
+        failed_at: Option<Instant>,
+        tx: &mut rune::Tx,
+    ) {
         let id = newest.key.id.clone();
-        // What is newer than everything read stays (a live delta, a prompt just sent); the
-        // loaded messages before the pages go when the pages do not reach them.
-        if replace && let (Some(t), Some(last)) = (self.transcripts.get_mut(&id), messages.last()) {
-            if t.cold_chunks().iter().any(|c| c.max_id() > last.id()) {
-                t.unpack_all();
-            } else {
-                t.clear_cold();
-            }
-            t.messages.retain(|m| m.id() > last.id());
+        let anchor = self.transcript_edits.gap_anchor(&id).map(str::to_owned);
+        self.transcript_edits.clear_gap_anchor(&id);
+        // What is newer than everything read stays (a live delta, a prompt just sent, or any
+        // post-gap live SSE arrival including timestamp-less notices); the loaded messages before
+        // the pages go when the pages do not reach them.
+        if replace && !messages.is_empty() && let Some(t) = self.transcripts.get_mut(&id) {
+            let anchor_hot_start = anchor.as_deref().and_then(|anc| {
+                t.hot_index_of(anc)
+                    .map(|cut| cut + 1)
+                    .or_else(|| t.cold.contains_id(anc).then_some(0))
+            });
+            t.clear_cold();
+            let fetched_ids: std::collections::HashSet<&str> = messages.iter().map(Message::id).collect();
+            let max_hit = messages.iter().filter_map(|m| t.hot_index_of(m.id())).max();
+            let last_ts = messages
+                .iter()
+                .rev()
+                .find_map(message_created_ms)
+                .or_else(|| newest.stubs.iter().map(|s| s.created).filter(|&c| c > 0).max());
+            let echoes = &self.composer_ext.attach.echoes;
+            let mut idx = 0usize;
+            t.messages.retain(|m| {
+                let i = idx;
+                idx += 1;
+                fetched_ids.contains(m.id())
+                    || echoes.iter().any(|(s, mid, _)| s.as_str() == id.as_str() && mid.as_str() == m.id())
+                    || match anchor_hot_start {
+                        Some(start) => i >= start,
+                        None => match max_hit {
+                            Some(cut) => i > cut,
+                            None => message_created_ms(m).zip(last_ts).is_some_and(|(mc, lc)| mc > lc),
+                        },
+                    }
+            });
+            t.bump_structural_rev();
         }
         let first_id = messages.first().map(|m| m.id().to_owned());
-        self.merge_joined(&newest, Some(messages), tx);
+        self.merge_joined(&newest, Some(OwnedMessages::Raw(messages)), false, tx);
         if replace {
             // Older pages continue above the last one read; the timeline is at its end.
-            self.step_history(&id, HistoryEvent::Replaced { cursor: above }, tx);
+            let event = match (above, failed_at) {
+                (Some(cursor), Some(now)) => HistoryEvent::ReplacedFailed { cursor, now },
+                (cursor, _) => HistoryEvent::Replaced { cursor },
+            };
+            self.step_history(&id, event, tx);
             if self.route == Route::here(id.clone()) { session_view::jump::settle(self, tx); }
         }
         self.read_unsettled(&newest.key, first_id.as_deref());
@@ -237,6 +282,17 @@ impl App {
                 return false;
             }
             return self.recover_invalid_cursor(&key.id, &cursor, held_bridge, tx);
+        }
+        if let Some(held) = held_bridge {
+            self.finish_bridge(held.newest, held.messages, true, Some(cursor), Some(Instant::now()), tx);
+            if self.route == Route::here(key.id.clone()) {
+                if error.transient() {
+                    eprintln!("opencode-rune: session read failed: {error}");
+                } else {
+                    crate::status_toast::failed_wire(self, "Couldn't load this session", &error);
+                }
+            }
+            return true;
         }
         let mut changed = self.step_history(&key.id, HistoryEvent::Failed { sent: &cursor, now: Instant::now() }, tx);
         if self.route == Route::here(key.id.clone()) {
@@ -259,7 +315,7 @@ impl App {
         }
         if already_recovered {
             if let Some(held) = held_bridge {
-                self.finish_bridge(held.newest, held.messages, true, None, tx);
+                self.finish_bridge(held.newest, held.messages, true, None, None, tx);
                 changed = true;
             }
             return changed;
@@ -272,8 +328,8 @@ impl App {
         if self.running.contains(id) {
             crate::reconnect::request_active(self, false);
         }
-        if self.inbox_busy(id) && let Source::Live { requests: Some(r), .. } = &*self.source {
-            r.send(Request::Inbox(id.to_owned())).ok();
+        if self.inbox_busy(id) {
+            self.send_inbox_request(id);
         }
         self.reload_session(id);
         changed
@@ -283,17 +339,56 @@ impl App {
     /// have been missed, so each is read again (`data.ts` `unsettled`).
     fn read_unsettled(&self, key: &super::Key, first_id: Option<&str>) {
         let (Some(pool), Some(t), Some(first)) = (&self.pages.pool, self.transcripts.get(&key.id), first_id) else { return };
-        for m in t.messages.iter().filter(|m| m.id() < first && unsettled(m)).take(REFRESH) {
-            pool.enqueue(Job { epoch: 0, key: key.clone(), cursor: Some(m.id().to_owned()), limit: 1, lane: super::Lane::Speculative, one: true, retry: super::worker::RetryState::Ready, preloaded: None });
+        let cut = t.hot_index_of(first).unwrap_or(0);
+        for m in t.messages[..cut].iter().filter(|m| unsettled(m)).take(REFRESH) {
+            pool.enqueue(Job::one(key.clone(), m.id().to_owned()));
         }
     }
+
+    /// Whether messages lie between the loaded transcript (scoped up to `gap_anchor` when a
+    /// stream gap occurred) and a newer read of it, without relying on lexicographic ID ordering.
+    fn is_apart(&self, id: &str, loaded: &Transcript, fetched: &[Message]) -> bool {
+        if fetched.is_empty() {
+            return false;
+        }
+        let anchor = self.transcript_edits.gap_anchor(id);
+        let hot_end = match anchor {
+            Some(anc) => match loaded.hot_index_of(anc) {
+                Some(cut) => cut + 1,
+                None if loaded.cold.contains_id(anc) => 0,
+                None => loaded.messages.len(),
+            },
+            None => loaded.messages.len(),
+        };
+        let echoes = &self.composer_ext.attach.echoes;
+        let is_echo = |mid: &str| echoes.iter().any(|(s, eid, _)| s.as_str() == id && eid.as_str() == mid);
+        let pre_gap = &loaded.messages[..hot_end];
+        if !loaded.has_cold() && !pre_gap.iter().any(|m| !is_echo(m.id())) {
+            return false;
+        }
+        if fetched.iter().any(|m| {
+            loaded.cold.contains_id(m.id()) || pre_gap.iter().any(|o| o.id() == m.id())
+        }) {
+            return false;
+        }
+        if loaded.has_cold() || anchor.is_some() {
+            return true;
+        }
+        let oldest_ts = pre_gap.iter().filter(|m| !is_echo(m.id())).filter_map(message_created_ms).min();
+        let first_ts = fetched.iter().find_map(message_created_ms);
+        oldest_ts.zip(first_ts).is_none_or(|(o, f)| o <= f)
+    }
 }
-/// Whether messages lie between the loaded transcript and a newer read of it, both oldest
-/// first: neither starts inside the other (`data.ts` `apart`). A transcript with nothing older
-/// than the read has nothing to be apart from.
-fn apart(loaded: &Transcript, fetched: &[Message]) -> bool {
-    let (Some(oldest), Some(first)) = (loaded.oldest_id(), fetched.first()) else { return false };
-    oldest < first.id() && !loaded.contains_id(first.id()) && !fetched.iter().any(|m| m.id() == oldest)
+
+fn message_created_ms(m: &Message) -> Option<i64> {
+    let ms = match m {
+        Message::User { id, .. } => opencode_kit::model::user_created(id).unwrap_or(0),
+        Message::Assistant(a) => a.created,
+        Message::Note { step, .. } => step.created,
+        Message::Compaction(c) => c.created,
+        Message::Notice(_) => 0,
+    };
+    (ms > 0).then_some(ms)
 }
 
 /// A message that later events still change (`data.ts` `unsettled`).

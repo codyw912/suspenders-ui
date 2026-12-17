@@ -32,6 +32,7 @@ pub struct NarrowTab {
     pub uid: String,
     pub title: String,
     pub is_draft: bool,
+    pub has_draft: bool,
     pub status: Option<NarrowTabStatus>,
 }
 
@@ -58,9 +59,22 @@ pub trait NarrowHost: opencode_kernel::AppEnv {
     fn settings_open(&self) -> bool {
         false
     }
-    /// Whether the Home route is currently shown (and Settings is not open).
-    fn is_home_route(&self) -> bool {
-        false
+    /// Active server key the window currently works against (empty when unscoped).
+    fn active_server_key(&self) -> String {
+        String::new()
+    }
+    /// Whether two server keys refer to the same peer (alias-aware when overridden by the host).
+    fn same_server_key(&self, a: &str, b: &str) -> bool {
+        a == b
+    }
+    /// Injective length-prefixed key for the current route (including server and non-session
+    /// routes) so [`crate::follow_route`] detects `Home`, `Draft`, and cross-server transitions.
+    fn route_key(&self) -> String {
+        let srv = self.active_server_key();
+        match self.active_session_id() {
+            Some(sid) => format!("{}:{}:s:{sid}", srv.len(), srv),
+            None => format!("{}:{}:n", srv.len(), srv),
+        }
     }
 
     /// Window chrome insets/metrics needed by the narrow switcher, location bar, and drawers.
@@ -89,20 +103,38 @@ pub trait NarrowHost: opencode_kernel::AppEnv {
         let _ = (p, uid);
         rune::el()
     }
+    /// Resolves both the descriptor and rendered 16 pt avatar of tab `uid` in a single lookup.
+    fn narrow_tab_with_avatar(&self, p: &Pal, uid: &str) -> Option<(NarrowTab, Option<El>)> {
+        let tab = self.narrow_tab(uid)?;
+        let avatar = (!tab.is_draft).then(|| self.tab_avatar(p, &tab.uid));
+        Some((tab, avatar))
+    }
 
     /// Every plugin-contributed narrow view offered for the routed session (`PanelSpec.mobile`).
     fn narrow_views(&self) -> Vec<NarrowView> {
         Vec::new()
+    }
+    /// Narrow structural stamp of everything rendered by `location_trigger` for `session_id`,
+    /// enabling `rune::memo` caching on the narrow location bar when `Some`.
+    fn location_bar_stamp(&self, _session_id: &str) -> Option<u64> {
+        None
     }
     /// Renders the session location trigger for the narrow location bar, or `None` if session `session_id` is absent.
     fn location_trigger(&self, p: &Pal, session_id: &str) -> Option<El> {
         let _ = (p, session_id);
         None
     }
-    /// Renders narrow panel view `view` for `session_id` at `width` (`mobile: true`).
+    /// Renders narrow panel view `view` for `session_id` at `size` (`(width, height)`, `mobile: true`).
     /// `view_title` is `Some` when `view` matches an entry from [`Self::narrow_views`].
-    fn render_narrow_panel(&self, p: &Pal, session_id: &str, view: &str, view_title: Option<&str>, width: f32) -> El {
-        let _ = (p, session_id, view, view_title, width);
+    fn render_narrow_panel(
+        &self,
+        p: &Pal,
+        session_id: &str,
+        view: &str,
+        view_title: Option<&str>,
+        size: (f32, f32),
+    ) -> El {
+        let _ = (p, session_id, view, view_title, size);
         rune::el()
     }
 
@@ -120,8 +152,8 @@ pub trait NarrowHost: opencode_kernel::AppEnv {
     fn new_session(&mut self, tx: &mut Tx) {
         let _ = tx;
     }
-    /// Navigates to Home (from the tabs drawer).
-    fn toggle_home(&mut self, tx: &mut Tx) {
+    /// Opens session search (from the tabs drawer).
+    fn open_session_search(&mut self, tx: &mut Tx) {
         let _ = tx;
     }
     /// Selects tab `uid` (from the tabs drawer).
@@ -136,7 +168,16 @@ pub trait NarrowHost: opencode_kernel::AppEnv {
     fn open_tab_menu(&mut self, uid: &str, press: PointerPress, tx: &mut Tx) {
         let _ = (uid, press, tx);
     }
-    /// Called when the viewport enters narrow mode or the More drawer opens so the host can
-    /// synchronously wake any dormant or deferred mobile-panel plugins.
+    /// Whether any mobile More-drawer (`menu` / `drawer`) views exist even while their plugins
+    /// stay dormant or deferred, so the narrow top bar keeps the More button visible with zero
+    /// eager VM boots.
+    fn has_more_views(&self) -> bool {
+        false
+    }
+    /// Called when the viewport crosses into narrow mode so the host can wake only visible
+    /// top-bar narrow tab plugins (never eagerly booting More-drawer or non-mobile panels).
+    fn on_narrow_entered(&mut self) {}
+    /// Called when the user explicitly opens the More drawer (`MoreEvent::Open`) so the host can
+    /// synchronously wake dormant or deferred mobile-panel plugins.
     fn on_narrow_more_open(&mut self) {}
 }

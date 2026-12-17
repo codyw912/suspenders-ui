@@ -1,87 +1,92 @@
 //! Off-UI-thread preparation for [`CodeDocState::refresh`](crate::CodeDocState::refresh): splits
 //! lines, keeps unchanged prefix and suffix line identities across edits and insertions so
-//! untouched and shifted rows keep their memos, pre-interns `"cb0"..` band keys, and colours the
-//! visible chunks around the viewport when the edit touched them.
+//! untouched and shifted rows keep their memos, computes replaced band ranges for zero-alloc
+//! stack band keys, and colours the visible chunks around the viewport when the edit touched them.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::diff::find::DiffFind;
-use crate::diff::full_texts::FullTextCache;
-use crate::diff::state::{
-    DiffDocState, DiffRow, FileUi, GapSpan, SharedFileDiffs, SharedSoleSides, empty_shared_files,
-    empty_shared_sole_sides,
-};
-use crate::file::state::Slab;
-use crate::highlight::{
-    DiffDocGuard, FilePrewarm, PendingFlag, SessionLease, next_content_id, next_doc_id,
-    prewarm_file_chunks,
-};
-use crate::{CHUNK_LINES, ChunkMap, ExpandMode, HighlightChunk, RowHeights, SourceLines, lang_for_path};
+use crate::diff::highlight::DiffSyntaxData;
+use crate::diff::state::{DiffDocState, ExpandMode, SharedFileDiffs};
+use crate::file::state::{FileMatch, Slab, collect_file_matches};
+use crate::highlight::{FilePrewarm, SessionLease, next_content_id, next_doc_id, prewarm_file_chunks};
+use crate::{CHUNK_LINES, HighlightChunk, SourceLines, lang_for_path};
 
 pub const BAND_LINES: u32 = 18;
-const MAX_INTERNED_BANDS: usize = 65_536;
-/// Baseline band-key table retained across window rest (4,608 lines, ~10 KiB).
-const REST_INTERNED_BANDS: usize = 256;
 
 static NEXT_LINE_ID: AtomicU32 = AtomicU32::new(1);
-static BAND_KEYS: OnceLock<RwLock<Arc<[Box<str>]>>> = OnceLock::new();
 
-fn key_store() -> &'static RwLock<Arc<[Box<str>]>> {
-    BAND_KEYS.get_or_init(|| RwLock::new(Arc::from([])))
+/// Compact monotonic line identities for a [`CodeDocState`](crate::CodeDocState).
+///
+/// Fresh opens, unchanged refreshes, whole-file rewrites, and pure tail appends/truncations stay
+/// inline (`0 B` heap); an `Arc<[u32]>` slab is allocated only on mid-file edit splices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LineIds {
+    #[default]
+    Empty,
+    Contiguous {
+        base: u32,
+        len: u32,
+    },
+    Spliced(Arc<[u32]>),
 }
 
-fn rest_band_keys() {
-    let Some(store) = BAND_KEYS.get() else { return };
-    let Ok(mut guard) = store.try_write() else { return };
-    // Reset the global table regardless of existing clones: open large docs keep their own `Arc`
-    // snapshot until closed, while newly opened small files stop pinning the oversized table.
-    if guard.len() > REST_INTERNED_BANDS {
-        *guard = Arc::from(&guard[..REST_INTERNED_BANDS]);
+impl LineIds {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Contiguous { len, .. } => *len as usize,
+            Self::Spliced(ids) => ids.len(),
+        }
     }
-}
 
-/// Registers [`rest_band_keys`] on the calling (UI) thread when a document adopts an oversized
-/// band-key table (must not rely on `Prepared::new`, which runs on a background worker thread).
-pub(crate) fn register_band_keys_rest(len: usize) {
-    if len > REST_INTERNED_BANDS {
-        rune::register_thread_rest_hook(rest_band_keys);
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
-}
 
-/// Grows the shared `"cb0"..` band-key table up to `bands` (capped at [`MAX_INTERNED_BANDS`]), so
-/// `virtual_rows` borrows band keys without formatting on the UI thread.
-pub fn ensure_band_keys(bands: usize) {
-    let want = bands.min(MAX_INTERNED_BANDS);
-    if key_store().read().unwrap_or_else(|e| e.into_inner()).len() >= want {
-        return;
+    /// 0-based line identity lookup (`None` when out of range).
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::Contiguous { base, len } => {
+                let i = u32::try_from(idx).ok()?;
+                (i < *len).then(|| base.saturating_add(i))
+            }
+            Self::Spliced(ids) => ids.get(idx).copied(),
+        }
     }
-    let mut guard = key_store().write().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= want {
-        return;
-    }
-    let cap = if want <= REST_INTERNED_BANDS {
-        want.next_power_of_two()
-    } else {
-        want.next_multiple_of(REST_INTERNED_BANDS)
-    }
-    .min(MAX_INTERNED_BANDS);
-    let mut vec: Vec<Box<str>> = Vec::with_capacity(cap);
-    vec.extend(guard.iter().cloned());
-    for b in guard.len()..cap {
-        vec.push(format!("cb{b}").into_boxed_str());
-    }
-    *guard = vec.into();
-}
 
-/// Snapshot of the interned `"cb0"..` band-key table for `lines` total lines.
-pub fn band_keys(lines: usize) -> Arc<[Box<str>]> {
-    let bands = lines.div_ceil(BAND_LINES as usize);
-    ensure_band_keys(bands);
-    key_store().read().unwrap_or_else(|e| e.into_inner()).clone()
+    /// Approximate heap bytes retained by this line-id storage (`0` when inline).
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::Contiguous { .. } => 0,
+            Self::Spliced(ids) => ids.len().saturating_mul(std::mem::size_of::<u32>()),
+        }
+    }
+
+    fn push_range_to(&self, range: Range<usize>, out: &mut Vec<u32>) {
+        match self {
+            Self::Empty => {}
+            Self::Contiguous { base, len } => {
+                let end = range.end.min(*len as usize);
+                let start = range.start.min(end);
+                let b = base.saturating_add(start as u32);
+                let e = base.saturating_add(end as u32);
+                out.extend(b..e);
+            }
+            Self::Spliced(ids) => {
+                let end = range.end.min(ids.len());
+                let start = range.start.min(end);
+                out.extend_from_slice(&ids[start..end]);
+            }
+        }
+    }
 }
 
 fn next_line_id_base(count: u32) -> u32 {
@@ -102,16 +107,30 @@ fn next_line_id_base(count: u32) -> u32 {
     }
 }
 
-/// Fresh monotonic identities for `count` logical lines.
-pub fn fresh_line_ids(count: usize) -> Arc<[u32]> {
+/// Extends an existing contiguous line-id range in place when `NEXT_LINE_ID` still sits at
+/// `expected_end`, keeping pure tail appends inline without reusing any previously allocated id.
+fn try_extend_line_id_base(expected_end: u32, add: u32) -> bool {
+    if expected_end == 0 {
+        return false;
+    }
+    let Some(next) = expected_end.checked_add(add) else {
+        return false;
+    };
+    NEXT_LINE_ID
+        .compare_exchange(expected_end, next, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Fresh monotonic identities for `count` logical lines (`0 B` heap via [`LineIds::Contiguous`]).
+pub fn fresh_line_ids(count: usize) -> LineIds {
     // Reserve `0` as the missing-line sentinel, so a document holds at most `u32::MAX - 1` lines.
     debug_assert!(count < u32::MAX as usize, "line count exceeds u32 line-id space");
     let count = u32::try_from(count).unwrap_or(u32::MAX - 1).min(u32::MAX - 1);
     if count == 0 {
-        return Arc::from([]);
+        return LineIds::Empty;
     }
     let base = next_line_id_base(count);
-    (base..base.saturating_add(count)).collect::<Vec<_>>().into()
+    LineIds::Contiguous { base, len: count }
 }
 
 /// Snapshot of a [`CodeDocState`](crate::CodeDocState) before a background read, so the worker
@@ -119,7 +138,7 @@ pub fn fresh_line_ids(count: usize) -> Arc<[u32]> {
 pub struct Prior {
     pub source: SourceLines,
     pub trailing: bool,
-    pub line_ids: Arc<[u32]>,
+    pub line_ids: LineIds,
     pub lang: Option<&'static str>,
     pub mounted: (u32, u32),
     pub(crate) doc_id: Option<u64>,
@@ -131,7 +150,7 @@ impl Prior {
         Self {
             source: SourceLines::default(),
             trailing: false,
-            line_ids: Arc::from([]),
+            line_ids: LineIds::Empty,
             lang: lang_for_path(path),
             mounted: (1, CHUNK_LINES * 2),
             doc_id: None,
@@ -143,17 +162,15 @@ impl Prior {
 pub(crate) struct PreparedFind {
     pub(crate) query: String,
     pub(crate) slab: opencode_search::SlabFind,
-    pub(crate) matches: Vec<(u32, Range<usize>)>,
-    /// The matches by line, the first one lit (`CodeDocState::by_line_matches`).
-    pub(crate) by_line: HashMap<u32, Vec<(Range<usize>, bool)>>,
+    pub(crate) matches: Vec<FileMatch>,
 }
 
 /// A file's text made ready on the worker that read it.
 pub struct Prepared {
     pub(crate) source: SourceLines,
     pub(crate) trailing: bool,
-    pub(crate) line_ids: Arc<[u32]>,
-    pub(crate) row_keys: Arc<[Box<str>]>,
+    pub(crate) line_ids: LineIds,
+    pub(crate) replaced_bands: Range<u32>,
     pub(crate) prefix_content: u32,
     pub(crate) prefix_rows: u32,
     pub(crate) same_content_len: bool,
@@ -186,13 +203,8 @@ impl Prepared {
 
         let (line_ids, prefix_rows, suffix_rows) =
             reuse_line_ids(&prior, &source, trailing, old_rows, new_rows);
-        let row_keys = build_band_keys(
-            new_rows as usize,
-            old_rows as usize,
-            prefix_rows as usize,
-            suffix_rows as usize,
-            &line_ids,
-        );
+        let replaced_bands =
+            compute_replaced_bands(new_rows, old_rows, prefix_rows, suffix_rows);
 
         let doc_id = prior.doc_id.unwrap_or_else(next_doc_id);
         let unchanged = prior.doc_id.is_some() && prior.source.text() == source.text();
@@ -224,16 +236,12 @@ impl Prepared {
         let find = find.map(|query| {
             let slab = Slab::build(&source);
             let mut matches = Vec::new();
-            if !query.is_empty() {
-                slab.find(&query, |m| matches.push((m.row as u32 + 1, m.bytes)));
+            collect_file_matches(&slab, &query, &mut matches);
+            PreparedFind {
+                query,
+                slab,
+                matches,
             }
-            let mut by_line: HashMap<u32, Vec<(Range<usize>, bool)>> = HashMap::new();
-            for (i, (line, range)) in matches.iter().enumerate() {
-                by_line.entry(*line).or_default().push((range.clone(), i == 0));
-            }
-            crate::shrink_vec_slack(&mut matches, 32);
-            crate::shrink_map_slack(&mut by_line, 16);
-            PreparedFind { query, slab, matches, by_line }
         });
         crate::shrink_vec_slack(&mut chunks, 4);
 
@@ -241,7 +249,7 @@ impl Prepared {
             source,
             trailing,
             line_ids,
-            row_keys,
+            replaced_bands,
             prefix_content,
             prefix_rows,
             same_content_len,
@@ -278,7 +286,7 @@ fn reuse_line_ids(
     trailing: bool,
     old_rows: u32,
     new_rows: u32,
-) -> (Arc<[u32]>, u32, u32) {
+) -> (LineIds, u32, u32) {
     if prior.line_ids.len() != old_rows as usize || old_rows == 0 || new_rows == 0 {
         return (fresh_line_ids(new_rows as usize), 0, 0);
     }
@@ -302,67 +310,62 @@ fn reuse_line_ids(
         suffix += 1;
     }
     let mid = new_rows - prefix - suffix;
+    if prefix == 0 && suffix == 0 {
+        return (fresh_line_ids(new_rows as usize), 0, 0);
+    }
+    if let LineIds::Contiguous { base, len } = prior.line_ids {
+        if suffix == 0 && mid == 0 {
+            return (LineIds::Contiguous { base, len: new_rows }, prefix, 0);
+        }
+        if prefix == 0 && mid == 0 {
+            return (
+                LineIds::Contiguous { base: base.saturating_add(old_rows - suffix), len: suffix },
+                0,
+                suffix,
+            );
+        }
+        if prefix == old_rows
+            && suffix == 0
+            && mid > 0
+            && base.checked_add(len).is_some_and(|end| try_extend_line_id_base(end, mid))
+        {
+            return (LineIds::Contiguous { base, len: new_rows }, prefix, 0);
+        }
+    }
     debug_assert!(mid < u32::MAX, "inserted line count exceeds u32 line-id space");
     let fresh_base = if mid > 0 { next_line_id_base(mid) } else { 0 };
     let mut out = Vec::with_capacity(new_rows as usize);
-    out.extend_from_slice(&prior.line_ids[..prefix as usize]);
+    prior.line_ids.push_range_to(0..prefix as usize, &mut out);
     out.extend(fresh_base..fresh_base.saturating_add(mid));
-    out.extend_from_slice(&prior.line_ids[(old_rows - suffix) as usize..]);
-    (out.into(), prefix, suffix)
+    prior.line_ids.push_range_to((old_rows - suffix) as usize..old_rows as usize, &mut out);
+    (LineIds::Spliced(out.into()), prefix, suffix)
 }
 
-/// Sends a large old buffer to a single background drop thread (`rune::task::serve`), so the UI
-/// thread neither frees proportional-size state nor calls `CreateThread` during a swap.
-pub fn drop_off_ui<T: Send + 'static>(value: T) {
-    drop_boxed_off_ui(Box::new(value));
-}
+pub use opencode_ui::drop_off_ui;
 
-fn drop_boxed_off_ui(value: Box<dyn Send>) {
-    static DROP_TX: OnceLock<Option<std::sync::mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
-    let tx = DROP_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn Send>>();
-        rune::task::serve("bg-drop", rx, |boxed| {
-            drop(boxed);
-            std::ops::ControlFlow::Continue(())
-        })
-        .ok()?;
-        Some(tx)
-    });
-    if let Some(tx) = tx {
-        drop(tx.send(value));
-    }
-}
+/// Cutoff matching the prior `MAX_INTERNED_BANDS` cap: documents exceeding `65,536` bands keep
+/// uniform `"cb{b}"` band keys.
+const MAX_REPLACED_KEY_BANDS: u32 = 65_536;
 
-/// Gives bands whose lines were 100% replaced or newly inserted a fresh `"cbn{lid}"` key so
-/// `VirtualList`'s overscan budget mounts only the visible screen plus half a viewport on the
-/// reload frame, even on a same-length whole-file rewrite.
-fn build_band_keys(
-    new_rows: usize,
-    old_rows: usize,
-    prefix: usize,
-    suffix: usize,
-    line_ids: &[u32],
-) -> Arc<[Box<str>]> {
-    let shared = band_keys(new_rows);
+/// Returns the band index range whose lines were 100% replaced or newly inserted so those bands
+/// emit a fresh `"cbn{lid}"` key and `VirtualList`'s overscan budget mounts only the visible
+/// screen plus half a viewport on the reload frame, even on a same-length whole-file rewrite.
+fn compute_replaced_bands(new_rows: u32, old_rows: u32, prefix: u32, suffix: u32) -> Range<u32> {
     if old_rows == 0 {
-        return shared;
+        return 0..0;
     }
     let ins_end = new_rows.saturating_sub(suffix);
-    if ins_end.saturating_sub(prefix) < BAND_LINES as usize {
-        return shared;
+    if ins_end.saturating_sub(prefix) < BAND_LINES {
+        return 0..0;
     }
-    let bands = new_rows.div_ceil(BAND_LINES as usize);
-    let first_new = prefix.div_ceil(BAND_LINES as usize);
-    let end_new = ins_end / BAND_LINES as usize;
-    if first_new >= end_new || bands > shared.len() {
-        return shared;
+    let bands = new_rows.div_ceil(BAND_LINES);
+    let first_new = prefix.div_ceil(BAND_LINES);
+    let end_new = ins_end / BAND_LINES;
+    if first_new >= end_new || bands > MAX_REPLACED_KEY_BANDS {
+        0..0
+    } else {
+        first_new..end_new
     }
-    let mut vec: Vec<Box<str>> = shared[..bands].to_vec();
-    for (b, slot) in vec.iter_mut().enumerate().take(end_new).skip(first_new) {
-        let lid = line_ids.get(b * BAND_LINES as usize).copied().unwrap_or(0);
-        *slot = format!("cbn{lid}").into_boxed_str();
-    }
-    vec.into()
 }
 
 /// Unwraps `files` for off-UI disposal when this handle is the sole remaining owner; when another
@@ -372,41 +375,28 @@ pub fn into_send_files(files: SharedFileDiffs) -> Option<Vec<rune_kit::diff::Fil
     Rc::try_unwrap(files).ok().filter(|v| !v.is_empty())
 }
 
-/// A [`DiffDocState`] built off the UI thread (`Send`), ready to install in O(1).
+/// Worker-prepared (`Send + 'static`) [`DiffDocState`] backed by [`rune_kit::diff::PreparedDiff`].
 pub struct PreparedDiffDoc {
-    files: Vec<rune_kit::diff::FileDiff>,
-    sole_sides: Vec<Option<rune_kit::diff::Side>>,
-    full_texts: FullTextCache,
-    ui: Vec<FileUi>,
-    mode: rune_kit::diff::DiffMode,
-    expand_mode: ExpandMode,
-    wrap: bool,
-    hide_file_headers: bool,
-    only: Option<usize>,
-    syntax_doc: DiffDocGuard,
-    content_id: u64,
-    has_pending: PendingFlag,
-    last_hl_epoch: u64,
-    chunks: ChunkMap<(u32, rune_kit::diff::Side, u32)>,
-    side_lines: Vec<Vec<[Box<[u32]>; 2]>>,
-    gaps: Vec<Vec<GapSpan>>,
-    digits: Vec<u32>,
-    columns: u32,
-    rows: Vec<DiffRow>,
-    file_rows: Vec<u32>,
-    hunk_rows: Vec<u32>,
-    rev: u64,
-    keys_rev: u64,
-    visible: usize,
-    find: DiffFind,
+    pub(crate) prepared: rune_kit::diff::PreparedDiff,
+    pub(crate) expand_mode: ExpandMode,
+    pub(crate) hide_file_headers: bool,
+    pub(crate) syntax: DiffSyntaxData,
+    pub(crate) find_query: Option<String>,
 }
 
 impl PreparedDiffDoc {
-    fn files_match(&self, files: &[rune_kit::diff::FileDiff], sole_sides: &[Option<rune_kit::diff::Side>]) -> bool {
-        self.sole_sides.as_slice() == sole_sides && self.files.as_slice() == files
+    /// Returns the prepared file diffs in order without cloning.
+    pub fn files(&self) -> &[rune_kit::diff::FileDiff] {
+        self.prepared.files()
     }
 
-    /// Whether `self` carries the same diff files, sole sides, full texts, and view modes as
+    /// Returns the retained `Side::New` full-file source text for `file` (attached or deferred)
+    /// without promoting or evicting any other cached entry.
+    pub fn source_text(&self, file: usize) -> Option<&Arc<str>> {
+        self.syntax.source_text(file)
+    }
+
+    /// Whether `self` carries the same diff files, attached full texts, and view modes as
     /// `current`, so an unchanged live refresh can skip swapping state and bumping `stamp`.
     pub fn matches_state(
         &self,
@@ -414,58 +404,11 @@ impl PreparedDiffDoc {
         diff_mode: rune_kit::diff::DiffMode,
         expand_mode: ExpandMode,
     ) -> bool {
-        current.mode == diff_mode
-            && current.expand_mode == expand_mode
-            && self.only == current.only
-            && self.files_match(&current.files, &current.sole_sides)
-            && self.full_texts.matches(&current.full_texts)
-    }
-
-    fn from_state_with_files(
-        s: DiffDocState,
-        files: Vec<rune_kit::diff::FileDiff>,
-        sole_sides: Vec<Option<rune_kit::diff::Side>>,
-    ) -> Self {
-        Self {
-            files,
-            sole_sides,
-            full_texts: s.full_texts,
-            ui: s.ui,
-            mode: s.mode,
-            expand_mode: s.expand_mode,
-            wrap: s.wrap,
-            hide_file_headers: s.hide_file_headers,
-            only: s.only,
-            syntax_doc: s.syntax_doc,
-            content_id: s.content_id,
-            has_pending: s.has_pending,
-            last_hl_epoch: s.last_hl_epoch.get(),
-            chunks: s.chunks.into_inner(),
-            side_lines: s.side_lines,
-            gaps: s.gaps,
-            digits: s.digits,
-            columns: s.columns,
-            rows: s.rows,
-            file_rows: s.file_rows,
-            hunk_rows: s.hunk_rows,
-            rev: s.rev,
-            keys_rev: s.keys_rev,
-            visible: s.visible,
-            find: s.find,
-        }
-    }
-
-    pub(crate) fn from_state(mut s: DiffDocState) -> Self {
-        let raw = std::mem::replace(&mut s.files, empty_shared_files());
-        let files = Rc::unwrap_or_clone(raw);
-        let sole_sides = std::mem::replace(&mut s.sole_sides, empty_shared_sole_sides()).to_vec();
-        Self::from_state_with_files(s, files, sole_sides)
-    }
-
-    pub(crate) fn from_state_drop(mut s: DiffDocState) -> impl Send + 'static {
-        let raw = std::mem::replace(&mut s.files, empty_shared_files());
-        let files = into_send_files(raw).unwrap_or_default();
-        Self::from_state_with_files(s, files, Vec::new())
+        current.mode() == diff_mode
+            && current.expand_mode() == expand_mode
+            && self.hide_file_headers == current.hide_file_headers
+            && self.prepared.files() == current.files()
+            && current.syntax.attached_matches(&self.syntax, current.only(), current.can_reload_working_tree())
     }
 
     pub fn into_state(self) -> DiffDocState {
@@ -473,58 +416,19 @@ impl PreparedDiffDoc {
     }
 
     /// Converts into a live [`DiffDocState`], reusing an already-resident shared `Rc<Vec<FileDiff>>`
-    /// when `shared` matches `self.files` bit-for-bit (dropping the duplicate `Vec<FileDiff>`
+    /// when `shared` matches `self.prepared.files()` bit-for-bit (dropping any discarded files
     /// off the UI thread).
-    pub fn into_state_reusing(
-        self,
-        shared: Option<(&SharedFileDiffs, &SharedSoleSides)>,
-    ) -> DiffDocState {
-        let (files, sole_sides) = if let Some((cf, cs)) = shared
-            && self.files_match(cf, cs)
-        {
-            if !self.files.is_empty() {
-                drop_off_ui(self.files);
-            }
-            (Rc::clone(cf), Rc::clone(cs))
-        } else if self.files.is_empty() {
-            (empty_shared_files(), empty_shared_sole_sides())
-        } else {
-            (Rc::new(self.files), Rc::from(self.sole_sides))
-        };
-        DiffDocState {
-            files,
-            sole_sides,
-            full_texts: self.full_texts,
-            ui: self.ui,
-            mode: self.mode,
-            expand_mode: self.expand_mode,
-            wrap: self.wrap,
-            hide_file_headers: self.hide_file_headers,
-            only: self.only,
-            lines: rune_kit::line_selection::LineSelection::default(),
-            copy_side: rune_kit::diff::Side::New,
-            syntax_doc: self.syntax_doc,
-            content_id: self.content_id,
-            has_pending: self.has_pending,
-            last_hl_epoch: std::cell::Cell::new(self.last_hl_epoch),
-            chunks: std::cell::RefCell::new(self.chunks),
-            side_lines: self.side_lines,
-            gaps: self.gaps,
-            digits: self.digits,
-            columns: self.columns,
-            rows: self.rows,
-            file_rows: self.file_rows,
-            hunk_rows: self.hunk_rows,
-            rev: self.rev,
-            keys_rev: self.keys_rev,
-            visible_rows: 0..0,
-            view_w: std::cell::Cell::new(0.0), scroll: Default::default(),
-            heights: RowHeights::default(),
-            visible: self.visible,
-            reported: None,
-            nav: None,
-            cursor: None,
-            find: self.find,
+    pub fn into_state_reusing(self, shared: Option<&SharedFileDiffs>) -> DiffDocState {
+        let (state, discarded) = self.prepared.into_state_reusing(shared);
+        if let Some(old) = discarded {
+            drop_off_ui(old);
         }
+        DiffDocState::from_parts(
+            state,
+            self.expand_mode,
+            self.hide_file_headers,
+            self.syntax,
+            self.find_query,
+        )
     }
 }

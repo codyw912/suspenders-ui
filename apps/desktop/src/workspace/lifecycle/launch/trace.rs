@@ -6,6 +6,9 @@
 //! `plugins.started`, `server.answered`, `content.live`, `quit.saved`, `storage.flushed`, …)
 //! share one list.
 //!
+//! The file's run also records Rune's startup spans (`begin`): `perf/launch-spans.ts` pairs
+//! each step's `.begin` and `.end` marks and summarises them across launches.
+//!
 //! `pixels.stable` is the last frame after `content.live` that changed what the window shows, once
 //! nothing has changed for [`STILL`]: a fade still running keeps it back. "What it shows" is every
 //! element's place, opacity, scale, text and loop phase, hashed per frame (a frame drawn again
@@ -32,6 +35,7 @@ use rune::time::Instant;
 use rune::Tx;
 use rune::marks::mark;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{App, Route};
 
 /// How long a traced quit waits for live content before it quits anyway.
@@ -83,9 +87,31 @@ impl Io {
 #[cfg(not(target_arch = "wasm32"))]
 static LIVE_IO: OnceLock<Io> = OnceLock::new();
 static QUIT_SENT: AtomicBool = AtomicBool::new(false);
+/// True when this process was launched by a prior relaunch (`RUNE_RELAUNCH_AFTER`) or updater
+/// handoff (`RUNE_UPDATE_PREV_PID` / `OPENCODE_UPDATE_PREV_PID` / `RUNE_UPDATE_READY_FD` /
+/// `OPENCODE_UPDATE_READY_FD`), latched in `begin` before `rune::handoff::enter_main` scrubs
+/// `RUNE_UPDATE_*` and `OPENCODE_UPDATE_*`.
+static RELAUNCHED: AtomicBool = AtomicBool::new(false);
+
+fn relaunched_env() -> bool {
+    [
+        "RUNE_RELAUNCH_AFTER",
+        "RUNE_UPDATE_PREV_PID",
+        "OPENCODE_UPDATE_PREV_PID",
+        "RUNE_UPDATE_READY_FD",
+        "OPENCODE_UPDATE_READY_FD",
+    ]
+    .into_iter()
+    .any(|key| std::env::var_os(key).is_some())
+}
+
+fn relaunched() -> bool {
+    RELAUNCHED.load(Ordering::Acquire) || relaunched_env()
+}
 /// The last frame drawn after `content.live`, until the window has been still for [`STILL`].
 static LAST_DRAWN: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 /// What each window's last frame showed, hashed (`drawn`), by window id.
+#[cfg(not(target_arch = "wasm32"))]
 static SHOWN: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
 /// When it was: `pixels.stable`.
 static STABLE: OnceLock<Instant> = OnceLock::new();
@@ -115,12 +141,22 @@ fn arm(slot: &std::sync::Mutex<Option<Instant>>, at: Instant, tx: &mut Tx) {
 /// First thing in `main`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn begin() {
+    if relaunched_env() {
+        RELAUNCHED.store(true, Ordering::Release);
+    }
     BOOT.get_or_init(|| {
         let at = Instant::now();
         let (created, now) = process_clock();
         Boot { at, since_created: now.saturating_sub(created).saturating_mul(100), created, faults: page_faults(), #[cfg(target_os = "windows")] tsc: tsc() }
     });
     mark("main.entered");
+    // A run that writes a trace file times Rune's startup spans too (`startup.<step>.begin` /
+    // `.end` in `marks_ns`, an outcome under the step's name in `notes`), before the window and
+    // its first frame start them. Not `on()`: `--launch-marks` and a traced quit alone keep the
+    // spans off, as an untraced run does unless `RUNE_STARTUP_SPANS=1` asks for them.
+    if crate::arg("--launch-trace").is_some() {
+        rune::marks::record_spans();
+    }
     #[cfg(target_os = "windows")]
     super::io_trace::start();
 }
@@ -225,6 +261,7 @@ fn ns(t: Instant) -> u64 {
 /// After a frame drew: the first with the session's messages, and the first with live content
 /// (the window's server answered and Home, a draft or the session with messages shows), then
 /// each frame that changed what the window shows, until `pixels.stable`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn drawn(rt: &rune::Runtime<App>) {
     if !on() {
         return;
@@ -353,10 +390,10 @@ pub fn poll(tx: &mut Tx) {
     if !QUIT_SENT.swap(true, Ordering::Relaxed) {
         mark("quit.requested");
         // `--launch-trace-relaunch`: the quit is a Restart (an update's relaunch), once: the copy it
-        // starts (`RUNE_RELAUNCH_AFTER`) quits as a traced run does, appending its own line.
-        if crate::flag("--launch-trace-relaunch") && std::env::var_os("RUNE_RELAUNCH_AFTER").is_none() {
-            crate::background_notice::mark_relaunch();
-            tx.relaunch();
+        // starts (`RUNE_RELAUNCH_AFTER` or an updater handoff) quits as a traced run does, appending
+        // its own line.
+        if crate::flag("--launch-trace-relaunch") && !relaunched() {
+            crate::background_notice::relaunch(tx);
         } else {
             tx.quit();
         }

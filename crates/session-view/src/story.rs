@@ -154,7 +154,7 @@ impl ComposerHost for Host {
             opencode_kit::model::set_user_files(&mid, files);
         }
         if let Some(t) = self.talk.borrow_mut().as_mut() {
-            t.messages.push(Message::User { id: mid.clone(), text });
+            t.messages.push(Message::User { id: mid.clone(), text: text.into() });
         }
         let focused = self.edit.focused;
         self.edit = TextEdit::new("");
@@ -241,8 +241,8 @@ pub fn view(s: &Host, cx: &mut Cx<Host>) -> El {
         .h_full()
         .radius(10.0)
         .fill(p.bg_base)
-        .box_shadow(Pal::ring_out(p.ring))
         .shadow(1.0, 2.0, p.shadow)
+        .box_shadow(Pal::ring_out(p.ring))
         .clip_soft(0.0)
         .child(body)
         .children(s.show_composer.then(|| dock(s, p)));
@@ -276,7 +276,7 @@ pub fn open_read_only(s: &mut Host, _tx: &mut Play<Host>) {
 pub fn toggle_fold(s: &mut Host, tx: &mut Tx) {
     let last = s.with_transcript(SESSION_ID, |t| {
         t.messages.iter().rev().find_map(|m| match m {
-            Message::User { id, text } if text.lines().count() > crate::fold::OVER => Some(id.clone()),
+            Message::User { id, text } if text.with_str(|s| s.lines().count()) > crate::fold::OVER => Some(id.clone()),
             _ => None,
         })
     }).flatten();

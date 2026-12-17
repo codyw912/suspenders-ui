@@ -5,14 +5,16 @@
 //! session is off screen isn't read when it changes, only marked stale (`Outdated`), and reads
 //! when its session shows.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use opencode_code_view::prepared::{Prepared, Prior};
 use opencode_kit::client::Server;
+use opencode_kit::wire_error::{WireError, WireKind};
 use rune::Waker;
 use rune::time::Instant;
+use rustc_hash::FxHashMap;
 
 use super::data::{FilePayload, fetch_live_file_payload};
 use super::{delimited, html};
@@ -91,6 +93,8 @@ pub(crate) fn step(state: Option<Read>, event: ReadEvent, next: u64) -> (Option<
 /// A read's answer, made ready on its worker.
 pub(crate) enum Body {
     Text(Prepared),
+    /// A Markdown file with its structure/virtualization plan precomputed off the UI thread.
+    Markdown(Prepared, Box<super::markdown::PrebuiltPlan>),
     /// An SVG: its source, byte length, and optional pre-queued decode handle (omitted when
     /// opened in forced source mode so huge SVGs never rasterize eagerly).
     Svg { text: Prepared, len: usize, image: Option<rune::Image> },
@@ -100,6 +104,10 @@ pub(crate) enum Body {
     /// A raster picture whose `Vec<u8> -> Arc<[u8]>` conversion, BLAKE3 hash, and decoder queue
     /// admission already ran off the UI thread (dropping this handle cancels any queued decode).
     Image { len: usize, image: Option<rune::Image> },
+    /// A PDF document's size and bounded bytes (`None` when larger than `pdf::MAX_PDF_BYTES`).
+    Pdf { len: usize, data: Option<Arc<[u8]>> },
+    /// The requested path resolved to a directory rather than a file.
+    Directory,
     Missing,
     Failed(opencode_kit::wire_error::WireError),
 }
@@ -107,6 +115,7 @@ pub(crate) enum Body {
 impl Body {
     /// Everything proportional to the file's size happens here, off the UI thread.
     fn prepare(
+        sid: &str,
         path: &str,
         payload: FilePayload,
         find: Option<String>,
@@ -119,6 +128,12 @@ impl Body {
                 let image = image_cache.map(|c| c.load(Arc::<[u8]>::from(text.as_bytes())));
                 Body::Svg { text: Prepared::new(text, find, prior), len, image }
             }
+            FilePayload::Text(text)
+                if super::markdown::is_markdown(path) && text.len() <= super::markdown::RENDER_LIMIT =>
+            {
+                let plan = super::markdown::precompute_plan(sid, path, &text);
+                Body::Markdown(Prepared::new(text, find, prior), Box::new(plan))
+            }
             FilePayload::Text(text) => Body::Text(Prepared::new(text, find, prior)),
             FilePayload::Html { source, document } => Body::Html(Prepared::new(source, find, prior), document),
             FilePayload::Table { source, document } => Body::Table(Prepared::new(source, find, prior), document),
@@ -128,14 +143,21 @@ impl Body {
                 let image = image_cache.map(|c| c.load(bytes));
                 Body::Image { len, image }
             }
+            FilePayload::Pdf(bytes) => {
+                let len = bytes.len();
+                let data = (len <= super::pdf::MAX_PDF_BYTES).then(|| Arc::<[u8]>::from(bytes));
+                Body::Pdf { len, data }
+            }
+            FilePayload::PdfTooLarge(len) => Body::Pdf { len, data: None },
+            FilePayload::Directory => Body::Directory,
             FilePayload::Missing => Body::Missing,
             FilePayload::Failed(e) => Body::Failed(e),
         }
     }
 
-    /// The file's own content (text, binary or a picture), not a missing file or a failure.
+    /// The file's own content (text, binary or a picture), not a directory, missing file or a failure.
     pub(crate) fn content(&self) -> bool {
-        !matches!(self, Body::Missing | Body::Failed(_))
+        !matches!(self, Body::Directory | Body::Missing | Body::Failed(_))
     }
 }
 
@@ -151,7 +173,7 @@ pub(crate) struct Landed {
 
 /// Every file's reads in this window.
 pub struct Reads {
-    states: HashMap<(String, String), Read>,
+    states: FxHashMap<(String, String), Read>,
     next: u64,
     sender: Sender<Landed>,
     landed: Receiver<Landed>,
@@ -161,7 +183,7 @@ pub struct Reads {
 impl Default for Reads {
     fn default() -> Self {
         let (sender, landed) = channel();
-        Self { states: HashMap::new(), next: 0, sender, landed, waker: None }
+        Self { states: FxHashMap::default(), next: 0, sender, landed, waker: None }
     }
 }
 
@@ -172,14 +194,27 @@ impl Reads {
 
     fn step(&mut self, sid: &str, path: &str, event: ReadEvent) -> ReadEffect {
         let key = (sid.to_owned(), path.to_owned());
-        let (state, effect) = step(self.states.get(&key).copied(), event, self.next + 1);
+        let entry = self.states.entry(key);
+        let cur = match &entry {
+            Entry::Occupied(e) => Some(*e.get()),
+            Entry::Vacant(_) => None,
+        };
+        let (state, effect) = step(cur, event, self.next + 1);
         if matches!(effect, ReadEffect::Start { .. } | ReadEffect::ShowThenStart { .. }) {
             self.next += 1;
         }
-        match state {
-            Some(s) => self.states.insert(key, s),
-            None => self.states.remove(&key),
-        };
+        match (entry, state) {
+            (Entry::Occupied(mut e), Some(s)) => {
+                e.insert(s);
+            }
+            (Entry::Vacant(v), Some(s)) => {
+                v.insert(s);
+            }
+            (Entry::Occupied(e), None) => {
+                e.remove();
+            }
+            (Entry::Vacant(_), None) => {}
+        }
         effect
     }
 
@@ -223,7 +258,28 @@ impl Reads {
     }
 
     pub fn running(&self, sid: &str, path: &str) -> bool {
-        matches!(self.states.get(&(sid.to_owned(), path.to_owned())), Some(Read::Reading { .. }))
+        if !self.has_active() {
+            return false;
+        }
+        if self.states.len() <= 32 {
+            self.states
+                .iter()
+                .any(|((s, p), r)| s == sid && p == path && matches!(r, Read::Reading { .. }))
+        } else {
+            matches!(self.states.get(&(sid.to_owned(), path.to_owned())), Some(Read::Reading { .. }))
+        }
+    }
+
+    /// True when any file read is currently in flight on a background worker.
+    pub fn has_active(&self) -> bool {
+        self.states.values().any(|r| matches!(r, Read::Reading { .. }))
+    }
+
+    pub(crate) fn running_in<'a>(&'a self, sid: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.states
+            .iter()
+            .filter(move |((s, _), r)| s == sid && matches!(r, Read::Reading { .. }))
+            .map(|((_, p), _)| p.as_str())
     }
 
     pub fn stale(&self, sid: &str, path: &str) -> bool {
@@ -253,25 +309,75 @@ impl Reads {
         find: Option<String>,
         prior: Prior,
         image_cache: Option<Arc<rune::ImageCache>>,
+        local_pdf: Option<String>,
     ) {
         let key = (sid.to_owned(), path.to_owned());
         let (server, directory, sid, path) = (server.clone(), directory.to_owned(), sid.to_owned(), path.to_owned());
         let (sender, waker) = (self.sender.clone(), self.waker.clone());
         let spawned = rune::task::spawn("file-read", move || {
             let started = Instant::now();
-            let payload = fetch_live_file_payload(&server, &directory, &path);
+            let guard = ReadGuard { sender, waker, sid, path, attempt, started, done: false };
+            let payload = {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(local_path) = local_pdf {
+                    super::pdf::read_verified_local(&local_path)
+                } else {
+                    fetch_live_file_payload(&server, &directory, &guard.path)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = local_pdf;
+                    fetch_live_file_payload(&server, &directory, &guard.path)
+                }
+            };
             let fetched = Instant::now();
-            let body = Body::prepare(&path, payload, find, prior, image_cache);
-            let times = [started, fetched, Instant::now()];
-            if sender.send(Landed { sid, path, attempt, body, times }).is_ok()
-                && let Some(w) = waker
-            {
-                w();
-            }
+            let body = Body::prepare(&guard.sid, &guard.path, payload, find, prior, image_cache);
+            guard.finish(body, [started, fetched, Instant::now()]);
         });
         if let Err(e) = spawned {
-            eprintln!("file read didn't start: {e}");
+            opencode_kernel::diag_eprintln!("file read didn't start: {e}");
             self.states.remove(&key);
         }
+    }
+}
+
+/// Delivers the completed (or failed fallback) [`Landed`] result on drop so a worker unwind never
+/// leaves [`Reads`] wedged in [`Read::Reading`].
+struct ReadGuard {
+    sender: Sender<Landed>,
+    waker: Option<Waker>,
+    sid: String,
+    path: String,
+    attempt: u64,
+    started: Instant,
+    done: bool,
+}
+
+impl ReadGuard {
+    fn deliver(&mut self, body: Body, times: [Instant; 3]) {
+        self.done = true;
+        let sid = std::mem::take(&mut self.sid);
+        let path = std::mem::take(&mut self.path);
+        let landed = Landed { sid, path, attempt: self.attempt, body, times };
+        if self.sender.send(landed).is_ok()
+            && let Some(w) = self.waker.take()
+        {
+            w();
+        }
+    }
+
+    fn finish(mut self, body: Body, times: [Instant; 3]) {
+        self.deliver(body, times);
+    }
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let now = Instant::now();
+        let err = WireError::new("GET", &self.path, WireKind::Other("File read interrupted".into()));
+        self.deliver(Body::Failed(err), [self.started, now, now]);
     }
 }

@@ -9,7 +9,7 @@ pub const PACER: Knob = Knob::choice("Input pacer", &["Drip", "Off"], 0)
     .hints(&["Smooth leaky-bucket drip", "Render every delta immediately"]);
 
 /// Vertical bottom soft-edge feather height in points.
-pub const FEATHER: Knob = Knob::new("Feather", 0.0, 48.0, 24.0)
+pub const FEATHER: Knob = Knob::new("Feather", 0.0, 48.0, 14.0)
     .step(2.0)
     .about("Points the vertical bottom edge feathers over");
 
@@ -32,12 +32,31 @@ pub fn stream_edge(k: &Knobs) -> StreamEdge {
     StreamEdge {
         mask_max: feather,
         floor: 0.0,
-        shrink: 300.0,
+        shrink: 240.0,
         clip: true,
         overflow: false,
         word_fade: fade,
-        line_lag: true,
+        line_lag: false,
         ..edge::FEATHER
+    }
+}
+
+/// Like [`stream_edge`], suppressing decorative per-word ink fade and vertical bottom-edge
+/// feather when `suppress_decorative` is active on settled software renderers.
+pub fn stream_edge_for(k: &Knobs, suppress_decorative: bool) -> StreamEdge {
+    if suppress_decorative {
+        StreamEdge {
+            mask_max: 0.0,
+            floor: 0.0,
+            shrink: 240.0,
+            clip: false,
+            overflow: false,
+            word_fade: 0.0,
+            line_lag: false,
+            ..edge::FEATHER
+        }
+    } else {
+        stream_edge(k)
     }
 }
 

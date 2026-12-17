@@ -2,7 +2,11 @@
 
 pub use opencode_feature_terminal_surface::*;
 
+pub(crate) mod split;
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 pub mod story;
+
+pub(crate) use self::split::{TERMINAL_SURFACE_SPLIT, flush_persisted};
 
 use std::path::PathBuf;
 
@@ -10,11 +14,11 @@ use opencode_kernel::{Feature, KernelBuilder, OverlayRegistration, Slot};
 use opencode_kit::client::Server;
 use opencode_kit::persistent_pty::PersistentPtyInfo;
 use rune::{Drag, KeyEvent, PointerPress, Tx, Waker};
-use rune_knobs::Knobs;
 use serde_json::Value;
-use terminal::{RestoreState, TerminalConfig, TerminalTheme};
+#[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
+use terminal::{RestoreState, TerminalConfig};
+use terminal::TerminalTheme;
 
-use crate::jobs::Apply;
 use crate::panels::{DockPlacement, SessionPane};
 use crate::{App, Source};
 
@@ -36,14 +40,23 @@ fn from_session_pane(pane: SessionPane) -> PaneTarget {
 
 fn write_terminal_storage_batch(
     namespace: &'static str,
-    prefix: String,
+    server: String,
     rows: Vec<(String, persist::BatchRow)>,
+    prune_omitted: bool,
 ) {
     crate::storage::with_storage(move |s| {
-        // Evicted workspaces (past the 20 kept) leave with the save that dropped them.
-        for (key, _) in s.state().items(namespace).unwrap_or_default() {
-            if key.starts_with(&prefix) && !rows.iter().any(|(k, _)| *k == key) {
-                s.state().delete(namespace, &key);
+        // Evicted workspaces (past the 20 kept) and skipped corrupt rows leave with the save that
+        // dropped them without reading or cloning 2,000-row VT values (resident keys stay intact
+        // across `trim_cold`), but only once stored workspaces have been taken in (`Saved::Taken`).
+        // Match the exact owning server via `split_workspace_row_key` so a prefix like
+        // `https://host` never prunes sibling ports such as `https://host:4096`.
+        if prune_omitted {
+            for key in s.state().keys(namespace).unwrap_or_default() {
+                if persist::split_workspace_row_key(&key).is_some_and(|(owner, _)| owner == server.as_str())
+                    && !rows.iter().any(|(k, _)| *k == key)
+                {
+                    s.state().delete(namespace, &key);
+                }
             }
         }
         for (key, value) in rows {
@@ -64,31 +77,63 @@ pub(crate) static TERMINAL: Slot<TerminalPane> = Slot::new();
 
 /// Drops cached terminal shell detection for `base` (or all servers when `None`).
 pub(crate) fn invalidate_terminal_shell(s: &App, base: Option<&str>) {
-    calls::invalidate_server_shell(s, base);
+    split::invalidate_server_shell(s, base);
+}
+
+/// Updates the terminal custom font if the `terminal_surface` chunk has loaded (otherwise applied on load).
+pub(crate) fn set_custom_font(name: &str) {
+    split::set_custom_font_hook(name);
 }
 
 impl TerminalSurfaceHost for App {
-    fn terminal(&self) -> &TerminalPane {
-        self.kernel.slots.get(&TERMINAL)
+    crate::kernel::impl_app_slot_methods!(TERMINAL => get: terminal, untracked: terminal_untracked, mut: terminal_mut -> TerminalPane);
+    crate::kernel::delegate_app_host_methods!(
+        session_directory, draft_directory, is_story_stage, live_server_ref,
+        is_composer_focused, narrow_width, knobs, read_write_json,
+        is_side_focused, close_side_tab,
+    );
+    crate::kernel::forward_app_methods! {
+        fn side_tab_visible(&self, key: &str) -> bool;
+        fn hide_side_tab(&mut self, key: &str, tx: &mut Tx);
+        fn close_side_tab_from_key(&mut self, key: &str, tx: &mut Tx);
+        fn side_tab_gesture(&mut self, key: &str, title: &str, draggable: bool, shown: bool, drag: &Drag, tx: &mut Tx);
     }
+    crate::kernel::impl_app_spawn_reply_job!(TerminalJob, execute_job, apply_reply);
 
-    fn terminal_mut(&mut self) -> &mut TerminalPane {
-        self.kernel.slots.get_mut(&TERMINAL)
-    }
-
-    fn session_directory(&self, sid: &str) -> Option<&str> {
-        self.session(sid).map(|s| s.directory.as_str())
-    }
-
-    fn draft_directory(&self) -> &str {
-        self.draft_dir()
-    }
-
-    fn is_story_stage(&self) -> bool {
-        self.fixture_run.stage.is_some()
+    fn terminal_palette(
+        &self,
+        system_dark: bool,
+        system_contrast: Option<rune::SystemContrast>,
+        increased_contrast: bool,
+    ) -> std::sync::Arc<opencode_ui::palette::Pal> {
+        let settings = rune::Tracked::untracked(&self.settings);
+        let settings_open = self
+            .kernel
+            .slots
+            .try_untracked(&crate::settings::SETTINGS_SCREEN)
+            .is_some_and(|screen| screen.is_open());
+        let theme_id = if settings_open
+            && let Some(preview) = self
+                .kernel
+                .slots
+                .try_untracked(&crate::settings::SETTINGS_PAGES)
+                .and_then(|pages| pages.theme_picker.preview_id())
+        {
+            preview
+        } else {
+            settings.theme.as_str()
+        };
+        match system_contrast {
+            Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
+            None => crate::themes::set_active(theme_id),
+        }
+        crate::themes::set_raised_contrast(increased_contrast);
+        let dark = settings.is_dark(system_contrast.map(|c| c.window), system_dark);
+        crate::palette::pal(dark)
     }
 
     fn poll_story_variant(&mut self) -> bool {
+        #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
         if self.fixture_run.stage.is_some()
             && self.kernel.slots.get(&TERMINAL).story.needs_rebuild(*self.fixture_run.variant)
         {
@@ -98,10 +143,16 @@ impl TerminalSurfaceHost for App {
         false
     }
 
-    fn live_server(&self) -> Option<&Server> {
-        match &*self.source {
-            Source::Live { server, .. } => Some(server),
-            Source::Fixture => None,
+    fn is_checked_out_server_routed(&self) -> bool {
+        use crate::servers::runtime::{active, desired, same_peer_key};
+        let current = active(self);
+        match &*self.route {
+            crate::Route::Session { server, .. } => same_peer_key(server, current),
+            crate::Route::Draft(id) => match self.tabs.iter().find(|t| t.id == *id) {
+                Some(tab) => same_peer_key(&tab.server, current),
+                None => same_peer_key(&crate::projects::home::server(self), current),
+            },
+            crate::Route::Home | crate::Route::Automations => same_peer_key(&desired(self), current),
         }
     }
 
@@ -113,19 +164,35 @@ impl TerminalSurfaceHost for App {
     }
 
     fn is_window_blurred(&self) -> bool {
-        self.plugins.window_blurred.get()
+        rune::Tracked::untracked(&self.plugins).window_blurred.get()
     }
 
-    fn is_composer_focused(&self) -> bool {
-        self.composer.focused
-    }
-
-    fn narrow_width(&self) -> f32 {
-        self.layout.narrow.width()
-    }
-
-    fn knobs(&self) -> &Knobs {
-        &self.diag.knobs
+    fn narrow_terminal_active(&self) -> bool {
+        if self.fixture_run.stage.is_some()
+            || self
+                .kernel
+                .slots
+                .try_untracked(&crate::settings::SETTINGS_SCREEN)
+                .is_some_and(|screen| screen.is_open())
+        {
+            return false;
+        }
+        let narrow = &rune::Tracked::untracked(&self.layout).narrow;
+        if !narrow.is_narrow() || narrow.tabs.is_open() || narrow.more.is_open() {
+            return false;
+        }
+        let sid = match rune::Tracked::untracked(&self.route) {
+            crate::Route::Session { server, id }
+                if crate::servers::runtime::same_peer_key(
+                    server,
+                    crate::servers::runtime::active(self),
+                ) =>
+            {
+                Some(id.as_str())
+            }
+            _ => None,
+        };
+        narrow.view.shown(sid).starts_with("terminal:")
     }
 
     fn terminal_font(&self) -> (usize, &str) {
@@ -144,6 +211,14 @@ impl TerminalSurfaceHost for App {
         self.settings.terminal_option_meta
     }
 
+    fn terminal_leader_key(&self) -> Option<rune::Chord> {
+        self.settings.terminal_leader_key()
+    }
+
+    fn intercept_terminal_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> TerminalKeyIntercept {
+        crate::key_sequence::terminal_key(self, ev, tx)
+    }
+
     fn terminal_marks(&self) -> &[String] {
         &self.settings.terminal_marks
     }
@@ -159,22 +234,28 @@ impl TerminalSurfaceHost for App {
         }
     }
 
-    fn read_json(&self, ns: &str, key: &str) -> Option<Value> {
-        crate::storage::json(ns, key)
-    }
-
-    fn write_json(&self, ns: &str, key: &str, value: &Value) {
-        crate::storage::set_json(ns, key, value);
-    }
-
     fn load_storage_namespace(&self, ns: &str) {
+        if crate::storage::is_loading_state(ns) {
+            return;
+        }
         let ns = ns.to_owned();
-        crate::storage::with_storage(move |s| s.state().load(&[ns.as_str()], None));
+        crate::storage::with_storage(move |s| {
+            s.state().load(&[ns.as_str()], Some(Box::new(crate::storage::wake_all)));
+        });
     }
 
-    fn storage_items(&self, ns: &str) -> Option<Vec<(String, String)>> {
-        crate::storage::items(ns)
-            .map(|rows| rows.into_iter().map(|(k, v)| (k, (*v).to_owned())).collect())
+    fn storage_items(&self, ns: &str) -> Option<Vec<(String, std::sync::Arc<str>)>> {
+        if let Some(rows) = crate::storage::items(ns) {
+            return Some(rows);
+        }
+        if crate::storage::has_evicted_state(ns) {
+            self.load_storage_namespace(ns);
+        }
+        None
+    }
+
+    fn storage_namespace_pending(&self, ns: &str) -> bool {
+        crate::storage::has_evicted_state(ns) || crate::storage::is_loading_state(ns)
     }
 
     fn terminal_storage_writer(&self) -> Option<persist::StorageBatchWriter> {
@@ -182,7 +263,11 @@ impl TerminalSurfaceHost for App {
     }
 
     fn terminal_storage_reader(&self) -> Option<persist::StorageRowReader> {
-        Some(|ns, key| crate::storage::json(ns, key))
+        Some(|ns, key| match crate::storage::json_cold(ns, key) {
+            crate::storage::ColdJson::Present(v) => persist::StorageRowRead::Present(v),
+            crate::storage::ColdJson::Absent => persist::StorageRowRead::Absent,
+            crate::storage::ColdJson::Unavailable => persist::StorageRowRead::Unavailable,
+        })
     }
 
     fn open_link(&mut self, sid: &str, href: &str, tx: &mut Tx) {
@@ -194,7 +279,7 @@ impl TerminalSurfaceHost for App {
             Some(sid),
             href,
             crate::surfaces::browser::links::LinkSource::Terminal,
-            Some(shift),
+            crate::surfaces::browser::links::LinkOpen::Shift(shift),
             tx,
         );
     }
@@ -253,18 +338,10 @@ impl TerminalSurfaceHost for App {
         crate::plugin_host::commands::takes_chord(self, ev, tx)
     }
 
-    fn is_side_focused(&self) -> bool {
-        self.kernel.slots.get(&crate::panels::SIDE).focus.is_focused()
-    }
-
     fn focused_pane_shown_tab(&self) -> Option<String> {
         let pane = self.kernel.slots.get(&crate::panels::SIDE).active_pane_focus;
         let visible = if pane == SessionPane::Bottom { self.bottom_open() } else { self.side_open() };
         visible.then(|| self.pane_shown_tab(pane)).flatten()
-    }
-
-    fn side_tab_visible(&self, key: &str) -> bool {
-        App::side_tab_visible(self, key)
     }
 
     fn session_has_terminal_tabs(&self, sid: &str) -> bool {
@@ -281,12 +358,15 @@ impl TerminalSurfaceHost for App {
         let h = if self.dock_placement() == DockPlacement::Bottom {
             self.bottom_height()
         } else {
-            744.0 / *self.zoom
+            744.0 / self.effective_zoom()
         };
         (w, h)
     }
 
     fn focus_side_pane(&mut self, tab: Option<(&str, &str)>) {
+        if !self.is_checked_out_server_routed() {
+            return;
+        }
         self.composer.focused = false;
         self.kernel.slots.get_mut(&crate::panels::SIDE).focus.focus();
         if let Some((sid, key)) = tab {
@@ -300,159 +380,60 @@ impl TerminalSurfaceHost for App {
     }
 
     fn show_side_tab(&mut self, sid: &str, key: &str, target: Option<PaneTarget>) {
+        if !self.is_checked_out_server_routed() {
+            return;
+        }
         App::show_side_tab(self, sid, key, target.map(to_session_pane));
     }
 
     fn show_pane_tab(&mut self, sid: &str, key: &str, target: Option<PaneTarget>, tx: &mut Tx) {
+        if !self.is_checked_out_server_routed() {
+            return;
+        }
         let pane = target.map(to_session_pane);
         App::show_pane_tab(self, tx, |s| s.show_side_tab(sid, key, pane));
     }
 
-    fn hide_side_tab(&mut self, key: &str, tx: &mut Tx) {
-        App::hide_side_tab(self, key, tx);
-    }
-
-    fn close_side_tab(&mut self, key: &str, tx: &mut Tx) {
-        App::close_side_tab(self, key, tx);
-    }
-
-    fn side_tab_gesture(&mut self, key: &str, title: &str, draggable: bool, shown: bool, drag: &Drag, tx: &mut Tx) {
-        App::side_tab_gesture(self, key, title, draggable, shown, drag, tx);
-    }
-
-    fn spawn_job(&mut self, job: TerminalJob) {
-        self.job(move |srv| {
-            let reply = execute_job(srv, job);
-            Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)) as Apply
-        });
-    }
 }
 
 impl App {
-    pub(crate) fn select_session_terminal(&mut self, sid: &str, id: &str, focus: bool) {
-        select_session_terminal(self, sid, id, focus);
-    }
-
-    pub(crate) fn live_terminals(&self) -> Option<(Server, bool)> {
-        live_terminals(self)
-    }
-
-    pub(crate) fn terminal_dark(&self) -> bool {
-        terminal_dark(self)
-    }
-
-    pub fn terminal_waker(&self) -> Waker {
-        terminal_waker(self)
-    }
-
-    pub fn terminal_workspace_key_for_session(&self, session_id: &str) -> String {
-        terminal_workspace_key_for_session(self, session_id)
-    }
-
+    pub(crate) fn live_terminals(&self) -> Option<(Server, bool)> { split::live_terminals(self) }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
+    pub(crate) fn terminal_dark(&self) -> bool { terminal_dark(self) }
+    pub fn terminal_waker(&self) -> Waker { split::terminal_waker(self) }
+    pub fn terminal_workspace_key_for_session(&self, session_id: &str) -> String { split::workspace_key_for_session(self, session_id) }
     pub fn active_terminal_workspace_key(&self) -> Option<String> {
-        active_terminal_workspace_key(self)
+        self.active_session_id().map(|sid| split::workspace_key_for_session(self, sid))
     }
-
-    pub fn ensure_workspace_ready(&mut self, ws_key: &str) {
-        ensure_workspace_ready(self, ws_key, calls::After::Nothing);
+    pub fn open_terminal_for_session(&mut self, sid: &str, new_tab: bool) -> Option<String> { split::open_for_session(self, sid, new_tab) }
+    pub fn focus_terminal_surface(&mut self) { split::focus_surface(self); }
+    #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
+    pub fn terminal_tab_mut(&mut self, ws_key: &str, tab_id: &str) -> Option<&mut TerminalTab> { terminal_tab_mut(self, ws_key, tab_id) }
+    pub fn select_terminal_tab(&mut self, ws_key: &str, tab_id: &str) { split::select_tab(self, ws_key, tab_id); }
+    pub fn select_adjacent_terminal_tab(&mut self, ws_key: &str, offset: i32, tx: &mut Tx) -> bool { split::select_adjacent_tab(self, ws_key, offset, tx) }
+    pub fn close_terminal_tab(&mut self, ws_key: &str, tab_id: &str, tx: &mut Tx) { split::close_tab(self, ws_key, tab_id, tx); }
+    pub(crate) fn start_terminal(&self, sid: &str, title: Option<String>, cwd: Option<String>, command: Option<String>, args: Vec<String>) -> Result<PersistentPtyInfo, String> {
+        split::start_terminal(self, sid, title, cwd, command, args)
     }
-
-    pub fn open_terminal_for_session(&mut self, sid: &str, new_tab: bool) -> Option<String> {
-        open_terminal_for_session(self, sid, new_tab)
-    }
-
-    pub fn focus_terminal_surface(&mut self) {
-        focus_terminal_surface(self);
-    }
-
-    pub fn terminal_tab_mut(&mut self, ws_key: &str, tab_id: &str) -> Option<&mut TerminalTab> {
-        terminal_tab_mut(self, ws_key, tab_id)
-    }
-
-    pub fn select_terminal_tab(&mut self, ws_key: &str, tab_id: &str) {
-        select_terminal_tab(self, ws_key, tab_id);
-    }
-
-    pub fn select_adjacent_terminal_tab(&mut self, ws_key: &str, offset: i32, tx: &mut Tx) -> bool {
-        select_adjacent_terminal_tab(self, ws_key, offset, tx)
-    }
-
-    pub fn close_terminal_tab(&mut self, ws_key: &str, tab_id: &str, tx: &mut Tx) {
-        close_terminal_tab(self, ws_key, tab_id, tx);
-    }
-
-    pub fn new_terminal_in(&mut self, ws_key: &str) -> Option<String> {
-        new_terminal_in(self, ws_key, calls::After::Nothing)
-    }
-
-    pub(crate) fn start_terminal(
-        &self,
-        sid: &str,
-        title: Option<String>,
-        cwd: Option<String>,
-        command: Option<String>,
-        args: Vec<String>,
-    ) -> Result<PersistentPtyInfo, String> {
-        start_terminal(self, sid, title, cwd, command, args)
-    }
-
-    pub(crate) fn adopt_terminal(&mut self, sid: &str, info: PersistentPtyInfo) {
-        adopt_terminal(self, sid, info);
-    }
-
+    pub(crate) fn adopt_terminal(&mut self, sid: &str, info: PersistentPtyInfo) { split::adopt(self, sid, info); }
+    #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
     #[allow(clippy::too_many_arguments)]
-    pub fn insert_stream_terminal(
-        &mut self,
-        ws_key: &str,
-        id: &str,
-        title: &str,
-        title_number: usize,
-        config: TerminalConfig,
-        restore: Option<RestoreState>,
-        initial_bytes: &[u8],
-    ) -> Option<String> {
+    pub fn insert_stream_terminal(&mut self, ws_key: &str, id: &str, title: &str, title_number: usize, config: TerminalConfig, restore: Option<RestoreState>, initial_bytes: &[u8]) -> Option<String> {
         insert_stream_terminal(self, ws_key, id, title, title_number, config, restore, initial_bytes)
     }
-
-    pub fn poll_terminal(&mut self, tx: &mut Tx) -> bool {
-        poll_terminal(self, tx)
-    }
-
-    pub(crate) fn terminal_focus(&self) -> Option<(String, String)> {
-        terminal_focus(self)
-    }
-
-    pub(crate) fn create_terminal_tab(&mut self, pane: Option<SessionPane>, tx: &mut Tx) {
-        create_terminal_tab(self, pane.map(from_session_pane), tx);
-    }
-
-    pub(crate) fn toggle_terminal(&mut self, tx: &mut Tx) {
-        toggle_terminal(self, tx);
-    }
-
-    pub(crate) fn first_terminal(&mut self, tx: &mut Tx) {
-        side_ops::first_terminal(self, tx);
-    }
-
-    pub fn apply_pty_event(&mut self, ty: &str, data: &Value) -> bool {
-        apply_pty_event(self, ty, data)
-    }
-
-    pub fn load_persisted_terminals(&mut self, server_base: &str) {
-        load_persisted_terminals(self, server_base);
-    }
-
-    pub fn queue_terminal_save(&mut self) {
-        queue_terminal_save(self);
-    }
-
-    pub fn ensure_terminal_workspace_hydrated(&mut self, ws_key: &str) -> bool {
-        ensure_terminal_workspace_hydrated(self, ws_key)
-    }
-
-    pub(crate) fn paste_into_terminal(&mut self, ws: &str, tab: &str, text: String, tx: &mut Tx) {
-        paste_into_terminal(self, ws, tab, text, tx);
-    }
+    pub fn poll_terminal(&mut self, tx: &mut Tx) -> bool { split::poll_panel_only(self, tx) }
+    pub(crate) fn terminal_focus(&self) -> Option<(String, String)> { split::terminal_focus(self) }
+    pub(crate) fn toggle_terminal(&mut self, tx: &mut Tx) { split::toggle(self, tx); }
+    pub fn apply_pty_event(&mut self, ty: &str, data: &Value) -> bool { split::apply_pty_event(self, ty, data) }
+    pub fn load_persisted_terminals(&mut self, server_base: &str) { split::load_persisted(self, server_base); }
+    pub fn queue_terminal_save(&mut self) { split::queue_save(self); }
+    pub fn ensure_terminal_workspace_hydrated(&mut self, ws_key: &str) -> bool { split::ensure_hydrated(self, ws_key) }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
+    pub(crate) fn paste_into_terminal(&mut self, ws: &str, tab: &str, text: String, tx: &mut Tx) { paste_into_terminal(self, ws, tab, text, tx); }
+    pub fn ensure_workspace_ready(&mut self, ws_key: &str) { split::ensure_workspace_ready(self, ws_key); }
+    pub fn new_terminal_in(&mut self, ws_key: &str) -> Option<String> { split::new_in(self, ws_key) }
+    pub(crate) fn create_terminal_tab(&mut self, pane: Option<SessionPane>, tx: &mut Tx) { split::create_tab(self, pane, tx); }
+    pub(crate) fn first_terminal(&mut self, tx: &mut Tx) { split::first_terminal(self, tx); }
 }
 
 /// Kernel feature registration for the Ghostty-VT terminal surface.
@@ -464,30 +445,36 @@ impl Feature<App> for TerminalSurfaceFeature {
     }
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
+        builder.register_slot(&TERMINAL_SURFACE_SPLIT);
+        #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
         builder.register_slot(&TERMINAL);
+        builder.add_setup("terminal.split_waker", |s, w| {
+            rune::split::set_stale_build_waker(w.clone());
+            s.kernel.slots.get_or_default_mut_untracked(&TERMINAL_SURFACE_SPLIT).set_waker(w);
+            #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
+            split::init_eager(s);
+        });
         builder.register_overlay(
             OverlayRegistration::<App>::new(paste::PASTE_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = &crate::palette::pal(s.dark(cx));
-                    paste::dialog(s, p, cx)
+                    split::render_overlay(s, cx, split::TerminalOverlay::Paste)
                 })
                 .above(crate::session_menu::RENAME_OVERLAY_ID)
-                .with_dismiss(|s, tx| paste::answer_paste(s, false, tx)),
+                .with_dismiss(|s, tx| split::dismiss_overlay(s, tx, split::TerminalOverlay::Paste)),
         );
         builder.register_overlay(
             OverlayRegistration::<App>::new(opencode_feature_terminal_surface::osc8::OSC8_OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
-                    let p = &crate::palette::pal(s.dark(cx));
-                    opencode_feature_terminal_surface::osc8::dialog(s, p, cx)
+                    split::render_overlay(s, cx, split::TerminalOverlay::Osc8)
                 })
                 .above(paste::PASTE_OVERLAY_ID)
-                .with_dismiss(|s, tx| opencode_feature_terminal_surface::osc8::answer(s, false, tx)),
+                .with_dismiss(|s, tx| split::dismiss_overlay(s, tx, split::TerminalOverlay::Osc8)),
         );
         // Known: `terminal.poll` reads `panels::SIDE` (`side_tab_visible`, `terminal_focus`)
         // for mount and `?1004` focus reports after `files.poll` (`finish_file_link`) opens side tabs.
         builder
             .schedule(crate::tick::stage::REACT_PANELS, "terminal.poll", |s, _, tx| {
-                crate::plugin_host::native::terminal::poll(s, tx)
+                split::poll_system(s, tx)
             })
             .after("files.poll");
     }

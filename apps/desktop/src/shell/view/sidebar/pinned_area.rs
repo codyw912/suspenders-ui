@@ -1,8 +1,10 @@
-//! Consolidated navigation's pinned area (`packages/app/src/shell/titlebar/pinned-area.tsx`,
-//! `pinned-area.css`, #64668): loose pinned sessions and accordion-collapsible colored pin groups,
-//! rendered vertically in side tabs / List and horizontally as icon-only pinned tabs in top tabs.
+//! Tabs mode's pinned area (`packages/app/src/shell/titlebar/pinned-area.tsx`, `pinned-area.css`,
+//! #64668): loose pinned sessions and accordion-collapsible colored pin groups, rendered vertically
+//! in side tabs and horizontally as icon-only pinned tabs in top tabs.
 
-use rune_kit::shell::{TabItemStatus, TabOrientation};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use rune_kit::shell::TabItemStatus;
 
 use super::*;
 use crate::popup::{self, Item, Menu, MenuButton as _};
@@ -18,13 +20,6 @@ pub(crate) static SESSIONS_STACK: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M3.5 3.5H12.5M1.5 5.5V12.5H14.5V5.5H12.5H3.5H1.5Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
 };
-
-/// Home's label and glyph (`homeLabel`, `titlebar.tsx:405-445`, `opencode#66594`):
-/// Sessions under Consolidated, Home otherwise; always uses `sessions-stack`.
-pub(crate) fn home_label(s: &App) -> (&'static str, &'static Icon) {
-    let label = if s.settings.navigation_prototype() { t!("sidebar.sessions") } else { t!("home.title") };
-    (label, &SESSIONS_STACK)
-}
 
 /// Group marker colors matching `pinned-area.css` (`--pinned-group-bg` / `--pinned-group-border`)
 /// and `tab-groups.css` (`--tab-group-pill-border`).
@@ -57,62 +52,70 @@ pub(crate) fn group_square(c: PinColor, dark: bool) -> El {
         .a11y_hidden()
 }
 
-fn hidden_dot(p: &Pal, mark: HiddenMark, vertical: bool) -> El {
+fn hidden_dot(p: &Pal, mark: HiddenMark) -> El {
     let dot = match mark {
         HiddenMark::Attention => Dot::Attention,
         HiddenMark::Failed => Dot::Failed,
         HiddenMark::Unread => Dot::Unread,
     };
-    let end = if vertical { 0.0 } else { -3.0 };
-    el().key("group-mark").pin(None, Some(-3.0), Some(end), None).child(status_dot(p, dot, DOT_BADGE))
+    // Centered on the 10×10 marker's top-end corner (auto-mirrored in RTL by `El::pin`).
+    // Vertical rows apply `.mx(3.0)` on the marker itself, so `-3.0` lands on the square's corner
+    // in both orientations.
+    el().key("group-mark").pin(None, Some(-3.0), Some(-3.0), None).child(status_dot(p, dot, DOT_BADGE))
 }
 
-/// Consolidated side tabs: pinned area above, divider, then unpinned open tabs, in their groups
-/// under Settings › Group tabs (`titlebar.tsx:708-729`).
-pub(crate) fn side_tabs(s: &App, p: &Pal) -> El {
-    let area = vertical(s, p, true);
-    let groups = crate::tabs::auto_groups::groups(s);
-    if area.is_none() && groups.is_none() {
-        return crate::view::tab_strip::tab_strip(s, p, "tabs", TabOrientation::Vertical, None, None);
-    }
-    let rest: Vec<usize> = match groups {
-        Some(_) => vec![],
-        None => s.tabs.iter().enumerate().filter(|(_, t)| s.tab_in_strip(t) && !pins::holds(s, t)).map(|(i, _)| i).collect(),
-    };
-    let mut content = col().key("consolidated-content").w_full().children(area);
-    if let Some(groups) = groups {
-        content = content.child(super::auto_sections::sections(s, p, &groups));
-    } else if !rest.is_empty() {
-        let tabs_h = rune::memo::layout_with("tabs-list", |r| r[3]).unwrap_or(rest.len() as f32 * 30.0);
-        let strip = col()
-            .key("consolidated-tabs")
-            .w_full()
-            .h(tabs_h)
-            .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-                tx.live_only();
-                s.strip_laid_out(r);
-            })
-            .child(crate::view::tab_strip::section_strip(s, p, "tabs", &rest, false));
-        content = content.child(strip);
-    }
-    let viewport = col().grow(1.0).shrink().min_h(0.0);
-    let scroll = session_view::scroller::scroller("consolidated-scroll").build::<App>(p, viewport, content);
-    col().key("consolidated").w_full().grow(1.0).shrink().min_h(0.0).child(scroll)
+/// Allocation-free check matching [`pins::visible_items`]: whether any pinned item belongs to a
+/// non-hidden server (subscribes to `PINS` and server visibility identically).
+fn has_visible_items(s: &App) -> bool {
+    pins::state(s).doc.items.iter().any(|item| match item {
+        PinItem::Session(r) => !crate::servers::registry::is_hidden(s, &r.server),
+        PinItem::Group(g) => g.sessions.iter().any(|r| !crate::servers::registry::is_hidden(s, &r.server)),
+    })
 }
 
-/// Vertical `PinnedArea` for side tabs (`divider = true`) and Consolidated List (`divider = false`).
+/// Vertical `PinnedArea` for side tabs, with a divider below it when `divider`.
 pub(crate) fn vertical(s: &App, p: &Pal, divider: bool) -> Option<El> {
+    if !has_visible_items(s) {
+        return None;
+    }
     let nav_order = s.nav_order();
     vertical_with_nav(s, p, divider, &nav_order)
 }
 
-/// Vertical `PinnedArea` using a caller-supplied `nav_order` (shared with `recent_consolidated`).
+#[derive(Clone, Copy)]
+struct VerticalPinCtx<'a> {
+    pal_key: (usize, u64, bool, bool, bool, u16),
+    icons_ver: (u64, u64),
+    scale_bits: u32,
+    locale_id: &'static str,
+    rtl: bool,
+    hover_none: bool,
+    show_hints: bool,
+    menu_on: Option<&'a Target>,
+}
+
+/// Vertical `PinnedArea` using a caller-supplied `nav_order`.
 pub(crate) fn vertical_with_nav(s: &App, p: &Pal, divider: bool, nav_order: &[String]) -> Option<El> {
-    let items = pins::visible_items(s);
-    if items.is_empty() {
+    if !has_visible_items(s) {
         return None;
     }
-    let show_hints = crate::tab_hints::shown(s);
+    let items = pins::visible_items(s);
+    // Keep enclosing `sidebar-list` subscribed to async project-icon loads even on per-row hits.
+    let _ = &*s.appearance_state.icons;
+    let menus = s.kernel.slots.get(&crate::session_menu::MENUS);
+    let ctx = VerticalPinCtx {
+        pal_key: (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
+        icons_ver: (
+            rune::Tracked::id(&s.appearance_state.icons),
+            rune::Tracked::version(&s.appearance_state.icons),
+        ),
+        scale_bits: session_view::scroller::device_scale().to_bits(),
+        locale_id: opencode_i18n::locale().id(),
+        rtl: opencode_i18n::direction() == opencode_i18n::Direction::Rtl,
+        hover_none: session_view::style::hover_none(),
+        show_hints: crate::tab_hints::shown(s),
+        menu_on: menus.on.as_ref(),
+    };
     let mut area = col()
         .key("pinned-area")
         .role("group")
@@ -125,8 +128,8 @@ pub(crate) fn vertical_with_nav(s: &App, p: &Pal, divider: bool, nav_order: &[St
     }
     for item in &items {
         area = match item {
-            PinItem::Session(r) => area.child(vertical_session(s, p, r, nav_order, show_hints)),
-            PinItem::Group(g) => area.child(vertical_group(s, p, g, nav_order, show_hints)),
+            PinItem::Session(r) => area.child(vertical_session(s, p, r, nav_order, ctx)),
+            PinItem::Group(g) => area.child(vertical_group(s, p, g, nav_order, ctx)),
         };
     }
     let has_unpinned = s.tabs.iter().any(|t| s.tab_in_strip(t) && !pins::holds(s, t));
@@ -139,13 +142,10 @@ pub(crate) fn vertical_with_nav(s: &App, p: &Pal, divider: bool, nav_order: &[St
 /// Horizontal `PinnedArea` for top tabs (`pinned-area.tsx`, `orientation="horizontal"`):
 /// leading divider, icon-only pinned sessions and outlined groups, trailing divider.
 pub(crate) fn horizontal(s: &App, p: &Pal) -> Option<El> {
-    if !(s.settings.navigation_prototype() || s.settings.new_navigation_enabled()) {
+    if !has_visible_items(s) {
         return None;
     }
     let items = pins::visible_items(s);
-    if items.is_empty() {
-        return None;
-    }
     let nav_order = s.nav_order();
     let show_hints = crate::tab_hints::shown(s);
     let sep = |key: &'static str| el().key(key).mx(4.0).w(1.0).h(16.0).fill(p.border_muted).a11y_hidden();
@@ -176,7 +176,7 @@ struct SessionDisplay<'a> {
 
 fn resolve_session<'a>(s: &'a App, r: &PinRef, nav_order: &[String]) -> SessionDisplay<'a> {
     let tab = s.tabs.iter().find(|t| !t.is_draft() && t.is(&r.server, &r.session_id));
-    let info = (r.server == *crate::servers::runtime::active(s)).then(|| s.session(&r.session_id)).flatten();
+    let info = (r.server == *crate::servers::runtime::active(s)).then(|| s.session_untracked(&r.session_id)).flatten();
     let closed = s.gestures.closed.entries().find(|c| c.tab.is(&r.server, &r.session_id));
     let raw_title = info
         .map(|i| &*i.title)
@@ -200,62 +200,97 @@ fn resolve_session<'a>(s: &'a App, r: &PinRef, nav_order: &[String]) -> SessionD
     SessionDisplay { title, project, status, muted, active, shortcut }
 }
 
-fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hints: bool) -> El {
+fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], ctx: VerticalPinCtx<'_>) -> El {
     let d = resolve_session(s, r, nav_order);
     let target = Target::on(&r.server, &r.session_id, Spot::Row);
-    let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
-    let avatar = crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, show_hints);
-    let mark = match d.status {
-        Some(TabItemStatus::Busy) => Some(session_view::style::tab_busy_glyph(&crate::palette::kit(p), 14.0)),
-        _ if d.muted => Some(super::pins::muted_mark(p)),
-        Some(TabItemStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
-        Some(TabItemStatus::Unread) if !d.active => Some(status_dot(p, Dot::Unread, DOT)),
-        Some(TabItemStatus::Failed) if !d.active => Some(status_dot(p, Dot::Failed, DOT)),
-        _ => None,
-    };
-    let ink = if d.active || d.status.is_some() { p.text } else { p.muted };
+    let marked = ctx.menu_on == Some(&target);
+    let rkey = r.key();
+    let sel_key = format!("pinned:{rkey}");
+    let multi_selected = super::selection::is_selected(s, &sel_key);
+    let has_draft = super::pins::session_has_draft(s, &r.server, &r.session_id, d.active);
     let editing_field = crate::session_menu_view::field(s, p, &target, UI_MED);
-    let title_el = match editing_field {
-        Some(field) => field,
-        None => text(d.title.clone()).font(UI).color(ink).grow(1.0).shrink().min_w(0.0).truncate_fade().dir(rune::Direction::Auto),
+    let row_key = format!("pin-{rkey}");
+    let build_row = |editing: Option<El>| {
+        let show_draft = has_draft && editing.is_none();
+        let avatar = crate::icons::tab_badge(s, p, d.project, &d.title, d.shortcut, ctx.show_hints);
+        let mark = match d.status {
+            Some(TabItemStatus::Busy) => Some(session_view::style::tab_busy_glyph(&crate::palette::kit(p), 14.0)),
+            _ if d.muted => Some(super::pins::muted_mark(p)),
+            Some(TabItemStatus::Attention) => Some(status_dot(p, Dot::Attention, DOT)),
+            Some(TabItemStatus::Unread) if !d.active => Some(status_dot(p, Dot::Unread, DOT)),
+            Some(TabItemStatus::Failed) if !d.active => Some(status_dot(p, Dot::Failed, DOT)),
+            _ => None,
+        };
+        let highlighted = d.active || multi_selected;
+        let ink = if highlighted || d.status.is_some() { p.text } else { p.muted };
+        let title_el = match editing {
+            Some(field) => field,
+            None => text(d.title.clone()).font(UI).color(ink).grow(1.0).shrink().min_w(0.0).truncate_fade().dir(rune::Direction::Auto),
+        };
+        let (pin_click, pin_ctx, pin_close) = (r.clone(), r.clone(), r.clone());
+        let (sel_press, sel_ctx) = (sel_key.clone(), sel_key.clone());
+        let mut item = row()
+            .role("tab")
+            .label(d.title.clone())
+            .focus_selected(d.active)
+            .w_full()
+            .h(28.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .focus_inset(p)
+            .fill(if highlighted { p.pressed } else if marked { p.hover } else { Color::TRANSPARENT })
+            .hover(if highlighted || marked { Color::TRANSPARENT } else { p.hover })
+            .hover_motion(INSTANT, INSTANT)
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                if super::selection::handle_press(s, &sel_press, tx) {
+                    return;
+                }
+                pins::open_pin(s, &pin_click, tx);
+            })
+            // A middle click unpins it and closes its tab (`onMiddleClick`, opencode#66265).
+            .closable_tab(move |s: &mut App, tx: &mut Tx| pins::close(s, &pin_close, tx))
+            .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
+                if super::selection::handle_context_menu(s, &sel_ctx, press, tx) {
+                    return;
+                }
+                open_pin_menu(s, &pin_ctx, press, tx);
+            })
+            .child(el().size(16.0, 16.0).center().child(avatar))
+            .child(title_el);
+        if d.muted || show_draft {
+            item = item.description(super::pins::row_description(d.status, d.muted, show_draft));
+        }
+        if show_draft {
+            item = item.child(el().key("draft-badge").size(16.0, 16.0).center().child(super::pins::draft_mark(p)));
+        }
+        if let Some(m) = mark {
+            // Matches `TabNavItem` (`pinned-area.tsx:545-565`, `tab-nav.css:1-8`): 20×20 slot 4 pt from end.
+            item = item.child(el().key("status").size(20.0, 20.0).center().child(m));
+        }
+        item
     };
-    let pin_click = r.clone();
-    let pin_ctx = r.clone();
-    let pin_close = r.clone();
-    let mut item = row()
-        .key(format!("pin-{}", r.key()))
-        .role("tab")
-        .label(d.title.clone())
-        .focus_selected(d.active)
-        .w_full()
-        .h(28.0)
-        .pl(8.0)
-        .pr(4.0)
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .focus_inset(p)
-        .fill(if d.active { p.pressed } else if marked { p.hover } else { Color::TRANSPARENT })
-        .hover(if d.active || marked { Color::TRANSPARENT } else { p.hover })
-        .hover_motion(INSTANT, INSTANT)
-        .on_press(move |s: &mut App, tx: &mut Tx| pins::open_pin(s, &pin_click, tx))
-        // A middle click unpins it and closes its tab (`onMiddleClick`, opencode#66265).
-        .closable_tab(move |s: &mut App, tx: &mut Tx| pins::close(s, &pin_close, tx))
-        .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_pin_menu(s, &pin_ctx, press, tx))
-        .child(el().size(16.0, 16.0).center().child(avatar))
-        .child(title_el);
-    if d.muted {
-        item = item.description(super::pins::muted_description(d.status));
+    if let Some(field) = editing_field {
+        return build_row(Some(field)).key(row_key);
     }
-    if let Some(m) = mark {
-        // Matches `TabNavItem` (`pinned-area.tsx:545-565`, `tab-nav.css:1-8`): 20×20 slot 4 pt from end.
-        item = item.child(el().key("status").size(20.0, 20.0).center().child(m));
-    }
-    item
+    let project_key = d.project.map(|pr| {
+        (pr.id.as_str(), pr.name.as_str(), pr.directory.as_str(), pr.icon.source(&pr.id), pr.icon.color.as_str())
+    });
+    let mut h = DefaultHasher::new();
+    (
+        (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, ctx.locale_id),
+        (r.server.as_str(), r.session_id.as_str(), d.active, multi_selected, marked, d.status, d.muted, has_draft, d.shortcut, ctx.show_hints),
+        (d.title.as_str(), project_key),
+    )
+        .hash(&mut h);
+    rune::memo(row_key.as_str(), h.finish(), || build_row(None))
 }
 
 fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_hints: bool) -> El {
     let d = resolve_session(s, r, nav_order);
+    let has_draft = super::pins::session_has_draft(s, &r.server, &r.session_id, d.active);
     let target = Target::on(&r.server, &r.session_id, Spot::Row);
     let marked = s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target);
     let avatar = if d.status == Some(TabItemStatus::Busy) && !show_hints {
@@ -269,9 +304,19 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
         Some(TabItemStatus::Failed) if !d.active && !d.muted => Some(Dot::Failed),
         _ => None,
     };
-    let mut lead = el().size(16.0, 16.0).center().child(avatar);
-    if let Some(dot) = dot {
-        lead = lead.child(el().key("dot").pin(None, Some(-2.0), Some(-2.0), None).size(DOT_BADGE, DOT_BADGE).radius(DOT_BADGE / 2.0).fill(dot_color(p, dot)).a11y_hidden());
+    let mut lead = if let Some(dot) = dot {
+        // `El::cutout_circle` is physical (not mirrored in RTL), while `.pin(..., Some(-3.0), ...)`
+        // mirrors to the start edge in RTL, so place the hole at physical `[0.0, 0.0]` in RTL.
+        let cut_x = if opencode_i18n::direction() == opencode_i18n::Direction::Rtl { 0.0 } else { 16.0 };
+        let mark = el().key("mark").size(16.0, 16.0).center().cutout_circle([cut_x, 0.0], 4.0, 5.0).child(avatar);
+        el().size(16.0, 16.0).center().child(mark).child(
+            el().key("dot").pin(None, Some(-3.0), Some(-3.0), None).size(DOT_BADGE, DOT_BADGE).radius(DOT_BADGE / 2.0).fill(dot_color(p, dot)).a11y_hidden(),
+        )
+    } else {
+        el().size(16.0, 16.0).center().child(avatar)
+    };
+    if has_draft {
+        lead = lead.child(super::pins::corner_draft_badge(p).pin(None, None, Some(-4.0), Some(-3.0)));
     }
     let pin_click = r.clone();
     let pin_ctx = r.clone();
@@ -294,8 +339,11 @@ fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[String], show_h
         .closable_tab(move |s: &mut App, tx: &mut Tx| pins::close(s, &pin_close, tx))
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| open_pin_menu(s, &pin_ctx, press, tx))
         .child(lead);
-    if d.muted {
-        slot = slot.description(super::pins::muted_description(d.status));
+    if has_draft {
+        slot = slot.help_row(t!("rune.sidebar.unsentDraft"));
+    }
+    if d.muted || has_draft {
+        slot = slot.description(super::pins::row_description(d.status, d.muted, has_draft));
     }
     slot
 }
@@ -316,68 +364,88 @@ pub(super) fn group_chevron(p: &Pal, open: bool, toggle: &str) -> El {
     chevron.group_opacity(0.0, 1.0).group_focus_within(toggle.to_owned()).group_motion(INSTANT, INSTANT)
 }
 
-fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hints: bool) -> El {
+fn group_marker(p: &Pal, color: PinColor, hidden: Option<HiddenMark>, vertical: bool, rtl: bool) -> El {
+    let mut sq = group_square(color, p.dark);
+    if hidden.is_some() {
+        // `El::cutout_circle` is physical (not mirrored in RTL), matching `hidden_dot`'s corner.
+        let cut_x = if rtl { 0.0 } else { 10.0 };
+        sq = sq.cutout_circle([cut_x, 0.0], 4.0, 5.0);
+    }
+    let mut marker = el().key("marker").size(10.0, 10.0).center().child(sq).children(hidden.map(|m| hidden_dot(p, m)));
+    if vertical { marker = marker.mx(3.0); }
+    marker
+}
+
+fn group_has_hidden_draft(s: &App, g: &PinGroup, open: bool) -> bool {
+    !open && g.sessions.iter().any(|r| !pins::is_current(s, r) && super::pins::session_has_draft(s, &r.server, &r.session_id, false))
+}
+
+fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], ctx: VerticalPinCtx<'_>) -> El {
     let open = !pins::state(s).doc.collapsed.get(&g.id).copied().unwrap_or(false);
-    let mark = pins::hidden_mark(s, g);
-    let marker = el()
-        .key("marker")
-        .mx(3.0)
-        .size(10.0, 10.0)
-        .center()
-        .child(group_square(g.color, p.dark))
-        .children(mark.map(|m| hidden_dot(p, m, true)));
-
-    let label_el = text(g.name.clone()).font(UI_MED).color(p.text).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto);
-
-    let toggle_id = g.id.clone();
-    let ctx_id = g.id.clone();
+    let hidden = pins::hidden_mark(s, g);
+    let hidden_draft = group_has_hidden_draft(s, g, open);
     let menu_key = format!("pin-group-menu-{}", g.id);
     let menu_open = s.popup.open_at(&menu_key);
-    let trigger_id = g.id.clone();
-    let trigger_key = menu_key.clone();
-    let ctx_key = menu_key.clone();
-
-    let toggle_key = format!("pin-group-trigger-{}", g.id);
-    let trigger = row()
-        .key(toggle_key.clone())
-        .role("button")
-        .label(g.name.clone())
-        .expanded(open)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .h(28.0)
-        .pl(8.0)
-        .pr(32.0)
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .focus_inset(p)
-        // Commit without `tx.instant()` so the chevron rotates smoothly over 150 ms (`CHEVRON`,
-        // `packages/app/src/shell/titlebar/pinned-area.tsx:376`, `opencode#66265`).
-        .on_press(move |s: &mut App, _tx: &mut Tx| {
-            pins::update(s, |d| d.toggle_group(&toggle_id));
-        })
-        // A right-click opens the menu where the row's `⋯` does, as official's `Menu` (`bottom-end`).
-        .on_secondary_press(move |s: &mut App, _: rune::PointerPress, tx: &mut Tx| open_group_menu(s, &ctx_id, ctx_key.clone().into(), rune::Align::End, tx))
-        // The toggle's fill follows the ROW's hover, the pointer over the row's menu button
-        // too (`pinned-area.tsx:350`: `group-hover/row:bg-v2-overlay-simple-overlay-hover`), and
-        // not the keyboard's focus, which draws the ring alone. It is a layer of the row's
-        // group: a hover colour on the toggle itself would make the toggle the group of what
-        // it holds.
-        .child(el().key("hover").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(6.0).fill(p.hover).group_opacity(0.0, 1.0).a11y_hidden())
-        .child(marker)
-        .child(label_el)
-        .child(group_chevron(p, open, &toggle_key));
-
-    // The menu button shows with the pointer over the row or with focus on itself
-    // (`pinned-area.tsx:417`: `opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100`).
-    // Only the pointer lights the row, so focus on the toggle doesn't show it.
-
-    let dots = super::super::home::projects::icon_button(p, &menu_key, t!("navigation.group.options"), &ic::OUTLINE_DOTS, menu_open)
-        .menu_button(menu_key.clone(), move |s: &mut App, tx: &mut Tx| open_group_menu(s, &trigger_id, trigger_key.clone().into(), rune::Align::End, tx));
-    let dots = el().pin(None, Some(4.0), Some(4.0), None).child(if menu_open { dots } else { session_view::style::hover_reveal(dots) });
-    let header_row = row().key(format!("pin-group-row-{}", g.id)).w_full().hover_group_pointer().child(trigger).child(dots);
+    let hdr_key = format!("pin-group-row-{}", g.id);
+    let hidden_tag = hidden.map(|m| match m {
+        HiddenMark::Attention => 1u8,
+        HiddenMark::Failed => 2,
+        HiddenMark::Unread => 3,
+    });
+    let mut h = DefaultHasher::new();
+    (
+        (ctx.pal_key, ctx.scale_bits, ctx.locale_id, ctx.rtl, ctx.hover_none),
+        (g.id.as_str(), g.name.as_str(), g.color, open, hidden_tag, hidden_draft, menu_open),
+    )
+        .hash(&mut h);
+    let header_row = rune::memo(hdr_key.as_str(), h.finish(), || {
+        let marker = group_marker(p, g.color, hidden, true, ctx.rtl);
+        let label_el = text(g.name.clone()).font(UI_MED).color(p.text).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto);
+        let (toggle_id, ctx_id, trigger_id) = (g.id.clone(), g.id.clone(), g.id.clone());
+        let (trigger_key, ctx_key) = (menu_key.clone(), menu_key.clone());
+        let toggle_key = format!("pin-group-trigger-{}", g.id);
+        let mut trigger = row()
+            .key(toggle_key.clone())
+            .role("button")
+            .label(g.name.clone())
+            .expanded(open)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(28.0)
+            .pl(8.0)
+            .pr(32.0)
+            .gap(8.0)
+            .center_y()
+            .radius(6.0)
+            .focus_inset(p)
+            // Commit without `tx.instant()` so the chevron rotates smoothly over 150 ms (`CHEVRON`,
+            // `packages/app/src/shell/titlebar/pinned-area.tsx:376`, `opencode#66265`).
+            .on_press(move |s: &mut App, _tx: &mut Tx| {
+                pins::update(s, |d| d.toggle_group(&toggle_id));
+            })
+            // A right-click opens the menu where the row's `⋯` does, as official's `Menu` (`bottom-end`).
+            .on_secondary_press(move |s: &mut App, _: rune::PointerPress, tx: &mut Tx| {
+                open_group_menu(s, &ctx_id, ctx_key.clone().into(), rune::Align::End, tx)
+            })
+            // The toggle's fill follows the ROW's hover, the pointer over the row's menu button
+            // too (`pinned-area.tsx:350`: `group-hover/row:bg-v2-overlay-simple-overlay-hover`), and
+            // not the keyboard's focus, which draws the ring alone.
+            .child(el().key("hover").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(6.0).fill(p.hover).group_opacity(0.0, 1.0).a11y_hidden())
+            .child(marker)
+            .child(label_el)
+            .children(hidden_draft.then(|| super::pins::draft_mark(p)))
+            .child(group_chevron(p, open, &toggle_key));
+        if hidden_draft {
+            trigger = trigger.description_static(t!("rune.sidebar.unsentDraft"));
+        }
+        let dots = super::super::home::projects::icon_button(p, &menu_key, t!("navigation.group.options"), &ic::OUTLINE_DOTS, menu_open)
+            .menu_button(menu_key.clone(), move |s: &mut App, tx: &mut Tx| {
+                open_group_menu(s, &trigger_id, trigger_key.clone().into(), rune::Align::End, tx)
+            });
+        let dots = el().pin(None, Some(4.0), Some(4.0), None).child(if menu_open { dots } else { session_view::style::hover_reveal(dots) });
+        row().w_full().hover_group_pointer().child(trigger).child(dots)
+    });
 
     let mut group_col = col().key(format!("pin-group-{}", g.id)).w_full().gap(3.0).child(header_row);
     let visible = pins::visible_in_group(s, g);
@@ -386,7 +454,7 @@ fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hin
         // Logical start rail (`inset-inline-start: 15.5px`), RTL-safe.
         sessions = sessions.child(el().key("rail").pin(Some(15.5), Some(2.0), None, Some(2.0)).w(1.0).radius(1.0).fill(p.border_muted).a11y_hidden());
         for r in visible {
-            sessions = sessions.child(vertical_session(s, p, r, nav_order, show_hints));
+            sessions = sessions.child(vertical_session(s, p, r, nav_order, ctx));
         }
         group_col = group_col.child(sessions);
     }
@@ -395,19 +463,15 @@ fn vertical_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hin
 
 fn horizontal_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_hints: bool) -> El {
     let open = !pins::state(s).doc.collapsed.get(&g.id).copied().unwrap_or(false);
-    let mark = pins::hidden_mark(s, g);
+    let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
+    let hidden_draft = group_has_hidden_draft(s, g, open);
+    let marker = group_marker(p, g.color, pins::hidden_mark(s, g), false, rtl);
     let (_, _, outline) = group_colors(g.color, p.dark);
-    let marker = el()
-        .key("marker")
-        .size(10.0, 10.0)
-        .center()
-        .child(group_square(g.color, p.dark))
-        .children(mark.map(|m| hidden_dot(p, m, false)));
     let toggle_id = g.id.clone();
     let ctx_id = g.id.clone();
     let ctx_key = format!("pin-group-h-{}", g.id);
     let menu_open = s.popup.open_at(&ctx_key);
-    let trigger = row()
+    let mut trigger = row()
         .key(format!("pin-group-h-trigger-{}", g.id))
         .role("button")
         .label(g.name.clone())
@@ -424,8 +488,18 @@ fn horizontal_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_h
         })
         // Top tabs open it under the group's start (official's hidden `Menu.Trigger`, `bottom-start`).
         .on_secondary_press(move |s: &mut App, _: rune::PointerPress, tx: &mut Tx| open_group_menu(s, &ctx_id, ctx_key.clone().into(), rune::Align::Start, tx))
-        .child(marker);
-    let trigger = if menu_open { trigger.fill(p.pressed) } else { trigger.help(g.name.clone()) };
+        .child(marker)
+        .children(hidden_draft.then(|| super::pins::corner_draft_badge(p).pin(None, None, Some(1.0), Some(1.0))));
+    if hidden_draft {
+        trigger = trigger.description_static(t!("rune.sidebar.unsentDraft"));
+    }
+    let trigger = if menu_open {
+        trigger.fill(p.pressed)
+    } else if hidden_draft {
+        trigger.help(g.name.clone()).help_row(t!("rune.sidebar.unsentDraft"))
+    } else {
+        trigger.help(g.name.clone())
+    };
     // No gap between the group's square and its sessions (`pinned-area.tsx:390`, opencode#66343).
     let mut r = row()
         .key(format!("pin-group-h-{}", g.id))
@@ -466,6 +540,13 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
     if let Some(read_line) = read {
         lines.push(read_line);
     }
+    let muted = preferences::muted(&server, &id);
+    if !id.is_empty() {
+        lines.push(crate::session_menu::Line::Extra(Item::new(
+            "mute",
+            if muted { t!("sidebar.recent.unmute") } else { t!("sidebar.recent.mute") },
+        )));
+    }
     lines.push(crate::session_menu::Line::Sep);
     if let Some(sub) = copy_sub {
         lines.push(sub);
@@ -483,11 +564,12 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
         tx.instant();
         match picked {
             Some("rename") => crate::session_menu::rename_dialog::open(s, &target),
+            Some("mute") => preferences::update(s, preferences::Kind::Muted, &server, &id, !muted),
             Some("close") => pins::close(s, &pin, tx),
             Some(action @ ("regenerate-title" | "export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
             Some(action) if action.starts_with("copy:") => crate::session_menu::run(s, &target, action, tx),
             Some(menu_id) => {
-                pins::run_menu(s, &server, &id, menu_id);
+                pins::run_menu(s, &server, &id, menu_id, tx);
             }
             None => {}
         }
@@ -534,45 +616,24 @@ fn open_group_menu(s: &mut App, group_id: &str, at: rune::PopupAnchor, align: ru
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn seed_tabs_scene(s: &mut App, side: bool) {
+    crate::scenes::open_scene(s);
+    s.finish_stream();
+    s.settings.new_navigation.mode = crate::settings::new_navigation::NavMode::Tabs;
+    s.settings.new_navigation.tab_position = if side { crate::settings::new_navigation::TabPosition::Side } else { crate::settings::new_navigation::TabPosition::Top };
+    *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
+    let server = crate::servers::runtime::active(s).clone();
+    let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).take(3).map(|i| i.id.to_string()).collect();
+    if let Some(first) = ids.first() { pins::update(s, |d| d.pin(PinRef::new(server.clone(), first))); }
+    if let Some(second) = ids.get(1) { pins::update(s, |d| d.create_group(PinRef::new(server.clone(), second), "g1".into(), "Focus".into(), PinColor::Blue)); }
+    if let Some(third) = ids.get(2) { pins::update(s, |d| d.move_to_group(PinRef::new(server.clone(), third), "g1")); }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
-    // Consolidated Tabs: one loose pinned session + one colored pin group (2 sessions), side tabs.
-    ("sidebar-consolidated", |s| {
-        crate::scenes::open_scene(s);
-        s.finish_stream();
-        crate::scenes::side_tabs(s);
-        s.settings.sidebar_organize = crate::settings::Organize::Consolidated;
-        s.settings.navigation = crate::settings::Navigation::Tabs;
-        *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
-        let server = crate::servers::runtime::active(s).clone();
-        let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).take(3).map(|i| i.id.to_string()).collect();
-        if let Some(first) = ids.first() {
-            pins::update(s, |d| d.pin(PinRef::new(server.clone(), first)));
-        }
-        if let Some(second) = ids.get(1) {
-            pins::update(s, |d| d.create_group(PinRef::new(server.clone(), second), "g1".into(), "Focus".into(), PinColor::Blue));
-        }
-        if let Some(third) = ids.get(2) {
-            pins::update(s, |d| d.move_to_group(PinRef::new(server.clone(), third), "g1"));
-        }
-    }),
-    // Consolidated Tabs in Top tabs with horizontal pinned area & group outline.
-    ("top-consolidated", |s| {
-        crate::scenes::open_scene(s);
-        s.finish_stream();
-        s.settings.sidebar_organize = crate::settings::Organize::Consolidated;
-        s.settings.navigation = crate::settings::Navigation::Tabs;
-        s.settings.tab_layout = crate::layout_state::TabLayout::Horizontal;
-        *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
-        let server = crate::servers::runtime::active(s).clone();
-        let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).take(3).map(|i| i.id.to_string()).collect();
-        if let Some(first) = ids.first() {
-            pins::update(s, |d| d.pin(PinRef::new(server.clone(), first)));
-        }
-        if let Some(second) = ids.get(1) {
-            pins::update(s, |d| d.create_group(PinRef::new(server.clone(), second), "g1".into(), "Focus".into(), PinColor::Blue));
-        }
-        if let Some(third) = ids.get(2) {
-            pins::update(s, |d| d.move_to_group(PinRef::new(server.clone(), third), "g1"));
-        }
-    }),
+    // Tabs at the side: one loose pinned session + one colored pin group (2 sessions).
+    ("tabs-pins-side", |s| seed_tabs_scene(s, true)),
+    // Tabs at the top with the horizontal pinned area & group outline.
+    ("tabs-pins-top", |s| seed_tabs_scene(s, false)),
 ]);

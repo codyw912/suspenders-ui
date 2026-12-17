@@ -10,6 +10,7 @@
 //!   document keys, frames, plugin overrides and trust. The UI never waits for it to paint.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
@@ -17,6 +18,7 @@ use std::time::Instant;
 use rusqlite::Connection;
 
 use super::boot_record::{self, BootPacket, BootSource, FastBoot};
+use super::handoff_packet;
 use super::import::{self, ImportSummary};
 use super::writer::OpenJournal;
 use super::{Backend, StorageConfig, journal, writer};
@@ -139,6 +141,7 @@ impl Opening {
         let join = std::thread::Builder::new()
             .name("opencode-storage-open".into())
             .spawn(move || {
+                super::tag_thread("desktop.storage");
                 priority(1);
                 run(
                     config,
@@ -208,6 +211,10 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
     // record, or a first-run screen when the file can't even be read.
     let mut held: Option<BootPacket> = None;
     let mut owe = Owe { want_journal: true, ..Owe::default() };
+    let mut from_handoff = false;
+    // Non-destructive check only: never claim or unlink `<db>-handoff` until this process holds
+    // both the single-instance claim (`gate.wait()`) and the profile lease (`profile::hold`).
+    let has_handoff = handoff_packet::exists(&config.path);
     match boot_record::read_raw(&config.path) {
         FastBoot::Record(bytes) => {
             report.raw_read_ns = ns(t0);
@@ -227,8 +234,9 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
                     // may be newer than the record, and the first frame shows the newer. One that
                     // names none (the first launch after the update) has nothing to wait for: the
                     // journal is reserved beside the first frame, before the first key.
-                    // A relaunch's read waits too: its old copy may still save (`profile::hold`).
-                    if owe.hint.is_some() || profile::relaunch() {
+                    // A relaunch's read or a pending handoff waits too: its old copy may still save
+                    // (`profile::hold`).
+                    if owe.hint.is_some() || profile::relaunch() || has_handoff {
                         owe.packet = Some(p);
                     } else {
                         packet = Some(p.clone());
@@ -285,6 +293,25 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
         profile::Hold::Go => {}
         profile::Hold::Memory(why) => return profile::in_memory(&mut report, t0, send, &mut owe, packet, held, why),
     }
+    // Only consume `<db>-handoff` once this process holds both the single-instance claim and
+    // the profile lease (and no legacy copy holds SQLite), so a second launch or live concurrent
+    // writer can never steal or race the single-use handoff file.
+    if packet.is_none() && !super::lease::held_by_copy() {
+        let t_handoff = Instant::now();
+        if let Some(mut p) = handoff_packet::take(&config.path) {
+            from_handoff = true;
+            report.raw_read_ns = ns(t_handoff);
+            report.raw_miss = None;
+            report.boot_bytes = p.len();
+            report.boot_source = BootSource::Raw;
+            report.plugin_bytes = p.plugin_bytes();
+            p.source = BootSource::Raw;
+            p.read_ns = report.raw_read_ns;
+            owe.hint = owned_journal(&p);
+            owe.packet = Some(p);
+            held = None;
+        }
+    }
     // The record names the journal's place: mapped here, so the windows get their packet without
     // SQLite in the way (another process may hold its lock). A place that doesn't hold it any
     // more: the packet goes as it is, and stage B reserves the journal again.
@@ -331,7 +358,7 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
         report.journal_replayed = false;
         match keep_damaged(&config.path, (config.clock)()) {
             Ok(kept) => {
-                eprintln!("opencode-storage: the database was damaged; kept as {} and started a new one", kept.display());
+                writeln!(std::io::stderr(), "opencode-storage: the database was damaged; kept as {} and started a new one", kept.display()).ok();
                 report.damaged = Some(kept);
                 result = stage_b(&config, &mut report, t0, if packet.is_some() { None } else { Some(send) }, &mut owe, &mut early, Lock::Wait);
                 if let Some(p) = owe.sent.take() {
@@ -344,11 +371,11 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
                 {
                     match adopt_shown(conn, p, (config.clock)()) {
                         Ok(()) => p.fill_cache(cache),
-                        Err(e) => eprintln!("opencode-storage: couldn't keep what the damaged file showed ({e})"),
+                        Err(e) => { writeln!(std::io::stderr(), "opencode-storage: couldn't keep what the damaged file showed ({e})").ok(); }
                     }
                 }
             }
-            Err(e) => eprintln!("opencode-storage: the database is damaged and couldn't be moved aside ({e})"),
+            Err(e) => { writeln!(std::io::stderr(), "opencode-storage: the database is damaged and couldn't be moved aside ({e})").ok(); }
         }
     }
     // The first frame showed the checkpoint (or a first run): the database the lock let go of is
@@ -366,7 +393,10 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
             let cache = super::shared(cache);
             let wal_dirty = report.boot_source != BootSource::Raw
                 || boot_record::wal_len(&std::path::PathBuf::from(format!("{}-wal", config.path.display()))) > 0;
-            let w = writer::Writer::new(conn, cache.clone(), config.clock, deferred, wal_dirty, owe.journal, report.created);
+            let mut w = writer::Writer::new(conn, cache.clone(), config.clock, deferred, wal_dirty, owe.journal, report.created);
+            if from_handoff && wal_dirty {
+                w.mark_boot_stale();
+            }
             (Storage::from_parts(cache, Backend::parked(w)), report)
         }
         Err(e) => {
@@ -386,7 +416,7 @@ fn run(mut config: StorageConfig, send: &dyn Fn(BootPacket), gate: &Gate) -> (St
                     send(boot_record::from_cache(&cache));
                 }
             }
-            eprintln!("opencode-storage: the database couldn't open ({}); this run keeps its changes in memory", report.error.as_deref().unwrap_or_default());
+            writeln!(std::io::stderr(), "opencode-storage: the database couldn't open ({}); this run keeps its changes in memory", report.error.as_deref().unwrap_or_default()).ok();
             (Storage::from_parts(super::shared(cache), Backend::memory()), report)
         }
     }

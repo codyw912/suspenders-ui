@@ -4,6 +4,8 @@
 //! Intentionally never reads the temporary `ready` field removed in `anomalyco/opencode#64524`
 //! / `#64527`, and tolerates legacy flat plugin objects from older servers without dropping rows.
 
+mod wire;
+
 use serde_json::Value;
 
 /// Where a server plugin comes from (`Plugin.Source`).
@@ -39,7 +41,7 @@ pub enum PluginState {
     Active,
     Failed {
         error: String,
-        r#ref: Option<String>,
+        r#ref: Option<Box<str>>,
     },
     Unknown(String),
 }
@@ -79,11 +81,31 @@ impl PluginInfo {
             _ => None,
         }
     }
+
+    /// Streams `GET /api/plugin` JSON bytes directly into `Vec<PluginInfo>` without building an
+    /// intermediate `serde_json::Value` DOM.
+    pub fn parse_plugins_bytes(bytes: &[u8]) -> Result<Vec<PluginInfo>, String> {
+        wire::parse_plugins_bytes(bytes)
+    }
 }
 
 /// Labels for non-builtin plugins (`packages/app/src/providers/catalog/plugin.ts` `pluginLabels`).
 pub fn plugin_labels(plugins: &[PluginInfo]) -> Vec<String> {
     plugins.iter().filter(|p| !p.is_builtin()).map(PluginInfo::label).collect()
+}
+
+/// A plugin's Psychoscript `./gui-experimental` manifest descriptor returned by
+/// `GET /api/plugin/gui` (`packages/schema/src/plugin.ts` `Plugin.GuiBundle`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginGuiDescriptor {
+    /// Absolute path to the Psychoscript plugin directory containing `plugin.toml`.
+    pub directory: String,
+    /// Absolute path to the Psychoscript `plugin.toml` manifest.
+    pub manifest: String,
+    /// Opaque revision value that changes whenever the plugin, its options, or its manifest change.
+    pub revision: String,
+    /// Plugin options from `opencode.json`, matching what its server entry receives.
+    pub options: Value,
 }
 
 /// One skill returned by `GET /api/skill` (`packages/schema/src/skill.ts` `Skill.Info`).
@@ -92,6 +114,14 @@ pub struct SkillInfo {
     pub id: String,
     pub name: String,
     pub path: String,
+}
+
+impl SkillInfo {
+    /// Streams `GET /api/skill` JSON bytes directly into `Vec<SkillInfo>`, draining unread fields
+    /// (including multi-20 KiB `SKILL.md` `"content"`) without building a `serde_json::Value` DOM.
+    pub fn parse_skills_bytes(bytes: &[u8]) -> Result<Vec<SkillInfo>, String> {
+        wire::parse_skills_bytes(bytes)
+    }
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -144,7 +174,7 @@ pub fn parse_plugin(v: &Value) -> Option<PluginInfo> {
         Some("active") | None => PluginState::Active,
         Some("failed") => PluginState::Failed {
             error: str_field(&v["state"], "error").unwrap_or_default(),
-            r#ref: str_field(&v["state"], "ref").filter(|s| !s.is_empty()),
+            r#ref: v["state"]["ref"].as_str().filter(|s| !s.is_empty()).map(Box::<str>::from),
         },
         Some(other) => PluginState::Unknown(other.to_owned()),
     };
@@ -154,6 +184,23 @@ pub fn parse_plugin(v: &Value) -> Option<PluginInfo> {
 /// Parses a `GET /api/plugin` or `POST /api/plugin/check` response (`{ data: [...] }` or `[...]`).
 pub fn parse_plugins(v: &Value) -> Vec<PluginInfo> {
     list(v).iter().filter_map(parse_plugin).collect()
+}
+
+/// Parses a `GET /api/plugin/gui` response (`{ location, data: { directory, manifest, revision, options } }`
+/// or flat `{ directory, manifest, revision, options }`).
+pub fn parse_plugin_gui(v: &Value) -> Option<PluginGuiDescriptor> {
+    let obj = v.get("data").filter(|d| d.is_object()).unwrap_or(v);
+    if !obj.is_object() {
+        return None;
+    }
+    let directory = str_field(obj, "directory").filter(|s| !s.is_empty())?;
+    let manifest = str_field(obj, "manifest").filter(|s| !s.is_empty())?;
+    let revision = str_field(obj, "revision").filter(|s| !s.is_empty())?;
+    let options = match obj.get("options") {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        _ => Value::Object(Default::default()),
+    };
+    Some(PluginGuiDescriptor { directory, manifest, revision, options })
 }
 
 /// Parses one `Skill.Info` entry (`id`, `name`, `path` or legacy `location`).
@@ -168,3 +215,11 @@ pub fn parse_skill(v: &Value) -> Option<SkillInfo> {
 pub fn parse_skills(v: &Value) -> Vec<SkillInfo> {
     list(v).iter().filter_map(parse_skill).collect()
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<PluginFeatures>() == 4);
+    assert!(std::mem::size_of::<PluginState>() <= 48);
+    assert!(std::mem::size_of::<PluginSource>() <= 64);
+    assert!(std::mem::size_of::<PluginInfo>() <= 144);
+};

@@ -15,6 +15,7 @@ pub mod fonts;
 mod media;
 mod pptx;
 mod shared;
+mod system_cjk;
 pub mod xlsx;
 
 pub use shared::{PageScene, Skipped};
@@ -33,11 +34,15 @@ pub enum Kind {
 
 impl Kind {
     pub fn of(path: &str) -> Option<Kind> {
-        match path.rsplit('.').next()?.to_ascii_lowercase().as_str() {
-            "docx" => Some(Kind::Document),
-            "xlsx" => Some(Kind::Spreadsheet),
-            "pptx" => Some(Kind::Presentation),
-            _ => None,
+        let ext = path.rsplit('.').next()?;
+        if ext.eq_ignore_ascii_case("docx") {
+            Some(Kind::Document)
+        } else if ext.eq_ignore_ascii_case("xlsx") {
+            Some(Kind::Spreadsheet)
+        } else if ext.eq_ignore_ascii_case("pptx") {
+            Some(Kind::Presentation)
+        } else {
+            None
         }
     }
 }

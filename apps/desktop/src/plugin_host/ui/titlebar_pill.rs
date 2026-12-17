@@ -8,21 +8,20 @@
 //! and fades before the closing edge reaches it; the hover fill changes immediately. Reduce Motion
 //! lands all of it at once.
 //!
-//! While shut it asks for attention calmly ([`ATTENTION`] and [`REPEAT`], in [`attention`]): a
-//! faint ring leaves the circle three times and rests by default, and the arrow itself never
-//! moves. Reduce Motion and a busy pill show none of it.
+//! While shut it asks for attention calmly (in [`attention`]): a faint ring leaves the circle
+//! three times and rests, and the arrow itself never moves. Reduce Motion and a busy pill show
+//! none of it.
 //!
 //! The open pill's insets are optical: the arrow's ink and the label's sit about as far from
 //! their ends, with a ~6 pt gap between them, so the glyph's cell is trimmed on its inner side.
 
 use opencode_ui::focus::FocusExt;
 use rune::{Curve, Easing, El, MotionIntent, Spring, Tx, el, row, text};
-use rune_knobs::{Group, Knob};
 
 #[path = "titlebar_pill_attention.rs"]
 mod attention;
 pub(crate) use attention::{PILL_ATTENTION, attention_version};
-pub use attention::{ATTENTION, REPEAT, on_window_focus, poll};
+pub use attention::{on_window_focus, poll};
 #[cfg(feature = "stories")]
 pub use attention::reset as reset_attention;
 
@@ -33,11 +32,12 @@ use crate::plugin_host::{Overlay, PluginHost};
 /// Desktop's default titlebar item icon: a download arrow (`titlebar-items.tsx`).
 pub static DOWNLOAD: rune::Icon = rune::Icon { name: "titlebar-download", view: 14.0, body: r#"<path d="M7 11V3M3.5 7.63128L7 11L10.5 7.63128" stroke="currentColor" fill="none"/>"# };
 
-pub const OPEN: Knob = Knob::new("Pill open", 0.12, 0.6, 0.3).step(0.01).about("Spring seconds to grow out");
-pub const BOUNCE: Knob = Knob::new("Pill bounce", 0.0, 0.4, 0.12).step(0.01).about("Overshoot as it grows out");
-pub const CLOSE: Knob = Knob::new("Pill close", 0.1, 0.5, 0.22).step(0.01).about("Spring seconds to shrink back");
-
-pub const GROUP: Group = Group::new("Update pill", "window", &[OPEN, BOUNCE, CLOSE, ATTENTION, REPEAT]);
+/// Spring seconds to grow out.
+pub const OPEN: f32 = 0.3;
+/// Overshoot as the pill grows out.
+pub const BOUNCE: f32 = 0.12;
+/// Spring seconds to shrink back.
+pub const CLOSE: f32 = 0.22;
 
 /// What a pill shows: its plugin's `show()` answer and popover state.
 pub struct Pill {
@@ -46,6 +46,9 @@ pub struct Pill {
     pub title: Option<String>,
     pub icon: rune::IconSource,
     pub busy: bool,
+    /// The loader in place of the icon, still pressable: the updater's progress pill, which a
+    /// press opens the check's toast from.
+    pub working: bool,
     pub pressed: bool,
     pub popover_backed: bool,
     pub popover_open: bool,
@@ -145,7 +148,6 @@ fn identity_for(app: &App, key: &'static str, label: &str, title: Option<&str>) 
 
 /// `pill` as a titlebar (`vertical` false) or sidebar footer item; a press runs `press`.
 pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl Fn(&mut App, &mut Tx) + 'static>) -> El {
-    let k = &app.diag.knobs;
     let light_blue = (!p.dark).then(|| session_view::palette::token(false, "blue-700").unwrap_or(p.accent));
     let icon_color = light_blue.unwrap_or(p.v2.icon_accent);
     let label_color = light_blue.unwrap_or_else(|| session_view::palette::token(true, "text-text-accent").unwrap_or(p.accent));
@@ -176,13 +178,13 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     let spring = if reduced {
         Spring::NONE
     } else if open {
-        Spring::new(k.get(&OPEN), k.get(&BOUNCE))
+        Spring::new(OPEN, BOUNCE)
     } else {
-        Spring::new(k.get(&CLOSE), 0.0)
+        Spring::new(CLOSE, 0.0)
     };
     let identity = identity_for(app, key, &pill.label, pill.title.as_deref());
-    let cue = attention::Cue::for_pill(app, key, identity, open, busy);
-    let glyph = if busy {
+    let cue = attention::Cue::for_pill(app, key, identity, open, busy || pill.working);
+    let glyph = if busy || pill.working {
         rune_kit::Loader::new().size(12.0).color(p.v2.icon_accent).build(&crate::palette::kit(p))
     } else {
         rune::icon(pill.icon, 14.0).color(icon_color)
@@ -191,7 +193,7 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
     // trimmed on the label's side so the open pill's gap measures ink to ink. Branching only on
     // `vertical` lets Rune's `Flow::Rtl` mirror `row()`, `pl`/`pr`, and `ml`/`mr` once.
     let trim = if vertical { 7.0 } else { 3.0 };
-    let glyph_w = if busy { 12.0 } else { 14.0 };
+    let glyph_w = if busy || pill.working { 12.0 } else { 14.0 };
     let pad = (side - glyph_w) / 2.0;
     let cell = row().key("glyph").w(side - trim).h(side).center_y();
     let cell = if vertical { cell.pl(pad) } else { cell.justify_end().pr(pad) };
@@ -205,21 +207,20 @@ pub fn view(app: &App, p: &Pal, vertical: bool, pill: Pill, press: Option<impl F
         } else {
             Curve::tween(0.08, Easing::cubic(0.42, 0.0, 1.0, 1.0))
         };
-        (fade.into(), Spring::new(k.get(if open { &OPEN } else { &CLOSE }), 0.0).into())
+        (fade.into(), Spring::new(if open { OPEN } else { CLOSE }, 0.0).into())
     };
+    let label_font = rune::TextStyle::new(11.0, 530.0).lh(16.0);
+    let label_font = if pill.working { label_font.features("\"tnum\"") } else { label_font };
     let label = text(pill.label.clone())
         .key("label")
-        .font(rune::TextStyle::new(11.0, 530.0).lh(16.0))
+        .font(label_font)
         .color(label_color)
         .opacity(if open { 1.0 } else { 0.0 })
         .opacity_motion(opacity_anim)
         .offset(if open { 0.0 } else { closed_x }, 0.0)
         .offset_motion(offset_anim);
     let label = if vertical { label.ml(gap).mr(end) } else { label.ml(end).mr(gap) };
-    let inner = match cue.inside(p, side, tint, icon_color, ride_trailing) {
-        Some(layer) => row().child(layer),
-        None => row(),
-    };
+    let inner = row();
     let inner = if vertical {
         inner.child(glyph).child(label)
     } else {

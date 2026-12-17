@@ -42,6 +42,32 @@ pub struct Listed {
     pub checkout_branch: Option<(String, String)>,
 }
 
+fn projects_eq(a: &[Project], b: &[Project]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.id == y.id
+                && x.name == y.name
+                && x.directory == y.directory
+                && x.active == y.active
+                && x.icon == y.icon
+        })
+}
+
+impl PartialEq for Listed {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.name == other.name
+            && self.hint == other.hint
+            && self.kind == other.kind
+            && self.checkout_branch == other.checkout_branch
+            && self.worktrees == other.worktrees
+            && projects_eq(&self.used, &other.used)
+            && projects_eq(&self.others, &other.others)
+    }
+}
+
+impl Eq for Listed {}
+
 impl Listed {
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.used.iter().chain(&self.others).find(|p| p.id == id)
@@ -60,19 +86,18 @@ pub fn read(host: &mut dyn ProjectSwitcherHost) -> Vec<Listed> {
 
 /// Each poll while the dialog is open: what each server lists now.
 pub fn poll(host: &mut dyn ProjectSwitcherHost) -> bool {
-    if host.project_switcher().servers().is_empty() {
+    if !host.project_switcher().is_open() {
         return false;
     }
     let next = read(host);
+    if next.as_slice() == host.project_switcher().servers() {
+        return false;
+    }
     let Some(open) = host.project_switcher_mut().state.open_state_mut() else {
         return false;
     };
-    let changed = next.len() != open.servers.len()
-        || next.iter().zip(&open.servers).any(|(a, b)| {
-            a.key != b.key || a.used.len() != b.used.len() || a.others.len() != b.others.len() || a.worktrees != b.worktrees || a.checkout_branch != b.checkout_branch
-        });
     open.servers = next;
-    changed
+    true
 }
 
 /// The server step's rows (`serverEntries`).
@@ -105,23 +130,56 @@ pub fn project_rows(host: &dyn ProjectSwitcherHost, q: &str, others: bool) -> Ve
         .into_iter()
         .filter(|(_, _, used)| if others { !used } else { *used || !q.is_empty() })
         .filter(|(l, p, _)| matches_query(q, &[&p.name, &p.directory, if l.kind == Kind::Current { "" } else { &l.name }]))
-        .map(|(l, p, used)| SwitcherRow {
-            key: format!("project:{}:{}", l.key, p.directory),
-            title: p.name.clone(),
-            subtitle: p.directory.clone(),
-            section: if used { "Projects" } else { "Other projects" },
-            kind: RowKind::Project {
-                id: p.id.clone(),
-                directory: p.directory.clone(),
-                used,
-                drillable: project_git(&p.id) || l.worktrees.get(&p.id).is_some_and(|w| !w.is_empty()),
-                server: Some(l.key.clone()),
-            },
+        .map(|(l, p, used)| {
+            let drillable = opencode_kit::project::with_project_scope(l.key.as_str(), || project_git(&p.id))
+                || l.worktrees.get(&p.id).is_some_and(|w| !w.is_empty());
+            build_project_row(p, format!("project:{}:{}", l.key, p.directory), used, drillable, Some(l.key.clone()))
         })
         .collect();
-    if others {
-        return out;
+    if !others {
+        push_project_footer_rows(host, &mut out, q, other_count);
     }
+    out
+}
+
+pub(super) fn build_project_row(p: &Project, key: String, used: bool, drillable: bool, server: Option<ServerKey>) -> SwitcherRow {
+    SwitcherRow {
+        key,
+        title: p.name.clone(),
+        subtitle: p.directory.clone(),
+        section: if used { "Projects" } else { "Other projects" },
+        kind: RowKind::Project { id: p.id.clone(), directory: p.directory.clone(), used, drillable, server },
+    }
+}
+
+/// The checkout and New worktree, then the worktrees (`dialog.tsx:156-173`).
+pub(super) fn build_worktree_rows(project: &Project, dirs: impl IntoIterator<Item = String>, server: Option<ServerKey>) -> Vec<SwitcherRow> {
+    let (id, root) = (&project.id, &project.directory);
+    let main = SwitcherRow {
+        key: format!("wt:main:{id}"),
+        title: project.name.clone(),
+        subtitle: root.clone(),
+        section: "Worktrees",
+        kind: RowKind::Worktree { project_id: id.clone(), directory: root.clone(), main: true, server: server.clone() },
+    };
+    let create = SwitcherRow {
+        key: format!("wt:create:{id}"),
+        title: t!("workspace.new").into(),
+        subtitle: t!("session.new.workspace.new.tooltip").into(),
+        section: "Worktrees",
+        kind: RowKind::Create { project_id: id.clone(), directory: root.clone(), server: server.clone() },
+    };
+    let worktrees = dirs.into_iter().map(|dir| SwitcherRow {
+        key: format!("wt:{dir}"),
+        title: folder_name(&dir),
+        subtitle: dir.clone(),
+        section: "Worktrees",
+        kind: RowKind::Worktree { project_id: id.clone(), directory: dir, main: false, server: server.clone() },
+    });
+    [main, create].into_iter().chain(worktrees).collect()
+}
+
+pub(super) fn push_project_footer_rows(host: &dyn ProjectSwitcherHost, out: &mut Vec<SwitcherRow>, q: &str, other_count: usize) {
     if q.is_empty() && other_count > 0 {
         out.push(SwitcherRow {
             key: "other".into(),
@@ -131,6 +189,16 @@ pub fn project_rows(host: &dyn ProjectSwitcherHost, q: &str, others: bool) -> Ve
             kind: RowKind::Other { count: other_count },
         });
     }
+    let title = t!("navigation.section.noProject");
+    if host.offers_scratch() && matches_query(q, &[title]) {
+        out.push(SwitcherRow {
+            key: "no-project".into(),
+            title: title.into(),
+            subtitle: String::new(),
+            section: "Projects",
+            kind: RowKind::NoProject,
+        });
+    }
     out.push(SwitcherRow {
         key: "+add".into(),
         title: t!("session.new.project.add").into(),
@@ -138,48 +206,29 @@ pub fn project_rows(host: &dyn ProjectSwitcherHost, q: &str, others: bool) -> Ve
         section: "Actions",
         kind: RowKind::Add,
     });
-    out
+}
+
+fn find_server<'a>(host: &'a dyn ProjectSwitcherHost, server: &ServerKey) -> Option<&'a Listed> {
+    host.project_switcher().servers().iter().find(|l| l.key == *server)
 }
 
 /// A drilled project's checkout, New worktree and worktrees, on its server.
 pub fn worktree_rows(host: &dyn ProjectSwitcherHost, server: &ServerKey, pid: &str) -> Vec<SwitcherRow> {
-    let Some(l) = host.project_switcher().servers().iter().find(|l| l.key == *server) else { return Vec::new() };
+    let Some(l) = find_server(host, server) else { return Vec::new() };
     let Some(project) = l.project(pid) else { return Vec::new() };
-    let (id, root) = (project.id.clone(), project.directory.clone());
-    let at = Some(server.clone());
-    let main = SwitcherRow {
-        key: format!("wt:main:{id}"),
-        title: project.name.clone(),
-        subtitle: root.clone(),
-        section: "Worktrees",
-        kind: RowKind::Worktree { project_id: id.clone(), directory: root.clone(), main: true, server: at.clone() },
-    };
-    let create = SwitcherRow {
-        key: format!("wt:create:{id}"),
-        title: t!("workspace.new").into(),
-        subtitle: t!("session.new.workspace.new.tooltip").into(),
-        section: "Worktrees",
-        kind: RowKind::Create { project_id: id.clone(), directory: root.clone(), server: at.clone() },
-    };
-    let worktrees = l.worktrees.get(&id).into_iter().flatten().map(|dir| SwitcherRow {
-        key: format!("wt:{dir}"),
-        title: folder_name(dir),
-        subtitle: dir.clone(),
-        section: "Worktrees",
-        kind: RowKind::Worktree { project_id: id.clone(), directory: dir.clone(), main: false, server: at.clone() },
-    });
-    [main, create].into_iter().chain(worktrees).collect()
+    let dirs = l.worktrees.get(&project.id).into_iter().flatten().cloned();
+    build_worktree_rows(project, dirs, Some(server.clone()))
 }
 
 /// A project of `server`'s: the dialog's project for the badge and the worktree check.
 pub fn project<'a>(host: &'a dyn ProjectSwitcherHost, server: &ServerKey, id: &str) -> Option<&'a Project> {
-    host.project_switcher().servers().iter().find(|l| l.key == *server).and_then(|l| l.project(id))
+    find_server(host, server).and_then(|l| l.project(id))
 }
 
 /// `ServerTag`: a subtle badge with the server's icon and name, for any server but the app's own
 /// (`dialog.tsx:540-552`, `.new-session-location-tag`).
 pub fn tag(host: &dyn ProjectSwitcherHost, p: &Pal, server: &ServerKey) -> Option<El> {
-    let l = host.project_switcher().servers().iter().find(|l| l.key == *server).filter(|l| l.kind != Kind::Current)?;
+    let l = find_server(host, server).filter(|l| l.kind != Kind::Current)?;
     Some(
         row()
             .key("tag")
@@ -206,5 +255,5 @@ pub fn glyph(kind: Kind) -> &'static Icon {
 
 /// The server's kind, for its row's glyph.
 pub fn kind(host: &dyn ProjectSwitcherHost, server: &ServerKey) -> Kind {
-    host.project_switcher().servers().iter().find(|l| l.key == *server).map_or(Kind::Current, |l| l.kind)
+    find_server(host, server).map_or(Kind::Current, |l| l.kind)
 }

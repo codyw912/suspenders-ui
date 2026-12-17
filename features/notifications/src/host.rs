@@ -63,6 +63,16 @@ pub trait NotificationsHost: opencode_kernel::AppEnv {
         let _ = session_id;
         None
     }
+    /// Latest assistant reply text from the current turn of `session_id`, if loaded.
+    fn session_reply_text(&self, session_id: &str) -> Option<String> {
+        let _ = session_id;
+        None
+    }
+    /// Latest assistant error text from the current turn of `session_id`, if loaded.
+    fn session_error_text(&self, session_id: &str) -> Option<String> {
+        let _ = session_id;
+        None
+    }
     /// Root session ID for `session_id` (or `session_id` itself for root/unknown sessions).
     fn root_session_id<'a>(&'a self, session_id: &'a str) -> &'a str {
         session_id
@@ -82,33 +92,51 @@ pub trait NotificationsHost: opencode_kernel::AppEnv {
         false
     }
 
-    /// Whether `session_id` is tracked on the active server (an open tab in Top/Side layouts, or
-    /// an eligible Inbox session in Inbox layout).
+    /// Whether `session_id` is tracked on the active server (an open tab in tabbed layouts, or an
+    /// eligible listed session in list-based navigation layouts).
     fn is_tab_open(&self, session_id: &str) -> bool {
         let _ = session_id;
         false
     }
     /// Display title for `session_id` when it is tracked on the active server (an open tab in
-    /// Top/Side layouts, or an eligible Inbox session in Inbox layout; `None` otherwise).
+    /// tabbed layouts, or an eligible listed session in list-based navigation layouts; `None` otherwise).
     fn tab_title(&self, session_id: &str) -> Option<String> {
         self.is_tab_open(session_id)
             .then(|| self.session_title(session_id).unwrap_or_default())
     }
-    /// Whether this window tracks `root_session_id` (an open tab in Top/Side layouts, or an Inbox
-    /// root session in Inbox layout; used when waiting on pending requests for an actionable toast
-    /// button click).
+    /// Whether this window tracks `root_session_id` (an open tab in tabbed layouts, or a listed
+    /// root session in list-based navigation layouts; used when waiting on pending requests for an
+    /// actionable toast button click).
     fn has_tab_for_root(&self, root_session_id: &str) -> bool {
         self.is_tab_open(root_session_id)
     }
 
+    /// Whether `server` is a known, non-signed-out server whose live state may be queried or acted on.
+    fn is_known_live_server(&self, server: &ServerKey) -> bool {
+        *server == self.active_server_key()
+    }
     /// Whether pending request `request_id` is currently loaded in this window.
     fn has_pending_request(&self, request_id: &str) -> bool {
         let _ = request_id;
         false
     }
+    /// Whether pending request `request_id` is currently loaded on `server`.
+    fn has_pending_request_on(&self, server: &ServerKey, request_id: &str) -> bool {
+        *server == self.active_server_key() && self.has_pending_request(request_id)
+    }
+    /// Whether this window tracks `session_id` (or its root session) on `server`.
+    fn has_tab_for_session_on(&self, server: &ServerKey, session_id: &str) -> bool {
+        *server == self.active_server_key() && self.has_tab_for_root(self.root_session_id(session_id))
+    }
     /// Triggers a read of pending permission/form requests for `session_id`.
     fn read_requests(&mut self, session_id: &str) {
         let _ = session_id;
+    }
+    /// Triggers a read of pending permission/form requests for `session_id` on `server`.
+    fn read_requests_on(&mut self, server: &ServerKey, session_id: &str) {
+        if *server == self.active_server_key() {
+            self.read_requests(session_id);
+        }
     }
 
     /// Brings the posting window forward and focuses it after a click on the notification itself.
@@ -128,6 +156,12 @@ pub trait NotificationsHost: opencode_kernel::AppEnv {
     /// Submits an inline permission decision or question/form reply triggered from a toast button.
     fn reply_permission_or_question(&mut self, request_id: &str, reply: NotificationReply<'_>) {
         let _ = (request_id, reply);
+    }
+    /// Submits an inline permission decision or question/form reply for `request_id` on `server`.
+    fn reply_permission_or_question_on(&mut self, server: &ServerKey, request_id: &str, reply: NotificationReply<'_>) {
+        if *server == self.active_server_key() {
+            self.reply_permission_or_question(request_id, reply);
+        }
     }
     /// Marks `session_id` as read locally (optional host hook for callers coordinating read state).
     fn mark_read(&mut self, session_id: &str) {

@@ -2,19 +2,20 @@
 //! flowchart isn't turned on its side or shrunk as it was there), in a card like the reply's
 //! whose padding and border stay their size while the drawing scales with `El::scale`. It
 //! mounts over its card in the reply, the drawing fitted inside, then springs to the middle of
-//! the window, sized to fit; closing springs it back there before it goes. Pinches, scrolls and
-//! drags move it at once, on the fingers.
+//! the window, sized to fit; closing springs it back there before it goes. Mouse wheels, pinches,
+//! trackpad scrolls and drags move or zoom it at once, on the fingers.
 
-use rune::{Cx, Drag, El, Phase as Pointer, Spring, SpringPair, Transition, Tx, el};
+use opencode_ui::widgets::file_diagram_key;
+use rune::{Cx, Drag, El, Phase as Pointer, Spring, SpringPair, Transition, Tx, WheelEvent, el};
 use rune_kit::image_zoom::math::wheel_zoom_factor;
 
-use super::{Gesture, Open, Phase};
+use super::{Gesture, Open, Origin, Phase};
 use crate::TimelineHost;
 use crate::palette::Pal;
 
 /// Points of the card's padding (`rune_mermaid`'s card) on each side of its drawing.
 const CARD_PAD: f32 = 16.0;
-/// The most a fitted drawing grows; past that only a pinch or ⌘+ makes it bigger.
+/// The most a fitted drawing grows; past that only a mouse wheel, pinch or ⌘+ makes it bigger.
 const FIT_MAX: f32 = 2.0;
 /// The least and most the drawing draws at, as a multiple of its full size.
 const SCALE_MIN: f32 = 0.2;
@@ -84,7 +85,9 @@ fn contain(box_: [f32; 2], size: [f32; 2]) -> f32 {
 
 /// The flight out and back: the image viewer's spring (its knob).
 pub(super) fn flight<S: TimelineHost>(s: &S) -> Spring {
-    Spring::new(s.knobs().get(&crate::knobs::IMAGE_FLIGHT), 0.0)
+    let secs = s.knobs().get(&crate::knobs::IMAGE_FLIGHT);
+    let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+    Spring::try_new(secs, 0.0).unwrap_or(Spring::NONE)
 }
 
 /// Scales the open diagram by `by` about `(x, y)`, which stays under the pointer.
@@ -97,23 +100,79 @@ pub fn pan<S: TimelineHost>(s: &mut S, dx: f32, dy: f32) {
     pan_by(s, dx, dy);
 }
 
-fn zoom_about<S: TimelineHost>(s: &mut S, by: f32, x: f32, y: f32) {
+fn zoom_about<S: TimelineHost>(s: &mut S, by: f32, x: f32, y: f32) -> bool {
+    if !by.is_finite() || by <= 0.0 || !x.is_finite() || !y.is_finite() {
+        return false;
+    }
     let fit = s.diagrams().fit.get();
-    let Some(o) = s.diagrams_mut().open.as_mut().filter(|o| o.phase == Phase::Open && fit.k > 0.0) else { return };
+    if fit.k <= 0.0 {
+        return false;
+    }
+    let Some(o) = s.diagrams().open.as_ref().filter(|o| o.phase == Phase::Open) else {
+        return false;
+    };
     let (k, [cx, cy]) = fit.place(o.zoom, o.pan);
-    let zoom = (o.zoom * by).clamp(SCALE_MIN / fit.k, (SCALE_MAX / fit.k).max(1.0));
+    let min_zoom = (SCALE_MIN / fit.k).min(1.0);
+    let max_zoom = (SCALE_MAX / fit.k).max(1.0);
+    let zoom = (o.zoom * by).clamp(min_zoom, max_zoom);
+    if zoom == o.zoom {
+        return false;
+    }
     let k2 = fit.k * zoom;
     let at = [x - (x - cx) / k * k2, y - (y - cy) / k * k2];
     let (_, centred) = fit.place(zoom, [0.0, 0.0]);
-    o.zoom = zoom;
-    o.pan = fit.clamp(zoom, [at[0] - centred[0], at[1] - centred[1]]);
+    let pan = fit.clamp(zoom, [at[0] - centred[0], at[1] - centred[1]]);
+    if let Some(o) = s.diagrams_mut().open.as_mut() {
+        o.zoom = zoom;
+        o.pan = pan;
+    }
+    true
 }
 
-fn pan_by<S: TimelineHost>(s: &mut S, dx: f32, dy: f32) {
-    let fit = s.diagrams().fit.get();
-    if let Some(o) = s.diagrams_mut().open.as_mut().filter(|o| o.phase == Phase::Open) {
-        o.pan = fit.clamp(o.zoom, [o.pan[0] + dx, o.pan[1] + dy]);
+fn pan_by<S: TimelineHost>(s: &mut S, dx: f32, dy: f32) -> bool {
+    if !dx.is_finite() || !dy.is_finite() {
+        return false;
     }
+    let fit = s.diagrams().fit.get();
+    let Some(o) = s.diagrams().open.as_ref().filter(|o| o.phase == Phase::Open) else {
+        return false;
+    };
+    let pan = fit.clamp(o.zoom, [o.pan[0] + dx, o.pan[1] + dy]);
+    if pan == o.pan {
+        return false;
+    }
+    if let Some(o) = s.diagrams_mut().open.as_mut() {
+        o.pan = pan;
+    }
+    true
+}
+
+/// Discrete mouse wheels (`!e.precise`) and Cmd/Ctrl + wheel zoom at the cursor while
+/// pixel-precise trackpad scrolls, touchscreen pans, Shift + wheel, and horizontal-only tilt
+/// wheels pan. Always returns `true` so scrolling over the overlay never leaks to the timeline
+/// behind it.
+fn wheel<S: TimelineHost>(s: &mut S, e: WheelEvent, tx: &mut Tx) -> bool {
+    let mod_zoom = (e.mods.cmd || e.mods.ctrl) && !e.mods.alt;
+    let mouse_zoom = !e.touch && !e.precise && !e.momentum && !e.mods.shift && !e.mods.alt && e.dy != 0.0;
+
+    let changed = if mod_zoom || mouse_zoom {
+        if !e.momentum && e.dy.is_finite() && e.dy != 0.0 {
+            zoom_about(s, wheel_zoom_factor(-e.dy), e.x, e.y)
+        } else {
+            false
+        }
+    } else if e.dx != 0.0 || e.dy != 0.0 {
+        pan_by(s, e.dx, e.dy)
+    } else {
+        false
+    };
+
+    if changed {
+        tx.instant();
+    } else {
+        tx.live_only();
+    }
+    true
 }
 
 fn step_tx<S: TimelineHost>(s: &S, tx: &mut Tx) {
@@ -179,16 +238,19 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
     let Some(o) = &s.diagrams().open else { return Vec::new() };
     let shell = cx.layout("zoomed").or_else(|| cx.layout("window")).unwrap_or([0.0, 0.0, 1280.0, 820.0]);
     let win = [shell[2], shell[3]];
-    let Some(drawing) = rune_kit::mermaid::drawing(&o.seen.source, &o.seen.style, room(win)[0]) else { return Vec::new() };
+    let Some(drawing) = rune_kit::mermaid::drawing(&o.drawing.source, &o.drawing.style, room(win)[0]) else { return Vec::new() };
     let fit = Fit { k: fit_scale(win, drawing.size), win, size: drawing.size };
     s.diagrams().fit.set(fit);
-    let (card, k) = match o.phase {
-        Phase::Open => (fit.card(o.zoom, o.pan), fit.place(o.zoom, o.pan).0),
-        // Over its card in the reply, the drawing fitted inside it.
-        Phase::Opening | Phase::Closing { .. } => {
-            let [x, y, w, h] = o.seen.rect;
-            ([x - shell[0], y - shell[1], w, h], contain([w, h], drawing.size))
-        }
+    // Read the card at both ends of the flight. Rune keeps its layout across
+    // rebuilds but doesn't fire layout callbacks again for an unchanged rect.
+    let target = match (o.phase, o.origin) {
+        (Phase::Open, _) => None,
+        (_, Origin::Reply(id)) => s.diagrams().seen.get(&id).map(|v| v.rect),
+        (_, Origin::File(id)) => cx.window_layout(&file_diagram_key(id)),
+    };
+    let (card, k) = match target {
+        Some([x, y, w, h]) => ([x - shell[0], y - shell[1], w, h], contain([w, h], drawing.size)),
+        None => (fit.card(o.zoom, o.pan), fit.place(o.zoom, o.pan).0),
     };
     let inset = |i: usize| (card[2 + i] - k * drawing.size[i]) / 2.0;
     let spring = flight(s);
@@ -204,12 +266,15 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         .clip_rounded(6.0)
         .motion(spring)
         .transition(Transition::none())
-        .on_layout_tx(|s: &mut S, _, tx| match &mut s.diagrams_mut().open {
-            Some(Open { phase, .. }) if *phase == Phase::Opening => {
-                *phase = Phase::Open;
-                tx.animated();
+        .on_layout_tx(|s: &mut S, _, tx| {
+            if !s.diagrams().open.as_ref().is_some_and(|o| o.phase == Phase::Opening) {
+                tx.live_only();
+                return;
             }
-            _ => tx.live_only(),
+            if let Some(Open { phase, .. }) = &mut s.diagrams_mut().open {
+                *phase = Phase::Open;
+            }
+            tx.animated();
         })
         .child(
             el().key("diagram-lightbox-drawing")
@@ -236,24 +301,19 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
             // Desktop's `diagram-preview.tsx`: Cmd or Ctrl + wheel scales by `wheelZoomFactor` of
             // the browser's `deltaY`, which a macOS pinch is `-100 ln(1 + delta)` of.
             .on_magnify(|s: &mut S, e, tx| {
-                let by = if e.wheel { wheel_zoom_factor(-e.delta * 200.0) } else { 1.0 + e.delta };
-                zoom_about(s, by, e.x, e.y);
-                tx.instant();
+                let by = if e.wheel { wheel_zoom_factor(-e.delta * 200.0) } else { (1.0 + e.delta).max(0.01) };
+                if zoom_about(s, by, e.x, e.y) {
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
                 true
             })
             .on_smart_magnify(|s: &mut S, x, y, tx| {
                 toggle(s, x, y, tx);
                 true
             })
-            .on_wheel(|s: &mut S, e, tx| {
-                if e.mods.cmd {
-                    zoom_about(s, wheel_zoom_factor(-e.dy), e.x, e.y);
-                } else {
-                    pan_by(s, e.dx, e.dy);
-                }
-                tx.instant();
-                true
-            })
+            .on_wheel(wheel::<S>)
             .on_drag(drag::<S>);
     }
     if o.phase == Phase::Open {

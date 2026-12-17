@@ -44,12 +44,14 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
 
     /// Window identifier (`""` for ephemeral or single-window browser runs).
     fn window_id(&self) -> &str { "" }
+    /// Whether another window is open, opening, kept for relaunch, or deferred at launch.
+    fn has_other_windows(&self) -> bool { false }
     /// Whether a Storybook stage is currently mounted over the window.
     fn stage_active(&self) -> bool { false }
     /// Runs off-thread background work (such as serializing large undo histories).
     fn run_background(&self, job: Box<dyn FnOnce() + Send>) {
-        if let Err(e) = rune::task::spawn("restore-worker", job) {
-            eprintln!("restore worker dropped: {e}");
+        if let Err(e) = rune::task::spawn_background("restore-worker", job) {
+            opencode_kernel::diag_eprintln!("restore worker dropped: {e}");
         }
     }
 
@@ -57,6 +59,11 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
 
     /// Current window route.
     fn route(&self) -> RestoreRoute;
+    /// Hashes the active window route into `state` without cloning route strings.
+    fn hash_route(&self, state: &mut dyn std::hash::Hasher) {
+        let mut state = state;
+        std::hash::Hash::hash(&self.route(), &mut state);
+    }
     /// Sets the active window route during restoration.
     fn set_route(&mut self, route: RestoreRoute);
 
@@ -129,6 +136,15 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn attach_context(&self) -> &[ContextFile] { &[] }
     /// Appends a restored inline attachment to the active composer.
     fn push_attach_file(&mut self, _file: Attachment) {}
+    /// Inserts a restored inline attachment at its original slot index (clamped to length).
+    fn insert_attach_file_at(&mut self, _index: usize, file: Attachment) {
+        self.push_attach_file(file);
+    }
+    /// Adds a finished inline attachment to the active composer (deduplicated by bytes/media).
+    fn add_attach_file(&mut self, file: Attachment) -> bool {
+        self.push_attach_file(file);
+        true
+    }
     /// Adds a finished upload path to the active composer (deduplicated by path).
     fn add_attach_path(&mut self, _path: PathAttachment) {}
     /// Moves inline attachments out of the composer.
@@ -168,6 +184,10 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     ) -> Option<(opencode_runtime::SavedDraft, Vec<ContextFile>, Mode)> {
         None
     }
+    /// Whether any cross-server queue drafts are currently parked outside `Restore`.
+    fn has_parked_queue_drafts(&self) -> bool { false }
+    /// Appends `(server, session, text, mode, parked)` for each parked cross-server queue draft.
+    fn parked_queue_drafts(&self, _out: &mut Vec<(ServerKey, String, String, Mode, crate::Parked)>) {}
     /// Resets composer suggestion popovers and prompt recall when switching drafts (`suggest_drop`).
     fn suggest_drop(&mut self) {}
 
@@ -196,19 +216,8 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     /// Applies restored organized-sidebar state.
     fn apply_organize(&mut self, _state: OrganizeState) {}
 
-    /// Restores Customize sidebar preferences (`sidebar.view`).
-    fn restore_sidebar_view(&mut self, _value: &Value) {}
-    /// Serializes Customize sidebar preferences (`sidebar.view`).
-    fn sidebar_view_json(&self) -> Value { Value::Null }
-    /// Hash/stamp of Customize sidebar preferences.
-    fn sidebar_view_stamp(&self) -> u64 { 0 }
-
-    /// Restores Recent sidebar pins and limits (`sidebar.recent`).
-    fn restore_sidebar_recent(&mut self, _value: &Value) {}
-    /// Serializes Recent sidebar pins and limits (`sidebar.recent`).
-    fn sidebar_recent_json(&self) -> Value { Value::Null }
-    /// Hash/stamp of Recent sidebar pins.
-    fn sidebar_recent_pins_stamp(&self) -> u64 { 0 }
+    /// Whether session `id` is pinned in the navigation (its side panel is kept among the saved ones).
+    fn session_pinned(&self, _id: &str) -> bool { false }
 
     /// Whether the Settings overlay/page is currently open.
     fn settings_open(&self) -> bool { false }
@@ -225,6 +234,10 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn active_server(&self) -> ServerKey { ServerKey::sidecar() }
     /// Server the running turn works against (`servers::runtime::current`).
     fn current_server(&self) -> ServerKey { self.active_server() }
+    /// Whether `a` and `b` resolve to the same server peer (alias-aware on `wasm32`).
+    fn same_peer_key(&self, a: &ServerKey, b: &ServerKey) -> bool { a == b }
+    /// Canonical peer key for in-memory map indexing (collapses `wasm32` sidecar aliases to `"sidecar"`).
+    fn normalize_peer_key(&self, k: &ServerKey) -> ServerKey { k.clone() }
     /// Whether the app's own local sidecar server is still in its waiting launch phase.
     fn sidecar_launch_waiting(&self) -> bool { false }
     /// Whether `id` is currently loaded only from the cold boot preview (`launch.cold_transcript`).
@@ -250,6 +263,10 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn transcript_version(&self, _id: &str) -> Option<u64> { None }
     /// Whether session `id`'s transcript is already in memory.
     fn has_transcript(&self, id: &str) -> bool { self.transcript(id).is_some() }
+    /// Whether session `id`'s transcript is already in memory on `server`.
+    fn has_transcript_on(&self, server: &ServerKey, id: &str) -> bool {
+        self.same_peer_key(server, &self.active_server()) && self.has_transcript(id)
+    }
     /// Inserts a decoded boot preview or offline copy transcript into memory.
     fn insert_transcript(&mut self, _id: String, _transcript: Transcript) {}
 
@@ -288,7 +305,7 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     /// Settles timeline jump positioning after an offline copy lands (`session_view::jump::settle`).
     fn settle_timeline_jump(&mut self, _tx: &mut Tx) {}
     /// Loads older transcript pages toward session `id`'s saved timeline place (`read_toward_place`).
-    fn read_toward_place(&mut self, _id: &str, _tx: &mut Tx) {}
+    fn read_toward_place(&mut self, _id: &str, _tx: &mut Tx) -> bool { false }
     /// Whether session `id`'s paged transcript currently has an unfilled gap below a place preview.
     fn has_pages_gap(&self, _id: &str) -> bool { false }
     /// Notifies an opening session page state machine that a cached copy arrived.
@@ -311,10 +328,31 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     /// Scheduled polls defer `side` / `side.rest` persistence while `true`; forced flushes
     /// (`poll_restore_now`, hide, close, quit) still persist unconditionally.
     fn side_resizing(&self) -> bool { false }
+    /// Whether this frame is actively scrolling/animating or already ran a UI mutation, so
+    /// scheduled `restore.persist` flushes should defer briefly (bounded by a hard cap) off
+    /// active redraw frames.
+    fn persist_frame_busy(&self) -> bool { false }
     /// Returns `(side_version, resize_only_bumps, all_targets_hot)` and resets the accumulated
     /// resize-target tracker so `side.rest` can skip re-hashing non-hot sessions when every
     /// `SideState` write since the last verified baseline was a resize-only write on a hot session.
     fn take_side_resize_only(&self, _is_hot: &dyn Fn(&str) -> bool) -> Option<(u64, u64, bool)> { None }
+
+    /// Restores hot sessions' persisted browser tabs (`browser.tabs`). Returns `true` if any
+    /// restored tab had to be rekeyed in `SideState` due to a cross-window ID collision.
+    fn restore_browser_tabs(&mut self, _value: &Value) -> bool { false }
+    /// Restores cold sessions' persisted browser tabs (`browser.tabs.rest`) and lazy favicons
+    /// (`browser.tabs.icons`). Returns `true` if any restored tab was rekeyed in `SideState`.
+    fn restore_browser_tabs_rest(&mut self, _tabs: &Value, _icons: &Value) -> bool { false }
+    /// Serializes persisted browser tabs whose strip session matches `pred` (`Value::Null` if empty).
+    fn browser_tabs_json_where(&self, _pred: &dyn Fn(&str) -> bool) -> Value { Value::Null }
+    /// Zero-allocation content stamp over persisted browser tabs matching `pred`.
+    fn browser_tabs_stamp_where(&self, _pred: &dyn Fn(&str) -> bool) -> Option<u64> { None }
+    /// Serializes bounded favicons for persisted browser tabs (`Value::Null` if empty).
+    fn browser_tabs_icons_json(&self) -> Value { Value::Null }
+    /// Zero-allocation content stamp over persisted browser tab favicons.
+    fn browser_tabs_icons_stamp(&self) -> Option<u64> { None }
+    /// Fast version stamp of browser tab state for non-versioned `restore_stamp` fallback.
+    fn browser_tabs_stamp(&self) -> u64 { 0 }
 
     /// Loads persisted terminal workspaces for `server` during `restore_ui`.
     fn load_persisted_terminals(&mut self, _server: &str) {}
@@ -329,6 +367,11 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn storage_json(&self, _namespace: &str, _key: &str) -> Option<Value> { None }
     /// Persists a JSON value under `(namespace, key)`.
     fn storage_set_json(&mut self, _namespace: &str, _key: &str, _value: &Value) {}
+    /// Persists an owned JSON value under `(namespace, key)`, allowing hosts to serialize JSON
+    /// off the UI thread without cloning.
+    fn storage_set_json_owned(&mut self, namespace: &str, key: &str, value: Value) {
+        self.storage_set_json(namespace, key, &value);
+    }
     /// Deletes `(namespace, key)` from persistent storage.
     fn storage_delete(&mut self, _namespace: &str, _key: &str) {}
     /// Updates a shared JSON object `(namespace, key)` in place and persists only if changed.

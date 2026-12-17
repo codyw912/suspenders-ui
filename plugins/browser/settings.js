@@ -186,23 +186,26 @@ settings.create = function (env, refresh) {
             }
         }
 
-        // 3. Open links in OpenCode (`settings-browser-links`)
-        sections.push(ui.settingsList({ key: "settings-browser-links-section" }, [
-            ui.settingsRow(
-                {
-                    id: "settings-browser-links",
-                    title: i18n.T("settings.links.title"),
-                    description: i18n.T("settings.links.description"),
+        // Sound: whether pages the agent opens start muted, and whether pages whose tab isn't
+        // shown play without sound. A tab's own speaker mutes or unmutes it.
+        const soundRow = (id, pref, name) => ui.settingsRow(
+            {
+                id,
+                title: i18n.T(`settings.sound.${name}.title`),
+                description: i18n.T(`settings.sound.${name}.description`),
+            },
+            ui.switch({
+                key: `${id}-switch`,
+                label: i18n.T(`settings.sound.${name}.title`),
+                checked: prefs[pref] === true,
+                onChange: (event) => {
+                    env.updatePreferences({ [pref]: event != null && event.checked === true });
                 },
-                ui.switch({
-                    key: "settings-browser-links-switch",
-                    label: i18n.T("settings.links.title"),
-                    checked: prefs.links,
-                    onChange: (event) => {
-                        env.updatePreferences({ links: event != null && event.checked === true });
-                    },
-                })
-            ),
+            })
+        );
+        sections.push(ui.settingsList({ key: "settings-browser-sound-section", title: i18n.T("settings.sound.title") }, [
+            soundRow("settings-browser-mute-agent", "muteAgent", "muteAgent"),
+            soundRow("settings-browser-mute-hidden", "muteHidden", "muteHidden"),
         ]));
 
         // 4. Collapsible Advanced disclosure heading (`settings.tsx:172-198`)

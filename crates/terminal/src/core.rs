@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::compress::StepOutcome;
@@ -13,7 +13,7 @@ use crate::ghostty::encode::{KeyEncoder, MouseEncoder};
 use crate::ghostty::render::RenderScratch;
 use crate::ghostty::{self, CallbackState, OwnedTerminal, TerminalString};
 use crate::theme::TerminalTheme;
-use crate::types::{GridPoint, ScrollOp, TerminalRow, VtEvent};
+use crate::types::{BgSpan, GridPoint, RenderedCell, ScrollOp, TerminalRow, VtEvent};
 
 /// Standard `libghostty-vt` page size (`Page.layout(std_capacity).total_size` = 392 KiB).
 const GHOSTTY_STD_PAGE_BYTES: usize = 392 * 1024;
@@ -61,9 +61,15 @@ pub struct VtCore {
     pub(crate) pwd: String,
     pub(crate) has_selection: bool,
     pub(crate) snapshot_dirty: SnapshotDirty,
-    pub(crate) row_cache: HashMap<u128, Arc<TerminalRow>>,
+    pub(crate) row_cache: rune_core::HashMap<u128, Arc<TerminalRow>>,
     pub(crate) row_lru: VecDeque<u128>,
     pub(crate) last_viewport_rows: Vec<Arc<TerminalRow>>,
+    /// Reusable row-extraction scratch buffers (capped between snapshots and trimmed on idle).
+    pub(crate) cells_scratch: Vec<RenderedCell>,
+    pub(crate) bg_scratch: Vec<BgSpan>,
+    pub(crate) text_scratch: String,
+    /// Reusable UTF-8 spill buffer for multi-codepoint grapheme clusters (> 15 B).
+    pub(crate) grapheme_overflow: Vec<u8>,
     /// Finished commands, from the shell's OSC 133 marks (`marks.rs`).
     pub(crate) marks: crate::marks::Marks,
     /// Configured scrollback target in physical lines (`TerminalConfig::scrollback_lines`).
@@ -74,6 +80,8 @@ pub struct VtCore {
     pub(crate) written: u64,
     /// True when `row_cache`, `title`, or `pwd` changed since `worker_cache_bytes` was last synced.
     pub(crate) cache_bytes_dirty: bool,
+    /// True when the previous VT chunk ended with `ESC` (`0x1b`) so a split RIS (`\x1bc`) is caught.
+    pending_esc: bool,
 }
 
 impl VtCore {
@@ -106,14 +114,19 @@ impl VtCore {
             pwd: String::new(),
             has_selection: false,
             snapshot_dirty: SnapshotDirty::Dirty,
-            row_cache: HashMap::new(),
+            row_cache: rune_core::HashMap::default(),
             row_lru: VecDeque::new(),
             last_viewport_rows: Vec::new(),
+            cells_scratch: Vec::new(),
+            bg_scratch: Vec::new(),
+            text_scratch: String::new(),
+            grapheme_overflow: Vec::new(),
             marks: Default::default(),
             scrollback_lines,
             scrollback_max_bytes: max_bytes,
             written: 0,
             cache_bytes_dirty: false,
+            pending_esc: false,
         };
         core.apply_theme_colors(&theme);
         Ok(core)
@@ -145,6 +158,7 @@ impl VtCore {
         self.snapshot_dirty = SnapshotDirty::Dirty;
         self.row_cache.clear();
         self.row_lru.clear();
+        self.last_viewport_rows.clear();
         self.cache_bytes_dirty = true;
         if scheme_changed
             && self.mode_enabled(GHOSTTY_MODE_COLOR_SCHEME_REPORT)
@@ -169,13 +183,17 @@ impl VtCore {
             } else {
                 None
             };
-            self.marks.step(&body, prompt_row);
+            if self.marks.step(&body, prompt_row) {
+                self.cache_bytes_dirty = true;
+            }
             rest = &rest[end..];
         }
         self.feed_vt(rest);
     }
 
     /// The emulator's id for the row the cursor is on, while it's in view.
+    #[cold]
+    #[inline(never)]
     fn cursor_row_id(&mut self) -> Option<u128> {
         let mut frame = self.render.update(&self.term);
         let cursor = frame.cursor();
@@ -194,19 +212,52 @@ impl VtCore {
         None
     }
 
+    #[inline]
+    fn contains_ris(&mut self, bytes: &[u8]) -> bool {
+        let mut found = self.pending_esc && bytes.first() == Some(&b'c');
+        let mut rest = bytes;
+        while !found && let Some(pos) = memchr::memchr(0x1b, rest) {
+            let next = pos + 1;
+            let Some(&b) = rest.get(next) else { break };
+            if b == b'c' {
+                found = true;
+                break;
+            }
+            rest = &rest[next..];
+        }
+        self.pending_esc = bytes.last() == Some(&0x1b);
+        found
+    }
+
+    #[inline]
     fn feed_vt(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
+        let ris = self.contains_ris(bytes);
         self.term.vt_write(bytes);
+        if ris {
+            self.mouse.reset();
+        }
         self.snapshot_dirty = SnapshotDirty::Dirty;
-        if std::mem::take(&mut self.cb_mut().title_dirty) {
+        let cb = self.cb_mut();
+        let title_dirty = std::mem::take(&mut cb.title_dirty);
+        let pwd_dirty = std::mem::take(&mut cb.pwd_dirty);
+        if title_dirty || pwd_dirty {
+            self.sync_dirty_strings_cold(title_dirty, pwd_dirty);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_dirty_strings_cold(&mut self, title_dirty: bool, pwd_dirty: bool) {
+        if title_dirty {
             self.title = self.term.query_string(TerminalString::Title);
             self.cache_bytes_dirty = true;
             let title = self.title.clone();
             self.cb_mut().events.push(VtEvent::TitleChanged(title));
         }
-        if std::mem::take(&mut self.cb_mut().pwd_dirty) {
+        if pwd_dirty {
             self.pwd = self.term.query_string(TerminalString::Pwd);
             self.cache_bytes_dirty = true;
             let pwd = self.pwd.clone();
@@ -247,9 +298,11 @@ impl VtCore {
             self.term.set_scrollback_max_bytes(new_max);
         }
         self.term.resize(cols, rows, cw, ch);
+        self.mouse.reset();
         self.snapshot_dirty = SnapshotDirty::Dirty;
         self.row_cache.clear();
         self.row_lru.clear();
+        self.last_viewport_rows.clear();
         self.cache_bytes_dirty = true;
     }
 
@@ -263,13 +316,57 @@ impl VtCore {
         self.term.compress_incremental()
     }
 
-    /// Whether off-screen `row_cache` currently holds cached rows or heap capacity.
-    pub(crate) fn has_cached_rows(&self) -> bool {
-        !self.row_cache.is_empty() || !self.row_lru.is_empty()
+    /// Row IDs currently visible in the viewport (used to preserve surviving screen marks on ED 3).
+    #[cold]
+    #[inline(never)]
+    fn viewport_row_ids(&mut self) -> Vec<u128> {
+        let mut frame = self.render.update(&self.term);
+        let mut rows = frame.rows_iter();
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next_row() {
+            ids.push(row.id_and_dirty().0);
+        }
+        ids
     }
 
-    /// Releases off-screen cached `TerminalRow`s and shrinks backing tables while keeping
-    /// `last_viewport_rows` intact so tab switches and live redraws stay instant.
+    /// Clears scrollback (`ED 3`), and when on the primary screen resets the high-water byte cap
+    /// back to the current pane size and drops cleared scrollback OSC 133 marks while preserving
+    /// the in-flight prompt and surviving visible screen marks.
+    pub(crate) fn clear_scrollback(&mut self) {
+        let alt_screen = self.term.is_alt_screen();
+        self.feed(b"\x1b[3J");
+        if !alt_screen {
+            let size = self.cb().size;
+            let target = scrollback_max_bytes(self.scrollback_lines, size.columns, size.rows);
+            if target != self.scrollback_max_bytes {
+                self.scrollback_max_bytes = target;
+                self.term.set_scrollback_max_bytes(target);
+            }
+            if !self.marks.is_empty() {
+                let visible_ids = self.viewport_row_ids();
+                self.marks.clear_history(&visible_ids);
+            }
+        }
+        self.trim_row_cache();
+    }
+
+    /// Whether off-screen `row_cache`, row-extraction scratch buffers, an idle search handle, or
+    /// empty callback scratch queues hold reclaimable state.
+    pub(crate) fn has_cached_rows(&self) -> bool {
+        let cb = self.cb();
+        !self.row_cache.is_empty()
+            || !self.row_lru.is_empty()
+            || self.cells_scratch.capacity() > 0
+            || self.bg_scratch.capacity() > 0
+            || self.text_scratch.capacity() > 0
+            || self.grapheme_overflow.capacity() > 0
+            || self.term.has_idle_search()
+            || (cb.pty_writes.is_empty() && cb.pty_writes.capacity() > 0)
+            || (cb.events.is_empty() && cb.events.capacity() > 0)
+    }
+
+    /// Releases off-screen cached `TerminalRow`s, idle `GhosttySearch` handles, and empty scratch
+    /// buffers while keeping `last_viewport_rows` intact so tab switches and live redraws stay instant.
     pub(crate) fn trim_row_cache(&mut self) {
         if !self.row_cache.is_empty() || self.row_cache.capacity() > 0 {
             self.row_cache.clear();
@@ -279,6 +376,27 @@ impl VtCore {
             self.row_lru.clear();
             self.row_lru.shrink_to(0);
         }
+        if !self.cells_scratch.is_empty() || self.cells_scratch.capacity() > 0 {
+            self.cells_scratch.clear();
+            self.cells_scratch.shrink_to(0);
+        }
+        if !self.bg_scratch.is_empty() || self.bg_scratch.capacity() > 0 {
+            self.bg_scratch.clear();
+            self.bg_scratch.shrink_to(0);
+        }
+        if !self.text_scratch.is_empty() || self.text_scratch.capacity() > 0 {
+            self.text_scratch.clear();
+            self.text_scratch.shrink_to(0);
+        }
+        if !self.grapheme_overflow.is_empty() || self.grapheme_overflow.capacity() > 0 {
+            self.grapheme_overflow.clear();
+            self.grapheme_overflow.shrink_to(0);
+        }
+        if self.last_viewport_rows.capacity() > self.last_viewport_rows.len().saturating_mul(2) {
+            self.last_viewport_rows.shrink_to_fit();
+        }
+        self.term.release_idle_search();
+        self.cb_mut().trim_idle();
         self.cache_bytes_dirty = true;
     }
 
@@ -294,18 +412,36 @@ impl VtCore {
     /// Approximate off-screen heap bytes held by `VtCore`'s row cache and metadata strings,
     /// excluding rows already shared with `last_viewport_rows` (counted by `TerminalSnapshot`).
     pub(crate) fn cached_row_bytes(&self) -> usize {
-        let mut total = self.title.capacity().saturating_add(self.pwd.capacity());
+        let mut total = self
+            .title
+            .capacity()
+            .saturating_add(self.pwd.capacity())
+            .saturating_add(self.marks.estimated_bytes())
+            .saturating_add(self.cb().estimated_bytes());
         total = total.saturating_add(
             self.row_cache
                 .capacity()
                 .saturating_mul(std::mem::size_of::<(u128, Arc<TerminalRow>)>() + 8),
         );
         total = total.saturating_add(self.row_lru.capacity().saturating_mul(std::mem::size_of::<u128>()));
-        total = total.saturating_add(
-            self.last_viewport_rows
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Arc<TerminalRow>>()),
-        );
+        total = total
+            .saturating_add(
+                self.last_viewport_rows
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Arc<TerminalRow>>()),
+            )
+            .saturating_add(
+                self.cells_scratch
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RenderedCell>()),
+            )
+            .saturating_add(
+                self.bg_scratch
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<BgSpan>()),
+            )
+            .saturating_add(self.text_scratch.capacity())
+            .saturating_add(self.grapheme_overflow.capacity());
         for row in self.row_cache.values() {
             if !self.last_viewport_rows.iter().any(|v| Arc::ptr_eq(v, row)) {
                 total = total.saturating_add(row.estimated_bytes());
@@ -327,46 +463,8 @@ impl VtCore {
     pub fn mode_enabled(&self, mode: GhosttyMode) -> bool {
         self.term.mode_enabled(mode)
     }
-}
 
-impl crate::TerminalSession {
-    /// Approximate retained heap bytes for this session's `Arc<SharedState>`, published snapshot,
-    /// off-screen worker row cache, queued events, and selection/status strings (strictly
-    /// non-blocking via `try_lock`).
-    pub fn estimated_bytes(&self) -> usize {
-        use std::sync::atomic::Ordering;
-        let snap = self
-            .shared
-            .snapshot
-            .try_lock()
-            .map(|guard| Arc::clone(&*guard))
-            .map_or(0, |s| s.estimated_bytes());
-        let worker = self.shared.worker_cache_bytes.load(Ordering::Relaxed);
-        let selected = self
-            .shared
-            .selected_text
-            .try_lock()
-            .map_or(0, |g| g.as_ref().map_or(0, String::capacity));
-        let status = self.shared.status.try_lock().map_or(0, |g| match &*g {
-            crate::SessionStatus::Failed(msg) => msg.capacity(),
-            _ => 0,
-        });
-        let events = self.shared.events.try_lock().map_or(0, |evs| {
-            let items = evs.capacity().saturating_mul(std::mem::size_of::<VtEvent>());
-            let strings = evs
-                .iter()
-                .map(|e| match e {
-                    VtEvent::TitleChanged(s) | VtEvent::PwdChanged(s) => s.capacity(),
-                    VtEvent::Bell | VtEvent::RenderHold(_) => 0,
-                })
-                .fold(0usize, usize::saturating_add);
-            items.saturating_add(strings)
-        });
-        std::mem::size_of::<crate::pty::SharedState>()
-            .saturating_add(snap)
-            .saturating_add(worker)
-            .saturating_add(selected)
-            .saturating_add(status)
-            .saturating_add(events)
+    pub(crate) fn reset_mouse(&mut self) {
+        self.mouse.reset();
     }
 }

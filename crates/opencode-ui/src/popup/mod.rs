@@ -40,8 +40,10 @@ pub const NATIVE: bool = cfg!(target_os = "macos");
 /// Menu buttons and scrims act as the mouse button goes down on every desktop and web platform.
 pub const PRESS_ON_DOWN: bool = true;
 
-/// The tallest a drawn menu gets before its rows scroll: eleven rows and most of the twelfth.
-pub(super) const MAX_H: f32 = 2.0 * MENU.inset + 11.5 * MENU.row_h;
+/// The tallest a drawn menu gets before `rows` scroll, using the active pointer's row height.
+pub(super) fn menu_max_h(rows: f32) -> f32 {
+    2.0 * MENU.inset + rows * MENU.row_h_for_pointer()
+}
 
 /// A drawn menu's narrowest, matching Desktop's `menu-v2-content` (`packages/ui/src/navigation/menu/menu.css:12`).
 pub(super) const MIN_W: f32 = 160.0;
@@ -103,6 +105,13 @@ pub trait PopupHost: Sized {
 
     /// Renders a 16 pt project avatar badge for `dir` when an item requests [`Item::project`].
     fn project_badge(&self, _p: &Pal, _dir: &str) -> Option<El> {
+        None
+    }
+
+    /// Renders a 16 pt app mark for `id` when `rune_theme_opencode::app_icons::named` has no
+    /// vector icon for it (for example macOS system or asset-catalog apps such as Finder,
+    /// Terminal, TextMate, Warp, and Xcode). Returns `None` to leave a 16x16 placeholder slot.
+    fn app_icon(&self, _p: &Pal, _id: &str) -> Option<El> {
         None
     }
 
@@ -305,4 +314,71 @@ impl<S> Popup<S> {
     pub fn open_at(&self, key: &str) -> bool {
         self.shown.as_ref().is_some_and(|m| matches!(&m.anchor, PopupAnchor::Key(k) if k == key))
     }
+
+    /// Approximate heap bytes owned by the open menu tree, search input, and retained row/submenu
+    /// layout scratch buffers.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .query
+            .text
+            .capacity()
+            .saturating_add(self.remembered.as_ref().map_or(0, String::capacity));
+        if let Some(shown) = &self.shown {
+            total = total
+                .saturating_add(menu_bytes(&shown.menu))
+                .saturating_add(shown.subs.capacity().saturating_mul(size_of::<SubOpen>()));
+            if let PopupAnchor::Key(k) = &shown.anchor {
+                total = total.saturating_add(k.capacity());
+            }
+        }
+        if let Ok(rows) = self.rows.try_borrow() {
+            total = total.saturating_add(rows.capacity().saturating_mul(size_of::<(String, [f32; 4])>()));
+            for (k, _) in rows.iter() {
+                total = total.saturating_add(k.capacity());
+            }
+        }
+        if let Ok(targets) = self.targets.try_borrow() {
+            total = total.saturating_add(targets.capacity().saturating_mul(size_of::<submenu::Target>()));
+        }
+        total
+    }
+}
+
+fn menu_bytes(menu: &Menu) -> usize {
+    let mut total = menu
+        .label
+        .capacity()
+        .saturating_add(menu.selected.as_ref().map_or(0, String::capacity))
+        .saturating_add(menu.tag.as_ref().map_or(0, String::capacity))
+        .saturating_add(menu.entries.capacity().saturating_mul(size_of::<menu::Entry>()));
+    for entry in &menu.entries {
+        match entry {
+            menu::Entry::Item(it) => {
+                total = total
+                    .saturating_add(it.id.capacity())
+                    .saturating_add(it.title.capacity())
+                    .saturating_add(it.project.as_ref().map_or(0, String::capacity))
+                    .saturating_add(it.shortcut.as_ref().map_or(0, String::capacity))
+                    .saturating_add(it.hint.as_ref().map_or(0, String::capacity))
+                    .saturating_add(it.note.as_ref().map_or(0, String::capacity))
+                    .saturating_add(it.keycaps.capacity().saturating_mul(size_of::<String>()));
+                for k in &it.keycaps {
+                    total = total.saturating_add(k.capacity());
+                }
+            }
+            menu::Entry::Group(g) => {
+                total = total.saturating_add(g.capacity());
+            }
+            menu::Entry::Sub(sub) => {
+                total = total
+                    .saturating_add(size_of::<menu::Sub>())
+                    .saturating_add(sub.id.capacity())
+                    .saturating_add(sub.title.capacity())
+                    .saturating_add(sub.note.as_ref().map_or(0, String::capacity))
+                    .saturating_add(menu_bytes(&sub.menu));
+            }
+            menu::Entry::Separator => {}
+        }
+    }
+    total
 }

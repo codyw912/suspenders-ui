@@ -6,7 +6,8 @@ use std::collections::HashSet;
 
 use opencode_kernel::{CommandEntry, EscapeLayer, Feature, KernelBuilder, Slot};
 use opencode_kit::client::{Prompt, Write};
-use opencode_kit::model::{SessionInfo, Transcript};
+use opencode_kit::model::{JobInfo, JobTracker, SessionInfo, Transcript};
+use opencode_kit::servers::ServerKey;
 use rune::Tx;
 use rune_knobs::Knobs;
 
@@ -15,9 +16,11 @@ use crate::keymap::Bind;
 use crate::{App, Source};
 
 pub(crate) static SHELLS: Slot<Shells> = Slot::new();
+/// List views subscribe here instead of following shell output and job progress.
+pub(crate) static WORKING_JOBS: Slot<u64> = Slot::new();
 /// Whole-second elapsed-time clock for the open activity panel, isolated from [`SHELLS`] so
 /// 1-second ticks dirty only the open activity overlay, never the timeline or capsule (`ours.md` §3.2).
-pub(crate) static ACTIVITY_CLOCK: Slot<i64> = Slot::new();
+pub(crate) static ACTIVITY_CLOCK: Slot<Option<i64>> = Slot::new();
 /// Per-server sessions whose latest live step failed or is waiting to retry over SSE, isolated
 /// from [`SHELLS`] so only the open activity panel subscribes to it.
 pub(crate) static SUBAGENT_FAILURES: Slot<SubagentFailures> = Slot::new();
@@ -27,8 +30,9 @@ struct PollStamp {
     shells: u64,
     route: u64,
     running: (u64, u64),
-    sessions: (u64, u64),
-    transcripts: (u64, u64),
+    sessions_lineage: (u64, u64),
+    running_started: u64,
+    active_transcript: (u64, u64),
     expanded: u64,
     settings: u64,
     checkout: u64,
@@ -36,26 +40,130 @@ struct PollStamp {
     agent_rows: u64,
 }
 
+/// Pure-integer raw version guard covering every input to [`PollStamp`], allowing steady frames
+/// to short-circuit in O(1) with zero map lookups, TLS borrows, or session scans.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QuickStamp {
+    shells: u64,
+    route: u64,
+    running: (u64, u64),
+    sessions: (u64, u64),
+    active_transcript: (u64, u64),
+    expanded: u64,
+    settings: u64,
+    checkout: u64,
+    source: (u64, u64),
+    agent_rows: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedPollStamp {
+    quick: QuickStamp,
+    sessions_structural: (u64, u64),
+    resolved: PollStamp,
+}
+
 #[derive(Default)]
-struct PollStampCell(std::cell::Cell<Option<PollStamp>>);
+struct PollStampCell(std::cell::Cell<Option<CachedPollStamp>>);
 
 static POLL_STAMP: Slot<PollStampCell> = Slot::new();
 
-fn poll_stamp(s: &App) -> PollStamp {
+/// Order-independent stamp of `(created, idle, busy)` for currently running sessions and running
+/// background jobs' ancestor chains (`App::run_started` reads `created` and `idle`); returns `0`
+/// in O(1) when nothing runs.
+fn running_started_stamp(s: &App) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let running = rune::Tracked::untracked(&s.running);
+    let shells = s.kernel.slots.untracked(&SHELLS);
+    let tracker = shells.jobs.get(SubagentsHost::server_scope(s));
+    let has_jobs = tracker.is_some_and(|t| t.running().next().is_some());
+    if running.is_empty() && !has_jobs {
+        return 0;
+    }
+    let mut sum = 0u64;
+    let mut add = |sid: &str| {
+        let mut h = rustc_hash::FxHasher::default();
+        sid.hash(&mut h);
+        if let Some(info) = s.session_untracked(sid) {
+            (info.created, info.idle, info.busy).hash(&mut h);
+        }
+        sum = sum.wrapping_add(h.finish());
+    };
+    for sid in running {
+        add(sid);
+    }
+    if let Some(tracker) = tracker {
+        for job in tracker.running() {
+            for anc in s.ancestors(job.owner()).take(32) {
+                add(anc);
+            }
+        }
+    }
+    sum
+}
+
+fn quick_stamp(s: &App) -> QuickStamp {
     use rune::Tracked;
     let slots = &s.kernel.slots;
-    PollStamp {
+    // `shells::poll` and `shells::sync_capsule` read only the active session's tool/step parts
+    // (`task`/`subagent`/`shell`/`execute`), never `Part::Text`/`Part::Reasoning` streaming deltas
+    // or other sessions' transcripts.
+    let t_cell = Tracked::id(&s.transcripts);
+    let active_transcript = match Tracked::untracked(&s.route) {
+        crate::Route::Session { id, .. } => (t_cell, s.own_transcript_summary_version(id)),
+        _ => (t_cell, 0),
+    };
+    QuickStamp {
         shells: slots.version(&SHELLS),
         route: Tracked::version(&s.route),
         running: (Tracked::id(&s.running), Tracked::version(&s.running)),
         sessions: (Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
-        transcripts: (Tracked::id(&s.transcripts), Tracked::version(&s.transcripts)),
+        active_transcript,
         expanded: Tracked::version(&s.timeline_fx.expanded),
         settings: Tracked::version(&s.settings),
         checkout: s.checkout.version(),
         source: (Tracked::id(&s.source), Tracked::version(&s.source)),
         agent_rows: slots.version(&crate::agent_rows::AGENT_ROWS),
     }
+}
+
+/// Refines [`QuickStamp`] into [`PollStamp`], reusing cached sub-stamps whose raw inputs did
+/// not move (so streaming text deltas and pure `.cost` updates skip session/job scans).
+fn resolve_poll_stamp(s: &App, quick: QuickStamp, prev: Option<CachedPollStamp>) -> CachedPollStamp {
+    let active_transcript = quick.active_transcript;
+    let sessions_structural = match prev {
+        Some(p) if p.quick.sessions == quick.sessions => p.sessions_structural,
+        _ => crate::session_cost::sessions_structural_version(s),
+    };
+    let (sessions_lineage, running_started) = match prev {
+        Some(p)
+            if p.sessions_structural == sessions_structural
+                && p.quick.running == quick.running
+                && p.quick.shells == quick.shells
+                && p.quick.checkout == quick.checkout
+                && p.quick.source == quick.source =>
+        {
+            (p.resolved.sessions_lineage, p.resolved.running_started)
+        }
+        _ => (
+            crate::session_cost::sessions_lineage_version(s),
+            running_started_stamp(s),
+        ),
+    };
+    let resolved = PollStamp {
+        shells: quick.shells,
+        route: quick.route,
+        running: quick.running,
+        sessions_lineage,
+        running_started,
+        active_transcript,
+        expanded: quick.expanded,
+        settings: quick.settings,
+        checkout: quick.checkout,
+        source: quick.source,
+        agent_rows: quick.agent_rows,
+    };
+    CachedPollStamp { quick, sessions_structural, resolved }
 }
 
 impl SubagentsHost for App {
@@ -65,6 +173,20 @@ impl SubagentsHost for App {
 
     fn shells_mut(&mut self) -> &mut Shells {
         self.kernel.slots.get_mut(&SHELLS)
+    }
+
+    fn working_jobs_changed(&mut self) {
+        self.bump_working_jobs();
+        // Info replies continue up the parent chain, just as for /session/active.
+        let mut missing: Vec<_> = self.running_jobs_untracked()
+            .filter(|job| job.is_working_background() && !job.session_id.is_empty())
+            .filter_map(|job| self.missing_ancestor(&job.session_id))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        for id in missing {
+            self.fetch_info(&id);
+        }
     }
 
     fn host_cache_id(&self) -> (u64, u64, u64) {
@@ -83,16 +205,16 @@ impl SubagentsHost for App {
         Some(rune::Tracked::version(&self.running))
     }
 
-    fn session_infos_version(&self) -> Option<u64> {
-        Some(rune::Tracked::version(&self.sessions))
+    fn session_infos_version(&self) -> Option<(u64, u64)> {
+        Some(crate::session_cost::sessions_structural_version(self))
     }
 
     fn session_info(&self, id: &str) -> Option<&SessionInfo> {
-        self.session(id)
+        self.session_untracked(id)
     }
 
     fn sessions(&self) -> &[SessionInfo] {
-        &self.sessions
+        rune::Tracked::untracked(&self.sessions)
     }
 
     fn transcript(&self, id: &str) -> Option<&Transcript> {
@@ -105,6 +227,10 @@ impl SubagentsHost for App {
 
     fn transcript_version(&self, session: &str) -> Option<u64> {
         Some(self.own_transcript_version(session))
+    }
+
+    fn transcript_tools_version(&self, session: &str) -> Option<u64> {
+        Some(self.own_transcript_summary_version(session))
     }
 
     fn transcript_changed_from(&self, session: &str, since: u64) -> Option<usize> {
@@ -123,6 +249,10 @@ impl SubagentsHost for App {
         self.settings.background_activity != crate::settings::BackgroundActivity::Off
     }
 
+    fn software_decorative_reduced(&self) -> bool {
+        session_view::TimelineHost::software_decorative_reduced(self)
+    }
+
     fn composer_is_empty(&self) -> bool {
         self.composer.text.trim().is_empty() && !self.composer_ext.attach.any() && !self.kernel.slots.get(&crate::quote::QUOTE).any()
     }
@@ -132,20 +262,10 @@ impl SubagentsHost for App {
     }
 
     fn subagent_model(&self, id: &str) -> Option<SubagentModel> {
-        let info = self.session(id)?;
-        let m = if let Some(m) = info.model.as_deref().filter(|m| !m.id.is_empty()) {
-            m.clone()
-        } else {
-            // Fall back to the last assistant message's model (`region.tsx:565-568`).
-            let t = rune::Tracked::untracked(&self.transcripts).get(id)?;
-            t.messages.iter().rev().find_map(|msg| match msg {
-                opencode_kit::model::Message::Assistant(a) => a.model.as_deref().filter(|m| !m.id.is_empty()).cloned(),
-                _ => None,
-            })?
-        };
-        let provider = self.composer_ext.pickers.provider_label(&m);
+        let m = session_view::TimelineHost::subagent_model_ref(self, id)?;
+        let provider = self.composer_ext.pickers.provider_label(m);
         let provider_icon = session_view::pickers::mark::icon_for(&m.provider, None, Some(&m.id));
-        let name = self.composer_ext.pickers.model_name(&m);
+        let name = self.composer_ext.pickers.model_name(m);
         let variant = (!m.variant.is_empty() && m.variant != "default").then(|| m.variant.clone());
         Some(SubagentModel { provider, provider_icon, name, variant })
     }
@@ -170,6 +290,13 @@ impl SubagentsHost for App {
         session_view::tools::console_open(self, call)
     }
 
+    fn shell_console_open_version(&self) -> Option<(u64, u64)> {
+        Some((
+            rune::Tracked::version(&self.timeline_fx.expanded),
+            rune::Tracked::version(&self.settings),
+        ))
+    }
+
     fn knobs(&self) -> &Knobs {
         &self.diag.knobs
     }
@@ -179,11 +306,14 @@ impl SubagentsHost for App {
     }
 
     fn open_subagent_session(&mut self, parent: &str, child: &str, title: &str, agent: &str, tx: &mut Tx) {
-        if self.session(child).is_none() {
+        if crate::session_state::is_missing(self, child) {
+            crate::session_state::note_parent(self, child, parent);
+            self.fetch_info(child);
+        } else if self.session(child).is_none() {
             let from = self.session(parent).cloned().unwrap_or_default();
             self.sessions.push(SessionInfo {
                 id: opencode_kit::model::SharedStr::new(child),
-                parent: Some(Box::from(parent)),
+                parent: opencode_kit::model::intern_parent(parent),
                 project: from.project,
                 directory: from.directory,
                 title: Box::from(title),
@@ -199,8 +329,8 @@ impl SubagentsHost for App {
         self.open(id, tx);
     }
 
-    fn on_activity_toggled(&mut self, _open: bool) {
-        *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
+    fn on_activity_open_changed(&mut self, open: bool) {
+        crate::pill_menu::set(self, crate::pill_menu::PillMenu::Activity, open);
     }
 
     fn spawn_shell_request(&mut self, job: SubagentJob) {
@@ -224,7 +354,8 @@ impl SubagentsHost for App {
 
     fn reconcile_subagent_stop(&mut self) {
         crate::reconnect::request_active(self, false);
-        if let crate::Route::Session { id, .. } = (*self.route).clone()
+        if let crate::Route::Session { id, server } = (*self.route).clone()
+            && crate::servers::runtime::same_peer_key(&server, crate::servers::runtime::active(self))
             && !self.queue.starts.has(&id)
         {
             jobs::list(self, &id);
@@ -235,17 +366,80 @@ impl SubagentsHost for App {
         if self.live() { crate::servers::runtime::active(self).as_str() } else { "" }
     }
 
+    fn same_server_scope(&self, a: &str, b: &str) -> bool {
+        if a.is_empty() || b.is_empty() {
+            return a.is_empty() && b.is_empty();
+        }
+        a == b
+            || crate::servers::runtime::same_peer_key(
+                &opencode_kit::servers::ServerKey::new(a),
+                &opencode_kit::servers::ServerKey::new(b),
+            )
+    }
+
+    fn active_route_matches_server(&self) -> bool {
+        match &*self.route {
+            crate::Route::Session { server, .. } => {
+                crate::servers::runtime::same_peer_key(server, crate::servers::runtime::active(self))
+            }
+            _ => true,
+        }
+    }
+
     fn activity_clock_sec(&self) -> i64 {
-        let sec = *self.kernel.slots.get(&ACTIVITY_CLOCK);
-        if sec > 0 { sec } else { self.now_ms.div_euclid(1000) }
+        (*self.kernel.slots.get(&ACTIVITY_CLOCK)).unwrap_or_else(|| self.now_ms.div_euclid(1000))
+    }
+
+    fn stored_activity_clock_sec(&self) -> Option<i64> {
+        *self.kernel.slots.untracked(&ACTIVITY_CLOCK)
     }
 
     fn set_activity_clock_sec(&mut self, second: i64) {
-        *self.kernel.slots.get_mut(&ACTIVITY_CLOCK) = second;
+        *self.kernel.slots.get_mut(&ACTIVITY_CLOCK) = Some(second);
     }
 }
 
 impl App {
+    fn bump_working_jobs(&mut self) {
+        let version = self.kernel.slots.get_mut(&WORKING_JOBS);
+        *version = version.wrapping_add(1);
+    }
+
+    /// A replaced server half drops its reply channel. Drop its hydration state too.
+    pub(crate) fn forget_server_jobs(&mut self, key: &ServerKey) {
+        if let Some(tracker) = self.kernel.slots.get_mut(&SHELLS).jobs.remove(key.as_str())
+            && tracker.running().any(|job| job.is_working_background())
+        {
+            self.bump_working_jobs();
+        }
+    }
+
+    fn job_tracker_on(&self, server: &ServerKey) -> Option<&JobTracker> {
+        let scope = if matches!(rune::Tracked::untracked(&self.source), Source::Fixture)
+            && server == self.checkout.active_untracked()
+        {
+            ""
+        } else {
+            server.as_str()
+        };
+        self.kernel.slots.untracked(&SHELLS).jobs.get(scope)
+    }
+
+    pub(crate) fn working_jobs_version(&self, server: &ServerKey) -> u64 {
+        self.job_tracker_on(server).map_or(0, JobTracker::working_version)
+    }
+
+    pub(crate) fn working_jobs_on(&self, server: &ServerKey) -> impl Iterator<Item = &JobInfo> {
+        self.job_tracker_on(server).into_iter().flat_map(JobTracker::running)
+            .filter(|job| job.is_working_background())
+    }
+
+    /// Timeline memos stamp only the jobs referenced by the displayed session.
+    pub(crate) fn running_jobs_untracked(&self) -> impl Iterator<Item = &JobInfo> {
+        self.job_tracker_on(self.checkout.active_untracked())
+            .into_iter().flat_map(JobTracker::running)
+    }
+
     /// Whether `id` is `ancestor` or a session below it.
     pub fn descends(&self, id: &str, ancestor: &str) -> bool {
         descends(self, id, ancestor)
@@ -313,14 +507,17 @@ impl Feature<App> for SubagentsFeature {
             EscapeLayer::<App>::new(
                 "escape.child_session",
                 crate::overlays::escape_band::FALLBACK,
-                |s| s.subagent_page().is_some() && s.has_parent(),
+                |s| (s.subagent_page().is_some() && s.has_parent()) || crate::session_state::can_return_to_parent(s),
                 |s, _, tx| {
-                    s.open_parent(tx);
+                    if !crate::session_state::try_return_to_parent(s, tx) {
+                        s.open_parent(tx);
+                    }
                 },
             )
             .after("escape.tool_step"),
         );
         builder.register_slot(&SHELLS);
+        builder.register_slot(&WORKING_JOBS);
         builder.register_slot(&ACTIVITY_CLOCK);
         builder.register_slot(&SUBAGENT_FAILURES);
         builder.register_slot(&POLL_STAMP);
@@ -328,7 +525,8 @@ impl Feature<App> for SubagentsFeature {
             opencode_kernel::OverlayRegistration::<App>::new("overlay.subagents")
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
                     let p = &crate::palette::pal(s.dark(cx));
-                    if let crate::Route::Session { id, .. } = &*s.route
+                    if let crate::Route::Session { id, server } = &*s.route
+                        && crate::servers::runtime::same_peer_key(server, crate::servers::runtime::active(s))
                         && let Some(panel) = panel(s, p, id)
                     {
                         let dismiss = rune::el()
@@ -361,32 +559,46 @@ impl Feature<App> for SubagentsFeature {
             .after("escape.home_menu"),
         );
         builder.schedule(crate::tick::stage::DERIVE_TIMELINE, "subagents.shells", |s, now, tx| {
-            let stamp = poll_stamp(s);
-            let sh = s.kernel.slots.untracked(&SHELLS);
-            let quiet = s.kernel.slots.untracked(&POLL_STAMP).0.get() == Some(stamp)
-                && sh.timers_quiet(*s.now_ms, now)
-                && !(sh.is_open() && sh.has_running_work());
-            if quiet {
+            let now_ms = *s.now_ms;
+            let prev = s.kernel.slots.untracked(&POLL_STAMP).0.get();
+            let quick = quick_stamp(s);
+            let timers_quiet = s.kernel.slots.untracked(&SHELLS).timers_quiet(now_ms, now);
+            if prev.is_some_and(|p| p.quick == quick) && timers_quiet {
+                return false;
+            }
+            let cur = resolve_poll_stamp(s, quick, prev);
+            if prev.is_some_and(|p| p.resolved == cur.resolved) && timers_quiet {
+                s.kernel.slots.untracked(&POLL_STAMP).0.set(Some(cur));
                 return false;
             }
             let changed = shells::poll(s, tx);
             let active = match &*s.route {
-                crate::Route::Session { id, .. } => Some(id.as_str()),
+                crate::Route::Session { id, server }
+                    if crate::servers::runtime::same_peer_key(server, crate::servers::runtime::active(s)) =>
+                {
+                    Some(id.as_str())
+                }
                 _ => None,
             };
+            let same_route = prev.is_some_and(|p| {
+                p.resolved.route == cur.resolved.route && p.resolved.source == cur.resolved.source
+            });
             if shells::sync_capsule(s, active)
+                && same_route
                 && !matches!(s.kernel.slots.untracked(&crate::events::TAIL_CHANGE), crate::events::TailChange::Page)
                 && session_view::TimelineHost::smooth_timeline(s)
             {
                 tx.animated();
             }
-            let after = poll_stamp(s);
+            let after_quick = quick_stamp(s);
+            let after = resolve_poll_stamp(s, after_quick, Some(cur));
             s.kernel.slots.untracked(&POLL_STAMP).0.set(Some(after));
             changed
         });
     }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 mod stories {
     //! A finished subagent's page: its timeline, and the composer that answers it.
 

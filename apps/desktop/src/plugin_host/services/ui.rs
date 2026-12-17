@@ -2,7 +2,6 @@
 //! Commands and Notifications. Reads answer at once; changes are queued and carried out with the
 //! transaction the entry came with.
 
-use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -12,6 +11,7 @@ use opencode_plugin_runtime::bindings::{
     services::toast as toast_binding,
 };
 use opencode_plugin_spec as spec;
+use rustc_hash::FxHashMap;
 
 use super::{
     Completer, Data, HostCtx, JsError, JsFn, JsResult, Val, arg_val, method, spec_half, with_app,
@@ -30,7 +30,9 @@ pub(crate) static LAYOUT_SCROLL: opencode_kernel::Slot<LayoutScrollSlot> =
 
 #[derive(Default)]
 pub(crate) struct LayoutScrollSlot {
-    pub offsets: HashMap<Rc<str>, HashMap<String, f64>>,
+    /// Plugin id -> scroll key -> offset; keys are plugin-chosen and capped at
+    /// `MAX_SCROLL_KEYS_PER_PLUGIN` x `MAX_SCROLL_KEY_LEN` per plugin.
+    pub offsets: FxHashMap<Rc<str>, FxHashMap<String, f64>>,
 }
 
 /// Resolves a plugin's panel argument into a canonical `"<plugin>:<tab>"` key, supporting both
@@ -79,8 +81,7 @@ pub(crate) fn clear_plugin_scroll(app: &mut App, plugin: &str) {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(ctx: &HostCtx<'_>, v: Val, what: &str) -> JsResult<T> {
-    Data::from_val(ctx, v)
-        .decode()
+    opencode_plugin_runtime::js::decode_data(&Data::from_val(ctx, v))
         .map_err(|e| JsError::runtime(format!("{what}: {e}")))
 }
 
@@ -94,7 +95,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
         "Menu" => super::ui_bindings::register_menu(ctx, obj, half, p),
         "Layout" => super::ui_bindings::register_layout(ctx, obj, half, p),
         "Links" => super::ui_bindings::register_links(ctx, obj, half, p),
-        "Commands" => super::ui_bindings::register_commands(ctx, obj, half, p),
+        "Commands" => super::ui_bindings::register_commands(ctx, obj, half, vmx.half.clone()),
         _ => super::notifications::build(ctx, vmx, obj),
     }
 }

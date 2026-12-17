@@ -81,6 +81,10 @@ pub(crate) struct ListedKey {
 }
 
 impl ListedKey {
+    pub(crate) fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
     pub(crate) fn session(&self) -> &str {
         &self.session
     }
@@ -222,10 +226,13 @@ impl<'a> DepDeduper<'a> {
             cx::Dep::TerminalScreen(s) => (10, s),
             cx::Dep::TimelineTurns(s) => (11, s),
             cx::Dep::Comments(s) => (12, s),
+            cx::Dep::DiffView(s) => (13, s),
             _ => return None,
         })
     }
 
+    /// `#[track_caller]` so opt-in [`super::dep_stamps`] attributes each dep to this call's caller.
+    #[track_caller]
     #[inline]
     pub(crate) fn hash_dep(
         &mut self,
@@ -270,6 +277,7 @@ impl<'a> DepDeduper<'a> {
     }
 
     /// Flushes deferred `Dep::SideWidth` and `Dep::Sidebar` reads after all `RefCell` borrows drop.
+    #[track_caller]
     pub(crate) fn flush_deferred(
         &self,
         app: &App,

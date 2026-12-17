@@ -23,7 +23,7 @@ fn add_wide(app: &mut App, sid: &str, table: bool) {
         .join("\n");
     let text = if table { format!("Its stages:\n\n| {head} |\n| {rule} |\n{rows}") } else { format!("The pipeline:\n\n```rust\n{code}\n```") };
     t.messages.push(Message::User { id: "msg_zzscrollwide0".into(), text: "Show me the pipeline and its stages".into() });
-    t.messages.push(Message::Assistant(Assistant { id: "msg_zzscrollwide1".into(), completed: Some(1).into(), parts: vec![Part::Text { text }].into(), ..Default::default() }));
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zzscrollwide1".into(), completed: Some(1).into(), parts: vec![Part::Text { text: text.into() }].into(), ..Default::default() }));
 }
 
 rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
@@ -41,12 +41,10 @@ rune_register::register!(crate::scenes::SCENE_LIST: crate::scenes::Scene = [
             add_wide(s, &id, true);
         }
     }),
-    // The Customize sidebar closed and peeking over the session: its list is raised over the timeline.
+    // The sidebar closed and peeking over the session: its list is raised over the timeline.
     ("scroll-sidebar-peek", |s| {
         crate::open_scene(s);
         s.finish_stream();
-        crate::scenes::side_tabs(s);
-        s.settings.sidebar_organize = crate::settings::Organize::Customize;
         *s.sidebar_open = false;
         s.set_peek_state(crate::layout_state::SidebarPeekState::Peeking);
     }),

@@ -22,9 +22,9 @@ use rune::{Key, KeyEvent, Tx};
 
 pub use host::{NarrowChrome, NarrowHost, NarrowTab, NarrowTabStatus, TabStatus};
 pub use machine::{
-    BREAKPOINT, CONVERSATION, Mode, ModeEffect, ModeEvent, MoreDrawer, MoreEvent, Nested, PENDING_TTL, Presence,
-    PresenceEffect, PresenceEvent, SLIDE_OUT, TABS_CLOSE_TIMEOUT, TabsDrawer, TabsEffect, TabsEvent, View, ViewEffect,
-    ViewEvent,
+    BREAKPOINT, CONVERSATION, LANDSCAPE_HEIGHT_BREAKPOINT, Mode, ModeEffect, ModeEvent, MoreDrawer, MoreEvent, Nested,
+    PENDING_TTL, Presence, PresenceEffect, PresenceEvent, SLIDE_OUT, TABS_CLOSE_TIMEOUT, TabsDrawer, TabsEffect,
+    TabsEvent, View, ViewEffect, ViewEvent, is_narrow_viewport,
 };
 pub use session::{Kind, MORE_SHEET, NarrowView};
 pub use tabs::SHEET as TABS_SHEET;
@@ -32,18 +32,22 @@ pub use tabs::SHEET as TABS_SHEET;
 /// The window's narrow layout: its mode and the views and drawers it shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Narrow {
-    /// Stepped by the view, where the shell's width is measured (the media query's input).
+    /// Stepped by the view, where the shell's viewport is measured (the media query's input).
     mode: Cell<Mode>,
     /// The shell's width at the last layout, in CSS px.
     width: Cell<f32>,
+    /// The shell's height at the last layout, in CSS px (`0.0` when unmeasured).
+    height: Cell<f32>,
     /// Crossings the view stepped, for the next poll or layout to hand the drawers.
     crossed: RefCell<Vec<ModeEffect>>,
     /// A real wide-to-narrow crossing replaces the conversation's scroll viewport. Its first
     /// layout consumes the row and its old window y. Never persisted as a session restore.
     pub reading: RefCell<Option<(String, String, f32)>>,
     pub view: View,
-    /// The routed session the view machine last heard of.
+    /// The route key the narrow shell last heard of.
     routed: RefCell<Option<String>>,
+    /// The active server key the narrow shell last heard of (for cross-server cleanup).
+    routed_server: RefCell<Option<String>>,
     pub tabs: TabsDrawer,
     /// The tabs drawer's close timers so far, naming the latest.
     tab_attempts: u32,
@@ -54,11 +58,20 @@ pub struct Narrow {
 }
 
 impl Narrow {
-    /// Hears the shell's width (window points over zoom) from the view, as Desktop's media
-    /// query does, and says whether the window is narrow.
+    /// Hears the shell's width (window points over zoom) without a viewport height, defaulting
+    /// height to `0.0` so width-only callers stay backward-compatible; callers with viewport
+    /// dimensions should call [`Self::measure_viewport`].
     pub fn measure(&self, width: f32) -> bool {
+        self.measure_viewport(width, 0.0, false)
+    }
+
+    /// Hears the shell's viewport `width` × `height` CSS px and touch-pointer state, stepping
+    /// [`Mode`] and returning whether the window is narrow.
+    pub fn measure_viewport(&self, width: f32, height: f32, touch: bool) -> bool {
+        let clamped_h = if height.is_finite() && height > 0.0 { height } else { 0.0 };
         self.width.set(width);
-        let (mode, effect) = self.mode.get().step(ModeEvent::Measured { width });
+        self.height.set(clamped_h);
+        let (mode, effect) = self.mode.get().step(ModeEvent::Measured { width, height: clamped_h, touch });
         self.mode.set(mode);
         self.crossed.borrow_mut().extend(effect);
         mode == Mode::Narrow
@@ -71,6 +84,11 @@ impl Narrow {
     /// The shell's width at the last layout.
     pub fn width(&self) -> f32 {
         self.width.get()
+    }
+
+    /// The shell's height at the last layout (`0.0` until measured).
+    pub fn height(&self) -> f32 {
+        self.height.get()
     }
 
     /// The window is at least 640 wide: Tailwind's `sm:` (`min-width: 640px`); below it the
@@ -91,24 +109,42 @@ pub fn shows_sidebar(host: &dyn NarrowHost) -> bool {
     host.layout_has_sidebar() && !narrow(host)
 }
 
+fn schedule_wake(tx: &mut Tx, at: f64, now: f64) {
+    if !at.is_finite() || !now.is_finite() {
+        return;
+    }
+    if let Ok(delay) = Duration::try_from_secs_f64((at - now).max(0.0)) {
+        tx.wake_after(delay);
+    }
+}
+
 /// The view the routed session shows in a narrow window: `"session"` or a panel's plugin.
 pub fn narrow_view(host: &dyn NarrowHost) -> &str {
     let routed = if host.settings_open() { None } else { host.active_session_id() };
-    host.narrow_state().view.shown(routed)
+    let server = host.active_server_key();
+    host.narrow_state().view.shown_on(&server, routed, &|a, b| host.same_server_key(a, b))
 }
 
 /// Picks the narrow view `view` for `session` (Session, Changes, a More row, or a panel an
 /// open asked for).
 pub fn select_narrow_view(host: &mut dyn NarrowHost, session: &str, view: &str, tx: &mut Tx) {
     tx.instant();
+    let server = host.active_server_key();
     let routed = host.active_session_id().map(str::to_owned);
     let now = host.clock();
-    let event = ViewEvent::Select { session: session.to_owned(), view: view.to_owned(), routed, now };
-    let narrow = host.narrow_state_mut();
-    let (next, effect) = std::mem::take(&mut narrow.view).step(event);
-    narrow.view = next;
+    let event = ViewEvent::Select {
+        server: server.clone(),
+        session: session.to_owned(),
+        view: view.to_owned(),
+        routed_server: server,
+        routed,
+        now,
+    };
+    let prev = std::mem::take(&mut host.narrow_state_mut().view);
+    let (next, effect) = prev.step_with(event, &|a, b| host.same_server_key(a, b));
+    host.narrow_state_mut().view = next;
     if let Some(ViewEffect::WakeAt(at)) = effect {
-        tx.wake_after(Duration::from_secs_f64((at - now).max(0.0)));
+        schedule_wake(tx, at, now);
     }
 }
 
@@ -121,10 +157,25 @@ pub fn place_narrow(host: &mut dyn NarrowHost, session: &str, key: &str) -> bool
         return false;
     }
     if let Some(view) = session::view_for_tab(host, key) {
+        let server = host.active_server_key();
         let routed = host.active_session_id().map(str::to_owned);
         let now = host.clock();
-        let event = ViewEvent::Select { session: session.to_owned(), view, routed, now };
-        host.narrow_state_mut().view = std::mem::take(&mut host.narrow_state_mut().view).step(event).0;
+        let event = ViewEvent::Select {
+            server: server.clone(),
+            session: session.to_owned(),
+            view,
+            routed_server: server,
+            routed,
+            now,
+        };
+        let prev = std::mem::take(&mut host.narrow_state_mut().view);
+        let (next, effect) = prev.step_with(event, &|a, b| host.same_server_key(a, b));
+        host.narrow_state_mut().view = next;
+        if matches!(effect, Some(ViewEffect::WakeAt(at)) if at.is_finite())
+            && let Some(waker) = host.waker()
+        {
+            waker();
+        }
     }
     true
 }
@@ -184,7 +235,7 @@ pub fn settle(host: &mut dyn NarrowHost, tx: &mut Tx) -> bool {
     for ModeEffect::Crossed { narrow } in &crossed {
         tabs_drawer(host, TabsEvent::ViewportChanged { narrow: *narrow }, tx);
         if *narrow {
-            host.on_narrow_more_open();
+            host.on_narrow_entered();
         } else {
             more_drawer(host, MoreEvent::Close, tx);
         }
@@ -192,20 +243,42 @@ pub fn settle(host: &mut dyn NarrowHost, tx: &mut Tx) -> bool {
     !crossed.is_empty()
 }
 
+/// Expires a pending view once its deadline passes, borrowing mutably only when due.
+fn expire_pending(host: &mut dyn NarrowHost, now: f64) {
+    let pending_due = matches!(host.narrow_state().view, View::Pending { due_at, .. } if now + 1e-9 >= due_at);
+    if pending_due {
+        let narrow = host.narrow_state_mut();
+        let view = std::mem::take(&mut narrow.view);
+        let (view, _) = view.step(ViewEvent::Tick { now });
+        narrow.view = view;
+    }
+}
+
 /// Deliver a route change with the navigation that caused it. Remembering the route is
 /// bookkeeping, not a change to what the shell draws.
 pub fn follow_route(host: &mut dyn NarrowHost, tx: &mut Tx) -> bool {
-    let routed = host.active_session_id().map(str::to_owned);
-    if routed.as_deref() == host.narrow_state().routed.borrow().as_deref() {
+    let route_key = host.route_key();
+    if host.narrow_state().routed.borrow().as_deref() == Some(route_key.as_str()) {
         return false;
     }
-    host.narrow_state().routed.replace(routed.clone());
+    host.narrow_state().routed.replace(Some(route_key));
+    let server = host.active_server_key();
+    let prev_server = host.narrow_state().routed_server.replace(Some(server.clone()));
+    if prev_server.as_deref().is_some_and(|prev| !host.same_server_key(prev, &server)) {
+        host.narrow_state().reading.replace(None);
+    }
+    if matches!(host.narrow_state().view, View::Pending { .. }) {
+        let now = host.clock();
+        expire_pending(host, now);
+    }
+    let routed = host.active_session_id().map(str::to_owned);
     let view = !matches!(host.narrow_state().view, View::Conversation);
     let tabs = host.narrow_state().tabs != TabsDrawer::Closed;
     let more = host.narrow_state().more.is_open();
     if view {
-        let narrow = host.narrow_state_mut();
-        narrow.view = std::mem::take(&mut narrow.view).step(ViewEvent::RouteChanged { routed }).0;
+        let prev = std::mem::take(&mut host.narrow_state_mut().view);
+        let (next, _) = prev.step_with(ViewEvent::RouteChanged { server, routed }, &|a, b| host.same_server_key(a, b));
+        host.narrow_state_mut().view = next;
     }
     if tabs {
         tabs_drawer(host, TabsEvent::RouteChanged, tx);
@@ -220,15 +293,17 @@ pub fn follow_route(host: &mut dyn NarrowHost, tx: &mut Tx) -> bool {
 pub fn poll(host: &mut dyn NarrowHost, now: f64, tx: &mut Tx) -> bool {
     let mut changed = settle(host, tx);
     host.sync_narrow_review_wrap();
-    changed |= follow_route(host, tx);
     // The clock moves only a pending view and a drawer sliding out: polls borrow the shell to
-    // write only then, so regions that read it stay reused.
-    let pending_due = matches!(host.narrow_state().view, View::Pending { due_at, .. } if now + 1e-9 >= due_at);
-    if pending_due {
-        let narrow = host.narrow_state_mut();
-        let view = std::mem::take(&mut narrow.view);
-        let (view, _) = view.step(ViewEvent::Tick { now });
-        narrow.view = view;
+    // write only then, so regions that read it stay reused. Expire a due pending view before
+    // `follow_route` so a matching route arriving at or after `due_at` cannot promote it.
+    expire_pending(host, now);
+    changed |= follow_route(host, tx);
+    // Keep the expiry wake armed directly from `View::Pending` (covering views queued without
+    // a `Tx` via `place_narrow`, which only wakes the host) once expiry and routing settle.
+    if let View::Pending { due_at, .. } = host.narrow_state().view
+        && now + 1e-9 < due_at
+    {
+        schedule_wake(tx, due_at, now);
     }
     let cur_tabs_drawer = host.narrow_state().tabs;
     if let TabsDrawer::ClosingToSettings { attempt, due_at } = cur_tabs_drawer

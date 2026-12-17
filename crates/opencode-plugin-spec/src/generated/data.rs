@@ -1040,14 +1040,24 @@ pub struct UpdaterState {
     pub phase: UpdaterPhase,
     /// The available version.
     pub version: Option<String>,
-    /// Download progress, 0 to 1.
+    /// How far the staging step (`stage`) is, 0 to 1. Missing while it can't say.
     pub progress: Option<f64>,
     /// The release notes, as Markdown.
     pub notes: Option<String>,
     /// Why it failed.
     pub error: Option<String>,
+    /// The step a release staging now is at: while `downloading`, or behind a `ready` update a newer one replaces.
+    pub stage: Option<UpdaterStage>,
+    /// While `stage` is `downloading`: the bytes so far.
+    pub bytes_downloaded: Option<i64>,
+    /// While `stage` is `downloading`: the download's size in bytes.
+    pub total_bytes: Option<i64>,
+    /// The release staging now: `version` while downloading, or a newer one behind a `ready` update.
+    pub staging_version: Option<String>,
+    /// Whether this install supports staging and installing updates automatically on quit (macOS, Windows, and self-updatable Linux installs such as writable AppImages).
+    pub supports_install_on_quit: bool,
 }
-impl_record!(UpdaterState, ["phase", "version", "progress", "notes", "error"], [], []);
+impl_record!(UpdaterState, ["phase", "version", "progress", "notes", "error", "stage", "bytesDownloaded", "totalBytes", "stagingVersion", "supportsInstallOnQuit"], [], []);
 
 /// A QR code's module matrix.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1062,3 +1072,18 @@ pub struct QrCode {
     pub icon: String,
 }
 impl_record!(QrCode, ["size", "modules", "icon"], [], []);
+
+/// Where an image stands, from `Images.State`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageState {
+    /// Loading, loaded or failed.
+    pub status: ImageStatus,
+    /// Its width in pixels, once loaded.
+    pub width: Option<f64>,
+    /// Its height in pixels, once loaded.
+    pub height: Option<f64>,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+impl_record!(ImageState, ["status", "width", "height", "error"], [], []);

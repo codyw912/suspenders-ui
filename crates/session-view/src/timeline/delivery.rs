@@ -1,7 +1,10 @@
 //! Between assistant steps the server promotes steers and background job reports together.
 //! A prompt does not own a report just because it was admitted one slot earlier.
 
+use opencode_kit::model::InboxItem;
+
 use super::*;
+use crate::compaction::Run;
 use crate::detail::{Detail, Placement, notice_placement};
 
 fn step_has_job(a: &model::Assistant, id: &str) -> bool {
@@ -79,9 +82,9 @@ pub(super) fn rows(
         let m = &messages[i];
         let Message::User { id, text } = m else { continue };
         let above = prev.is_some_and(|p| joins(p, m));
-        let below = prompts.peek().map_or_else(|| at_end && pending.is_some_and(|n| prompts_join(text, n)), |n| joins(m, &messages[*n]));
+        let below = prompts.peek().map_or_else(|| at_end && pending.is_some_and(|n| super::parts::prompts_join_prose(text, n)), |n| joins(m, &messages[*n]));
         let top = prompt_images_in(out, id, older || has_prior, above);
-        if !text.trim().is_empty() || !model::user_comments(id).is_empty() {
+        if !text.is_blank() || !model::user_comments(id).is_empty() {
             out.push(RowSpec { key: format!("u-{id}"), content: RowContent::User { message: i, above, below, top }, streaming: false });
         }
         prev = Some(m);

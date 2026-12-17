@@ -40,7 +40,14 @@ impl MessageNavHost for App {
     }
 
     fn is_session_open(&self, session: &str) -> bool {
-        *self.route == Route::here(session.to_owned())
+        let Route::Session { server, id } = rune::Tracked::untracked(&self.route) else {
+            return false;
+        };
+        if id.as_str() != session {
+            return false;
+        }
+        !matches!(rune::Tracked::untracked(&self.source), Source::Live { .. })
+            || crate::servers::runtime::same_peer_key(server, self.checkout.active_untracked())
     }
 
     fn transcript(&self, session: &str) -> Option<&Transcript> {
@@ -59,6 +66,10 @@ impl MessageNavHost for App {
         self.timeline_fx.ends.at_end(session)
     }
 
+    fn timeline_scroll_offset(&self, session: &str) -> f32 {
+        self.timeline_fx.ends.recall.scroll_offset(session).unwrap_or(0.0)
+    }
+
     fn more_above(&self, session: &str) -> bool {
         session_view::TimelineHost::more_above(self, session)
     }
@@ -73,14 +84,23 @@ impl MessageNavHost for App {
         App::read_toward_place(self, session, tx);
     }
 
+    fn active_server(&self) -> opencode_kit::servers::ServerKey {
+        crate::servers::runtime::active(self).clone()
+    }
+
     fn spawn_history_load(&mut self, request: jump::HistoryRequest) -> bool {
         let Source::Live { server, .. } = &*self.source else { return false };
         let server = server.clone();
+        let expected_server = request.server.clone();
+        let expected_base = server.base.clone();
         let deliver = self.deliverer();
         rune::task::spawn("jump-history", move || {
             let reply = jump::fetch_history(&server, &request);
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
-                jump::apply_history_reply(s, reply, tx);
+                let same_source = matches!(&*s.source, Source::Live { server, .. } if server.base == expected_base);
+                if same_source && *crate::servers::runtime::active(s) == expected_server {
+                    jump::apply_history_reply(s, reply, tx);
+                }
             }));
         })
         .is_ok()
@@ -109,7 +129,7 @@ impl MessageNavHost for App {
     }
 
     fn restore_composer_focus(&mut self, focused: bool) {
-        self.composer.focused = focused;
+        self.composer.focused = focused && self.has_composer();
     }
 
     fn handle_shortcut(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {

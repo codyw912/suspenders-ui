@@ -70,7 +70,8 @@ pub enum Request {
         instant: bool,
     },
     SetPanelCompact { panel: String, compact: bool },
-    PerfControl(rune_perf_monitor::Control),
+    #[cfg(feature = "perf-monitor")]
+    PerfControl(crate::shell::perf::Control),
     ClosePanel { panel: String, instance: Option<String> },
     HidePanel { panel: String, session: Option<String>, instance: Option<String>, instant: bool },
     ResizeSide(f32),
@@ -135,15 +136,16 @@ pub enum Request {
     /// Opens a host confirm/alert/prompt/select modal (`Dialog:*Async`).
     PromptDialog(crate::plugin_host::ui::prompt_dialog::PromptDialogRequest),
     /// Mutation on a plugin-owned isolated web surface (`Embeds`).
+    #[cfg(not(target_arch = "wasm32"))]
     Embed(crate::plugin_host::native::embeds::EmbedAction),
     /// Mutation on a plugin-contributed floating / auxiliary window (`Windows`).
     Window(crate::plugin_host::aux_windows::WindowAction),
     /// Scrolls the session timeline to `message_id` (`Timeline:ScrollToMessage`).
-    ScrollToMessage { session_id: String, message_id: String, highlight: bool },
+    ScrollToMessage { server: opencode_kit::servers::ServerKey, session_id: String, message_id: String, highlight: bool },
     /// Announces status text to assistive technology (`App:Announce`).
     Announce { message: String, assertive: bool },
     /// Sets or clears a plugin's inline composer ghost text (`Composer:SetGhostText` / `ClearGhostText`).
-    ComposerGhostText { vm: u64, text: Option<String>, kind: opencode_plugin_spec::GhostTextKind },
+    ComposerGhostText { vm: u64, text: Option<String>, kind: opencode_plugin_spec::GhostTextKind, route_key: String },
     /// Attaches a file/line-range card to the active composer (`Composer:AttachFile`).
     ComposerAttachFile { id: String, spec: crate::plugin_host::services::composer_state::ComposerFileAttachmentSpec },
     /// Attaches a structured note card to the active composer (`Composer:AttachNote`).
@@ -155,13 +157,13 @@ pub enum Request {
     /// Sends a single composer attachment immediately (`Composer:SendAttachment`).
     ComposerSendAttachment { id: String },
     /// Adds a draft line comment to the active session (`Comments:Add`).
-    CommentAdd { sid: String, id: String, spec: crate::plugin_host::services::comments::DraftCommentSpec },
+    CommentAdd { server: opencode_kit::servers::ServerKey, sid: String, id: String, spec: crate::plugin_host::services::comments::DraftCommentSpec },
     /// Updates a draft line comment by id (`Comments:Update`).
-    CommentUpdate { sid: String, id: String, comment: String },
+    CommentUpdate { server: opencode_kit::servers::ServerKey, sid: String, id: String, comment: String },
     /// Removes a draft line comment by id (`Comments:Remove`).
-    CommentRemove { sid: String, id: String },
+    CommentRemove { server: opencode_kit::servers::ServerKey, sid: String, id: String },
     /// Focuses or clears focus on a draft line comment (`Comments:SetFocused`).
-    CommentSetFocused { sid: String, id: Option<String> },
+    CommentSetFocused { server: opencode_kit::servers::ServerKey, sid: String, id: Option<String> },
     /// Flushes newly constructed in-memory custom diff documents into `CUSTOM_DIFFS`.
     CustomDiffFlush,
     /// Focuses a file path inside a custom diff document (`DiffDocument:Focus`).
@@ -182,13 +184,14 @@ pub fn ask_in(app: &mut App, plugin: &Rc<str>, request: Request) {
 }
 
 /// Takes what plugins asked `app` for since the last call.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn take_asked(app: &mut App) -> Vec<(Rc<str>, Request)> {
     // Borrowed through `&App`, so taking an empty queue does not mark the plugin host changed.
     std::mem::take(&mut *app.plugins.pending_requests.borrow_mut())
 }
 
 /// Drops queued requests for `plugin` when its VM stops or reloads, resolving any pending
-/// `PromptDialog` completers so coroutines do not hang or open modals after stop/reload.
+/// request completers so coroutines do not hang or open modals after stop/reload.
 pub fn cancel_plugin_requests(app: &mut App, plugin: &str, only_prompts: bool) {
     let emptied = {
         let mut queue = app.plugins.pending_requests.borrow_mut();
@@ -203,6 +206,10 @@ pub fn cancel_plugin_requests(app: &mut App, plugin: &str, only_prompts: bool) {
                 match req {
                     Request::PromptDialog(dialog_req) => dialog_req.cancel(),
                     Request::SaveFileAs { done, .. } => done.complete(rune_psychoscript::Data::Bool(false)),
+                    Request::ReadClipboardImage { done }
+                    | Request::Menu { done, .. }
+                    | Request::PickFile { done, .. }
+                    | Request::PickDirectory { done, .. } => done.complete(rune_psychoscript::Data::Nil),
                     _ => {}
                 }
             } else {
@@ -258,6 +265,9 @@ pub enum Dep {
     Perf,
     /// A session's changes (`Diff`).
     Diff(String),
+    /// A rendered `ui.diffView` over session `sid` (kept separate from read-only `Diff.Files`
+    /// so `plugins/file` never pins `ReviewPane`'s `ClosedRelease` lifetime).
+    DiffView(String),
     /// Whether `Diff` draws split or unified (`Diff:Mode`).
     DiffMode,
     /// A session's changed file count and line totals (`DiffDocument:Totals`).
@@ -364,25 +374,38 @@ pub(crate) struct Answer {
     value: rune_psychoscript::Data,
 }
 
+impl Answer {
+    pub(crate) fn vm(&self) -> Option<u64> { self.asked.0 }
+    pub(crate) fn reads(&self) -> &[Dep] { &self.reads }
+}
+
 /// A plugin function's answer that the host reads as it lists things (a command's `enabled`, a
 /// panel's `enabled`), from `ask`, which calls into `script`. It is answered from the last call
 /// under `key` while the script hasn't run since and nothing that call read changed, so a list
 /// built every frame enters no VM.
 pub fn answer(app: &App, asked: (Option<u64>, u64, u64), key: String, ask: impl FnOnce() -> rune_psychoscript::Data) -> rune_psychoscript::Data {
     let hit = app.plugins.command_answers.borrow().get(&key).filter(|a| a.asked == asked && stamp(app, &a.reads) == a.read).map(|a| a.value.clone());
+    crate::plugin_host::ui::dep_stamps::lookup(hit.is_some());
     if let Some(value) = hit {
         return value;
     }
     let (value, reads) = recording(|| enter(app, ask));
     let read = stamp(app, &reads);
-    app.plugins.command_answers.borrow_mut().insert(key, Answer { asked, reads, read, value: value.clone() });
+    let touches_composer_text = reads.contains(&Dep::ComposerText);
+    let prev = app.plugins.command_answers.borrow_mut().insert(key, Answer { asked, reads, read, value: value.clone() });
+    if touches_composer_text || prev.is_some_and(|a| a.reads.contains(&Dep::ComposerText)) {
+        crate::plugin_host::services::composer_state::refresh_composer_text_observers(app);
+    }
     value
 }
 
-/// A hash of what `deps` read now: equal while none of them changed.
+/// A hash of what `deps` read now: equal while none of them changed. Opt-in
+/// `ui::dep_stamps` measures each dep per caller (`#[track_caller]`).
+#[track_caller]
 pub fn stamp(app: &App, deps: &[Dep]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     for dep in deps {
+        let _probe = crate::plugin_host::ui::dep_stamps::probe(dep);
         crate::plugin_host::services::dep_version(app, dep).hash(&mut h);
     }
     h.finish()

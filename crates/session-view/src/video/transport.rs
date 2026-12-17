@@ -3,25 +3,19 @@
 //! keyboard focus, without a timer or Tab stop for each individual button.
 use std::rc::Rc;
 
-use opencode_ui::video_overlay::Event;
+use opencode_ui::video_overlay::{Event, speed};
 use rune::{Align, Color, El, Icon, SurfaceFit, TextStyle, Tx, col, el, icon, row, text};
 
 use super::{Clip, seek};
+use crate::media::{PAUSE_ICON, PLAY_ICON, format_clock, toggle_player};
 use crate::{TimelineHost, palette::Pal, style::{INSTANT, UI_SMALL}};
 
 const SKIP: f64 = 15.0;
 const HUD_HEIGHT: f32 = 88.0;
 /// Auto-hide fade-out for the floating video transport once pointer activity settles.
 const HUD_HIDE: rune::Anim = rune::Anim::new(rune::Curve::tween(0.15, rune::Easing::EASE));
-pub(super) const PLAY: Icon = Icon { name: "movie-play", view: 24.0, body: r#"<path d="M6 4.7c0-.95 1.03-1.54 1.85-1.05l12.07 7.3a1.22 1.22 0 0 1 0 2.1l-12.07 7.3C7.03 20.84 6 20.25 6 19.3z" fill="currentColor"/>"# };
-const PAUSE: Icon = Icon { name: "movie-pause", view: 24.0, body: r#"<rect x="5.4" y="3.7" width="4.7" height="16.6" rx="1.2" fill="currentColor"/><rect x="13.9" y="3.7" width="4.7" height="16.6" rx="1.2" fill="currentColor"/>"# };
 const BACK: Icon = Icon { name: "movie-back-15", view: 24.0, body: r#"<path d="M3.7 10.4a8.55 8.55 0 1 0 8.3-6.2H9.3m2.9-2.8L9.3 4.2l2.9 2.9" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"# };
 const AHEAD: Icon = Icon { name: "movie-forward-15", view: 24.0, body: r#"<path d="M20.3 10.4a8.55 8.55 0 1 1-8.3-6.2h2.7m-2.9-2.8 2.9 2.8-2.9 2.9" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"# };
-
-pub(super) fn clock(s: u64) -> String {
-    if s < 3600 { format!("{}:{:02}", s / 60, s % 60) }
-    else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
-}
 
 pub(super) fn material(e: El, radius: f32) -> El {
     e.radius(radius).continuous_corners().fill(Color::BLACK.alpha(0.78))
@@ -45,9 +39,21 @@ fn button<S: TimelineHost>(key: &'static str, label: String, content: El, width:
         if let Some(by) = delta {
             clip.player.seek(clip.player.time() + by);
             clip.track.sync(&clip.player);
-        } else { clip.toggle(); }
+        } else { toggle_player(&clip.player); }
         clip.refresh(s, tx);
     })
+}
+
+fn expand<S: TimelineHost>(c: &Rc<Clip>, name: &str) -> El {
+    let label = opencode_i18n::t!("plugin.file.view.fullscreen");
+    let clip = c.clone();
+    let name = name.to_owned();
+    el().key("clip-fullscreen").size(40.0, 44.0).center()
+        .role("button").label_static(label).help(label)
+        .focusable(true).focus_ring(1.0, -3.0, Color::WHITE.alpha(0.9)).radius(20.0)
+        .hover(Color::WHITE.alpha(0.10)).press(Color::WHITE.alpha(0.16)).press_scale(0.96)
+        .child(icon(&rune_theme_opencode::icons::OUTLINE_EXPAND, 20.0).color(Color::WHITE))
+        .on_press(move |s: &mut S, tx: &mut Tx| s.fullscreen_reply_video(&name, clip.clone(), tx))
 }
 
 fn controls<S: TimelineHost>(c: &Rc<Clip>, name: &str) -> El {
@@ -60,17 +66,28 @@ fn controls<S: TimelineHost>(c: &Rc<Clip>, name: &str) -> El {
         .child(text("0:00").key("time").w_full().align(Align::End)
             .font(UI_SMALL.features("'tnum' 1")).color(Color::WHITE.alpha(0.82)).live_text(&c.track.time));
     if compact && let Some(d) = c.player.duration() {
-        readout.push_child(text(format!("/ {}", clock(d as u64))).key("total").w_full().align(Align::End)
+        readout.push_child(rune::el::text_fmt(format_args!("/ {}", format_clock(d as u64))).key("total").w_full().align(Align::End)
             .font(TextStyle::new(10.0, 480.0).lh(12.0).features("'tnum' 1")).color(Color::WHITE.alpha(0.62)));
     }
-    // Equal flexible wings center the transport. The time's minimum nudges it left
-    // on portrait clips, keeping the three targets and the readout apart.
-    let buttons = row().key("buttons").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(44.0).px(12.0).center_y()
-        .child(el().w(0.0).grow(1.0).min_w(0.0))
-        .child(button::<S>("back-15", opencode_i18n::t!("rune.video.back15").into(), skip_glyph(&BACK), 44.0, c, Some(-SKIP)))
-        .child(button::<S>("transport", format!("{action}: {name}"), icon(if playing { &PAUSE } else { &PLAY }, 25.0).color(Color::WHITE), 52.0, c, None))
-        .child(button::<S>("forward-15", opencode_i18n::t!("rune.video.forward15").into(), skip_glyph(&AHEAD), 44.0, c, Some(SKIP)))
-        .child(row().w(0.0).grow(1.0).min_w(time_w).justify_end().center_y().child(readout));
+    let clip = c.clone();
+    let speed = speed::control(c.speed.get(), c.player.rate(), move |s: &mut S, event, tx| {
+        clip.speed_event(event);
+        clip.observe(Event::Moved { now: tx.clock() }, tx);
+        clip.refresh(s, tx);
+    });
+    let buttons = row().key("buttons").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(44.0).center_y();
+    let buttons = if c.speed.get() == speed::State::Choosing {
+        buttons.justify_center().child(speed)
+    } else {
+        // Keep the scrubber, speed and expand available even on very narrow portrait tiles.
+        buttons.px(if compact { 2.0 } else { 8.0 })
+            .child(row().w(0.0).grow(1.0).min_w(46.0).center_y().child(speed))
+            .children((!compact).then(|| button::<S>("back-15", opencode_i18n::t!("rune.video.back15").into(), skip_glyph(&BACK), 44.0, c, Some(-SKIP))))
+            .child(button::<S>("transport", format!("{action}: {name}"), icon(if playing { &PAUSE_ICON } else { &PLAY_ICON }, 25.0).color(Color::WHITE), 52.0, c, None))
+            .children((!compact).then(|| button::<S>("forward-15", opencode_i18n::t!("rune.video.forward15").into(), skip_glyph(&AHEAD), 44.0, c, Some(SKIP))))
+            .child(row().w(0.0).grow(1.0).min_w(time_w + 40.0).justify_end().center_y()
+                .child(readout).child(expand::<S>(c, name)))
+    };
     let shown = c.shown();
     let hud = el().key("controls").w_full().h(HUD_HEIGHT)
         .group_opacity(if shown { 1.0 } else { 0.0 }, 1.0)
@@ -90,10 +107,17 @@ pub(super) fn stage<S: TimelineHost>(p: &Pal, c: Rc<Clip>, name: &str) -> El {
         .map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32).clamp(9.0 / 16.0, 3.0);
     let press = c.clone();
     let moved = c.clone();
+    let expand = c.clone();
+    let title = name.to_owned();
     let leave = c.clone();
     let picture = el().key("picture").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .video(&c.player, SurfaceFit::Fit).label(name.to_owned())
-        .on_background_press(move |s: &mut S, tx: &mut Tx| { press.toggle(); press.refresh(s, tx); });
+        .on_background_press(move |s: &mut S, tx: &mut Tx| {
+            if press.speed.get() == speed::State::Choosing { press.speed_event(speed::Event::Cancel); }
+            else { toggle_player(&press.player); }
+            press.refresh(s, tx);
+        })
+        .on_double_press(move |s: &mut S, tx: &mut Tx| s.fullscreen_reply_video(&title, expand.clone(), tx));
     el().w_full().max_w(420.0 * ratio).aspect_ratio(ratio).self_center()
         .fill(Color::BLACK).radius(10.0).clip_rounded(10.0).continuous_corners()
         .box_shadow(Pal::ring_in(p.border_muted))
@@ -102,8 +126,11 @@ pub(super) fn stage<S: TimelineHost>(p: &Pal, c: Rc<Clip>, name: &str) -> El {
             else { tx.live_only(); }
         })
         .on_hover_change(move |s: &mut S, inside, tx| {
-            if !inside && leave.observe(Event::Left, tx) { leave.refresh(s, tx); }
-            else { tx.live_only(); }
+            if !inside {
+                leave.speed_event(speed::Event::Cancel);
+                leave.observe(Event::Left, tx);
+                leave.refresh(s, tx);
+            } else { tx.live_only(); }
         })
         .child(picture)
         .child(controls::<S>(&c, name))

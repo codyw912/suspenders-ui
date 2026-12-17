@@ -6,19 +6,17 @@
 //! Authorization header.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use rune_core::time::Instant;
-
-#[cfg(target_arch = "wasm32")]
-use rune_core::Waker;
 use serde_json::Value;
 
 use crate::model::{self, Delivery, Pending, SessionInfo};
 use crate::wire_error::{WireError, WireKind};
 
 mod automations;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod browser_rpc;
 mod downloads;
 pub(crate) mod http;
@@ -29,6 +27,7 @@ mod machine_files;
 pub mod mcp;
 mod media;
 mod mentions;
+pub use media::MAX_MEDIA_BYTES;
 #[cfg(not(target_arch = "wasm32"))]
 pub use media::TempMediaFile;
 mod output_head;
@@ -39,13 +38,16 @@ mod polled;
 mod preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use preview::{PreviewAbort, PreviewHttpHead};
-#[cfg(not(target_arch = "wasm32"))]
-mod reach;
 pub mod rewrite;
+mod secrets;
 mod sse;
 #[cfg(not(target_arch = "wasm32"))]
+mod sse_reactor;
+#[cfg(not(target_arch = "wasm32"))]
 mod streams;
+mod transcription;
 mod upload;
+mod voice;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 mod wire;
@@ -53,36 +55,27 @@ mod worker;
 
 pub use automations::{AutomationEndpoint, is_automation_endpoint_unsupported};
 pub use downloads::{export_filename, save_download, set_download_dir};
-pub use hub::{EventHub, HUB_AT, connect_workers, heard_at};
+pub use hub::{CoalesceOutcome, EventHub, EventReceiver, EventTryIter, HUB_AT, connect_workers, heard_at, heard_at_us, try_coalesce_delta, try_coalesce_stream_event};
 pub use ids::{message_id, session_id};
 pub use jobs::{JobEndpoint, is_job_endpoint_unsupported};
 pub use machine_files::{MachineFileTicket, machine_file_route};
 pub use plugins::{PluginEndpoint, is_plugin_endpoint_unsupported};
-#[cfg(not(target_arch = "wasm32"))]
-pub use reach::reach_back;
 #[cfg(not(target_arch = "wasm32"))]
 pub use streams::verify as verify_streams;
 
 /// In a browser the page's own connection is the stream: nothing to verify.
 #[cfg(target_arch = "wasm32")]
 pub fn verify_streams() {}
-
-/// In a browser no address is watched: the page's own requests find a server back.
-#[cfg(target_arch = "wasm32")]
-pub fn reach_back(_seen: &mut u64) -> Vec<String> {
-    Vec::new()
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Server {
-    pub fn watch_reach(&self, _wake: Option<Waker>) {}
-
-    pub fn refusing(&self) -> bool {
-        false
-    }
-}
+pub use transcription::{
+    TranscriptionModel, TranscriptionRequest, TranscriptionResult, encode_wav_pcm16_mono,
+    parse_transcription_models, parse_transcription_result,
+};
 pub use upload::UploadError;
-pub use wire::{FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
+pub use voice::{
+    VoiceModelInfo, VoiceModels, VoiceSessionRequest, VoiceTransport, VoiceTransportInput,
+    VoiceTransportType, parse_voice_models, parse_voice_transport, voice_video_frame_event,
+};
+pub use wire::{DeltaKind, EventLocation, FlagsOutcome, Incoming, PartLifecycleKind, PreparedToolEvent, Request, StreamDelta, StreamPartLifecycle, StreamStep, StreamUsageUpdated, Ticket, TicketKind, Write};
 pub use worker::{SESSION_INDEX_LIMIT, SESSION_INDEX_PATH, connect, connect_with_idle};
 
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:4096";
@@ -115,6 +108,117 @@ pub(crate) fn encode_component(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+/// Splits `base` at `#` and `?` after trimming surrounding whitespace.
+pub(crate) fn split_base_query(base: &str) -> (&str, &str) {
+    let without_frag = base.trim().split('#').next().unwrap_or("");
+    without_frag.split_once('?').unwrap_or((without_frag, ""))
+}
+
+/// Splits `base` at `#` and `?`, returning a lowercase `ws://` or `wss://` prefix without
+/// trailing slashes and any existing query string. Scheme-less inputs default to `ws://`; any
+/// other scheme returns `Err(scheme)`.
+pub(crate) fn ws_base_and_query(base: &str) -> Result<(String, &str), &str> {
+    let (raw_base, existing_query) = split_base_query(base);
+    let ws_base = match raw_base.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") => {
+            format!("wss://{}", rest.trim_end_matches('/'))
+        }
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") => {
+            format!("ws://{}", rest.trim_end_matches('/'))
+        }
+        Some((scheme, _)) => return Err(scheme),
+        None => format!("ws://{}", raw_base.trim_end_matches('/')),
+    };
+    Ok((ws_base, existing_query))
+}
+
+/// Resolves an `http(s)` or `ws(s)` URL's authority to deduplicated socket addresses, ordered
+/// IPv4-first with dual-stack loopback for exact `localhost` (without rewriting `*.localhost`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_url_addrs(url: &str) -> Vec<SocketAddr> {
+    let Some((scheme, rest)) = url.trim().split_once("://") else { return Vec::new() };
+    let default_port = if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+        80
+    } else {
+        return Vec::new();
+    };
+    let Some(raw_auth) = rest.split(['/', '?', '#']).next() else { return Vec::new() };
+    let authority = raw_auth.rsplit_once('@').map_or(raw_auth, |(_, h)| h);
+    if authority.is_empty() {
+        return Vec::new();
+    }
+    let parse_port = |p: &str| -> Option<u16> {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u16>().ok()
+    };
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((h, after_close)) = after_open.split_once(']') else { return Vec::new() };
+        let Ok(v6) = h.parse::<Ipv6Addr>() else { return Vec::new() };
+        let port = if let Some(p) = after_close.strip_prefix(':') {
+            let Some(port) = parse_port(p) else { return Vec::new() };
+            port
+        } else if after_close.is_empty() {
+            default_port
+        } else {
+            return Vec::new();
+        };
+        return vec![SocketAddr::new(IpAddr::V6(v6), port)];
+    }
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let Some(port) = parse_port(p) else { return Vec::new() };
+        if h.contains(':') {
+            return Vec::new();
+        }
+        (h, port)
+    } else {
+        (authority, default_port)
+    };
+    if host.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+        ];
+    }
+    let mut out = Vec::new();
+    if let Ok(iter) = (host, port).to_socket_addrs() {
+        for addr in iter {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out.sort_by_key(|a| u8::from(a.is_ipv6()));
+    out
+}
+
+/// Connects to the first reachable address in `addrs` within `deadline`, splitting remaining time
+/// across attempts while giving each non-final attempt at least `min_slice` when time permits.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn connect_first_tcp(addrs: &[SocketAddr], deadline: Instant, min_slice: Duration) -> Option<TcpStream> {
+    for (idx, addr) in addrs.iter().enumerate() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let left = (addrs.len() - idx).min(u32::MAX as usize) as u32;
+        let slice = if left > 1 { (rem / left).max(min_slice).min(rem) } else { rem };
+        if let Ok(tcp) = TcpStream::connect_timeout(addr, slice) {
+            return Some(tcp);
+        }
+    }
+    None
 }
 
 /// `data:<mime>;base64,<bytes>`.
@@ -171,6 +275,9 @@ pub struct Server {
     /// Its files aren't this machine's even on a loopback address (a WSL distro's server, an SSH
     /// tunnel), as Desktop treats a contributed server.
     pub(crate) remote_files: bool,
+    /// Optional server scope key (`ServerKey`) for per-server project/worktree/VCS metadata
+    /// isolation across worker threads.
+    pub(crate) scope: Option<std::sync::Arc<str>>,
     /// Every request's connections, kept alive between them ([`http::agent_for`]), made on the
     /// first request ([`Server::agent`]) and shared across clones with the same `base` and `auth`.
     /// Records the `base` it was initialized for so mutating `pub base` never reuses a mismatched
@@ -180,7 +287,7 @@ pub struct Server {
 
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Server").field("base", &self.base).finish_non_exhaustive()
+        f.debug_struct("Server").field("base", &crate::servers::redact_url_userinfo(&self.base)).finish_non_exhaustive()
     }
 }
 
@@ -209,26 +316,61 @@ impl Server {
             .ok()
             .or_else(|| crate::local_service::password_for_base(&clean));
         let auth = password
-            .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty())
             .map(|p| format!("Basic {}", base64(format!("opencode:{p}").as_bytes())));
-        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth, media_refs: false, remote_files: false, scope: None }
     }
 
     /// `base` with no password (not even the environment's), for a caller that brings its own.
     pub fn anonymous(base: &str) -> Server {
         let clean = base.trim_end_matches('/').to_owned();
-        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth: None, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth: None, media_refs: false, remote_files: false, scope: None }
     }
 
-    /// Uses `password` (a token from a connect link, say) in place of the one `new` found.
-    pub fn with_password(mut self, password: &str) -> Server {
-        let next = Some(format!("Basic {}", base64(format!("opencode:{}", password.trim()).as_bytes())));
+    /// Joins `self.base` (without surrounding whitespace, `#fragment`, or trailing `/`) with
+    /// `path`, preserving any query string carried on `self.base`.
+    pub(crate) fn endpoint_url(&self, path: &str) -> String {
+        let base = self.base.trim();
+        let (raw_base, base_query) = if base.contains(['?', '#']) { split_base_query(base) } else { (base, "") };
+        let clean_base = raw_base.trim_end_matches('/');
+        if base_query.is_empty() {
+            return format!("{clean_base}{path}");
+        }
+        match path.split_once('?') {
+            Some((route, q)) if !q.is_empty() => format!("{clean_base}{route}?{base_query}&{q}"),
+            Some((route, _)) => format!("{clean_base}{route}?{base_query}"),
+            None => format!("{clean_base}{path}?{base_query}"),
+        }
+    }
+
+    /// Binds this connection to server scope `scope` (typically `ServerKey::as_str()`) so
+    /// off-thread project/worktree/VCS metadata stays isolated per server.
+    pub fn with_scope(mut self, scope: impl AsRef<str>) -> Server {
+        let s = scope.as_ref();
+        self.scope = (!s.is_empty()).then(|| std::sync::Arc::from(s));
+        self
+    }
+
+    /// Server scope key for per-server project/worktree/VCS metadata isolation.
+    pub fn project_scope(&self) -> &str {
+        self.scope.as_deref().unwrap_or(crate::servers::ServerKey::SIDECAR)
+    }
+
+    /// Uses HTTP Basic credentials (`username`, defaulting to `"opencode"` when absent or empty,
+    /// and `password`) in place of any credentials `new` found.
+    pub fn with_basic_auth(mut self, username: Option<&str>, password: &str) -> Server {
+        let user = username.map(str::trim).filter(|u| !u.is_empty()).unwrap_or("opencode");
+        let next = (!password.is_empty()).then(|| format!("Basic {}", base64(format!("{user}:{password}").as_bytes())));
         if self.auth != next {
             self.auth = next;
             self.agent = std::sync::Arc::new(std::sync::OnceLock::new());
         }
         self
+    }
+
+    /// Uses `password` (a token from a connect link, say) in place of the one `new` found.
+    pub fn with_password(self, password: &str) -> Server {
+        self.with_basic_auth(None, password)
     }
 
     /// The `Authorization` header value this connection sends, if any.
@@ -256,33 +398,20 @@ impl Server {
         self.get_with(path, self.media_refs.then_some(MEDIA_CAPABILITY))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn addr(&self) -> Option<SocketAddr> {
-        let (scheme, rest) = self.base.split_once("://")?;
-        let host = rest.split('/').next()?.replace("localhost", "127.0.0.1");
-        if let Ok(a) = host.parse() {
-            return Some(a);
-        }
-        // A name, as a remote server behind a tunnel has.
-        let port = if scheme == "https" { 443 } else { 80 };
-        let host = if host.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) { host } else { format!("{host}:{port}") };
-        std::net::ToSocketAddrs::to_socket_addrs(&host).ok()?.next()
-    }
-
     /// A quick TCP check, so a missing server falls back to the fixture without waiting.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn reachable(&self) -> bool {
-        self.addr().is_some_and(|a| TcpStream::connect_timeout(&a, Duration::from_millis(250)).is_ok())
+        let addrs = resolve_url_addrs(&self.base);
+        if addrs.is_empty() {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        connect_first_tcp(&addrs, deadline, Duration::from_millis(75)).is_some()
     }
 
     /// The server shares this machine's filesystem, so a local path means the same file there.
     pub fn is_local(&self) -> bool {
-        if self.remote_files {
-            return false;
-        }
-        let host = self.base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-        let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
-        matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        !self.remote_files && crate::servers::loopback_origin(&self.base).is_some()
     }
 
     pub fn get(&self, path: &str) -> Result<Value, WireError> {
@@ -297,7 +426,7 @@ impl Server {
     }
 
     /// `f`, again while it's refused with 503.
-    fn ready<T>(&self, f: impl Fn() -> Result<T, WireError>) -> Result<T, WireError> {
+    pub(crate) fn ready<T>(&self, mut f: impl FnMut() -> Result<T, WireError>) -> Result<T, WireError> {
         let mut wait = Duration::from_millis(250);
         for _ in 0..5 {
             match f() {
@@ -310,18 +439,13 @@ impl Server {
     }
 
     fn get_with(&self, path: &str, capabilities: Option<&str>) -> Result<Value, WireError> {
-        self.get_timed(path, capabilities).map(|(v, _)| v)
+        self.get_json(path, capabilities, Duration::from_secs(15)).map(|(v, _)| v)
     }
 
-    /// `get_text`, waiting out a server that answers 503 while it starts, as [`Self::get_ready`]
-    /// does: off the app's thread only.
+    /// `GET path`'s unparsed JSON (its keys in the server's order), waiting out a server that
+    /// answers 503 while it starts, as [`Self::get_ready`] does: off the app's thread only.
     pub fn get_text_ready(&self, path: &str) -> Result<String, WireError> {
         self.ready(|| self.json_text(path))
-    }
-
-    /// `GET path`'s JSON as the server wrote it, unparsed (its keys in the server's order).
-    pub fn get_text(&self, path: &str) -> Result<String, WireError> {
-        self.json_text(path)
     }
 
     fn json_text(&self, path: &str) -> Result<String, WireError> {
@@ -329,15 +453,6 @@ impl Server {
         // Checked as JSON for whom it came from; handed back as the text it was.
         let text = String::from_utf8_lossy(&answer.body).into_owned();
         answer.json("GET", path).map(|_| text)
-    }
-
-    /// `read`, with when its response started, its body size and when parsing started.
-    pub fn read_timed(&self, path: &str) -> Result<(Value, ReadTiming), WireError> {
-        self.get_timed(path, self.media_refs.then_some(MEDIA_CAPABILITY))
-    }
-
-    fn get_timed(&self, path: &str, capabilities: Option<&str>) -> Result<(Value, ReadTiming), WireError> {
-        self.get_json(path, capabilities, Duration::from_secs(15))
     }
 
     /// A GET of OpenCode's JSON within `timeout`.
@@ -483,28 +598,12 @@ impl Server {
         self.write("POST", &path, Some(serde_json::json!({ "decision": decision }))).map(|_| ())
     }
 
-    /// `answer` maps each field key to a string, number, bool or list of strings.
-    pub fn reply_form(&self, session: &str, form: &str, answer: Value) -> Result<(), WireError> {
-        let path = format!("/api/session/{session}/form/{form}/reply");
-        self.write("POST", &path, Some(serde_json::json!({ "answer": answer }))).map(|_| ())
-    }
-
-    pub fn cancel_form(&self, session: &str, form: &str) -> Result<(), WireError> {
-        self.write("DELETE", &format!("/api/session/{session}/form/{form}"), None).map(|_| ())
-    }
-
     /// Stops the session's current run.
     pub fn interrupt(&self, session: &str) -> Result<(), WireError> {
         self.write("POST", &format!("/api/session/{session}/interrupt"), None).map(|_| ())
     }
 
-    /// Like `interrupt`, preserving whether a run was interrupted. `false` means idle or
-    /// already stopping; `None` is an older server that doesn't return an acknowledgement.
-    pub fn interrupt_ack(&self, session: &str) -> Result<Option<bool>, WireError> {
-        self.write("POST", &format!("/api/session/{session}/interrupt"), None).map(|v| v["interrupted"].as_bool())
-    }
-
-    /// Stop, as Desktop's composer asks it (`session/composer/adapter.ts:56-60`): `interrupt_ack`
+    /// Stop, as Desktop's composer asks it (`session/composer/adapter.ts:56-60`): `interrupt`
     /// with `resume=true`, so the server goes on with the steers already waiting (and manual
     /// compactions and moves) while queued prompts stay parked.
     pub fn stop(&self, session: &str) -> Result<Option<bool>, WireError> {
@@ -516,6 +615,13 @@ impl Server {
     /// and ignores the call when nothing blocks.
     pub fn background(&self, session: &str) -> Result<(), WireError> {
         self.write("POST", &format!("/api/session/{session}/background"), None).map(|_| ())
+    }
+
+    pub fn scratch(&self) -> Result<String, WireError> {
+        let path = "/api/experimental/location/scratch";
+        let result = self.write("POST", path, None)?;
+        result["directory"].as_str().filter(|d| !d.is_empty()).map(str::to_owned)
+            .ok_or_else(|| WireError::new("POST", path, WireKind::Shape("no directory in the reply".into())))
     }
 
     pub fn create_session(&self, directory: &str) -> Result<SessionInfo, WireError> {
@@ -596,39 +702,40 @@ impl Server {
     /// `vcs.branch.list`: up to 50 branches at `directory` whose names hold `search`.
     pub fn branches(&self, directory: &str, search: &str) -> Result<Vec<String>, WireError> {
         let path = format!("/api/vcs/branch?location%5Bdirectory%5D={}&search={}&limit=50", encode_component(directory), encode_component(search));
-        let v = self.get(&path)?;
-        Ok(list(&v).iter().filter_map(|b| b.as_str().map(str::to_owned)).collect())
+        self.get_json_with(&path, crate::project::parse_branches_bytes)
     }
 
     /// Resolves `directory` (`GET /api/location?location[directory]=…`), registering its project
     /// on the server as Desktop's `projects.add` does.
     pub fn resolve_location(&self, directory: &str) -> Result<model::LocationInfo, WireError> {
         let path = format!("/api/location?location%5Bdirectory%5D={}", encode_component(directory));
-        let v = self.get(&path)?;
-        model::parse_location(&v).ok_or_else(|| WireError::new("GET", &path, WireKind::Shape("no location in the reply".into())))
+        self.get_json_with(&path, crate::project::parse_location_bytes)?
+            .ok_or_else(|| WireError::new("GET", &path, WireKind::Shape("no location in the reply".into())))
     }
 
     /// Lists the server's non-archived projects (`GET /api/project`).
     pub fn projects(&self) -> Result<Vec<model::Project>, WireError> {
-        self.get("/api/project").map(|v| model::parse_projects(&v))
+        let scope = self.project_scope();
+        let raw = self.get_json_with("/api/project", crate::project::parse_projects_wire_bytes)?;
+        Ok(crate::project::with_project_scope(scope, || crate::project::commit_projects(raw)))
+    }
+
+    /// Running session IDs (`GET /api/session/active`), streamed directly from UTF-8 JSON bytes.
+    pub(crate) fn active_sessions(&self) -> Result<Vec<String>, WireError> {
+        self.get_json_with("/api/session/active", crate::project::parse_active_session_ids_bytes)
+    }
+
+    /// All worktree directories and OpenCode-managed worktree directories for `project`,
+    /// excluding `root`, decoded in one zero-DOM pass from `GET /api/worktree?projectID=…`.
+    pub(crate) fn worktrees(&self, project: &str, root: &str) -> Result<(Vec<String>, Vec<String>), WireError> {
+        let path = format!("/api/worktree?projectID={}", encode_component(project));
+        self.get_json_with(&path, |bytes| crate::project::parse_worktrees_pair_bytes(bytes, root))
     }
 
     /// Every direct subagent session of `session`, newest first, in pages of 200 (Desktop's
     /// `listChildren`).
     pub fn children(&self, session: &str) -> Result<Vec<model::SessionInfo>, WireError> {
-        const PAGE: usize = 200;
-        let mut out = Vec::new();
-        let mut path = format!("/api/session?parentID={}&order=desc&limit={PAGE}", encode_component(session));
-        loop {
-            let page = self.get(&path)?;
-            let sessions = model::parse_sessions(&page);
-            let full = sessions.len() >= PAGE;
-            out.extend(sessions);
-            match page["cursor"]["next"].as_str() {
-                Some(next) if full => path = format!("/api/session?cursor={}&limit={PAGE}", encode_component(next)),
-                _ => return Ok(out),
-            }
-        }
+        self.fetch_children(session)
     }
 
     /// Registers `directory` as a project on the server and returns its resolved location and the
@@ -654,14 +761,12 @@ impl Server {
 
     /// Open permission requests for `session`, propagating errors so callers never prune on failure.
     pub fn pending_permissions(&self, session: &str) -> Result<Vec<Pending>, WireError> {
-        let v = self.get(&format!("/api/session/{session}/permission"))?;
-        Ok(list(&v).iter().filter_map(model::parse_permission).collect())
+        self.get_json_with(&format!("/api/session/{session}/permission"), Pending::parse_permissions_bytes)
     }
 
     /// Open structured forms for `session`, propagating errors so callers never prune on failure.
     pub fn pending_forms(&self, session: &str) -> Result<Vec<Pending>, WireError> {
-        let v = self.get(&format!("/api/session/{session}/form"))?;
-        Ok(list(&v).iter().filter_map(model::parse_form).collect())
+        self.get_json_with(&format!("/api/session/{session}/form"), Pending::parse_forms_bytes)
     }
 
     /// The session's open permission requests and forms.
@@ -669,5 +774,18 @@ impl Server {
         let mut out = self.pending_permissions(session).unwrap_or_default();
         out.extend(self.pending_forms(session).unwrap_or_default());
         out
+    }
+}
+
+/// Non-blocking approximate heap bytes retained by the native shared SSE reactor's active stream
+/// framing buffers and pending attach queue (`0` on `wasm32`).
+pub fn sse_reactor_estimated_bytes() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        sse_reactor::estimated_bytes()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
     }
 }

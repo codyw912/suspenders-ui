@@ -1,53 +1,352 @@
 //! The one-line Rune element that shows a tab's frames and forwards its input.
 
+mod ime;
+mod viewport;
+
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rune::{Align, Drag, El, KeyEvent, MagnifyEvent, Phase, PointerButton, PointerEvent, WheelEvent, el};
+use rune::{
+    Align, Cursor, Drag, El, GesturePhase, Key, KeyEvent, MagnifyEvent, Phase, PointerButton,
+    PointerEvent, Tx, WheelEvent, el,
+};
 
-use crate::client::BrowserHost;
+use crate::client::{BrowserHost, KeyForward};
+use crate::frame::{self, TabSurface};
 use crate::protocol::{HostMsg, PointerBtn, pack_mods};
 
-/// Size in surface-local layout points of the invisible `El::ime_cursor` anchor.
-const IME_CARET_W: f32 = 2.0;
-const IME_CARET_H: f32 = 18.0;
-const MAX_IME_HOSTS: usize = 32;
+/// Window points of pixel-precise `Ctrl/Cmd+wheel` scroll per zoom preset step (matches macOS
+/// `LINE_POINTS` and Rune's `PINCH_WHEEL * (1.2 - 1.0)`).
+const ZOOM_WHEEL_POINTS: f32 = 40.0;
 
-/// Per-host UI-thread IME focus, click-anchor, live CEF caret-rect, and active-composition tracking.
-/// Stored out-of-line keyed by `Arc::as_ptr(&host.shared)` (stable for the lifetime of a
-/// `BrowserHost`) so every surface gets an `El::ime_cursor` anchor while focused.
-#[derive(Default)]
-struct HostImeState {
-    focused: Option<(String, u64)>,
-    anchors: HashMap<u64, (i32, i32)>,
-    /// Live caret/composition bounds from CEF `OnImeCompositionRangeChanged` in view points.
-    rects: HashMap<u64, (i32, i32, u32, u32)>,
-    composing: HashSet<u64>,
+#[derive(Clone, Copy, Default, PartialEq)]
+struct HoveredCursor {
+    surface_id: u64,
+    tab_id: Option<u64>,
+    applied: Option<Cursor>,
 }
+
+const HOVER_CAP: usize = 32;
 
 thread_local! {
-    static SURFACE_IME: RefCell<Vec<(usize, HostImeState)>> = const { RefCell::new(Vec::new()) };
+    /// Per-host hovered browser tab and last cursor applied via `Tx::set_cursor` so cursor-only
+    /// engine `TabUpdate`s update the OS cursor directly without invalidating `Dep::Browser` or
+    /// rebuilding the browser plugin surface.
+    static HOVERED_CURSORS: RefCell<Vec<(usize, HoveredCursor)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn with_host_ime<R>(host_key: usize, f: impl FnOnce(Option<&HostImeState>) -> R) -> R {
-    SURFACE_IME.with_borrow(|entries| {
-        let found = entries.iter().find(|(k, _)| *k == host_key).map(|(_, st)| st);
-        f(found)
+#[inline]
+fn hover_host_key(host: &BrowserHost) -> usize {
+    std::ptr::from_ref(host) as usize
+}
+
+#[inline]
+fn desired_tab_cursor(host: &BrowserHost, tab_id: u64) -> Option<Cursor> {
+    host.tab(tab_id)
+        .filter(|t| !t.prompts.has_blocking_modal() && !t.residency().is_hibernated())
+        .map(|t| t.cursor.to_rune())
+}
+
+#[inline]
+fn hovered_cursor_snapshot(key: usize) -> Option<HoveredCursor> {
+    HOVERED_CURSORS.with_borrow(|entries| entries.iter().find(|(k, _)| *k == key).map(|(_, st)| *st))
+}
+
+fn retarget_hovered_surface(host: &BrowserHost, surface_id: u64, tab_id: u64) -> bool {
+    let key = hover_host_key(host);
+    HOVERED_CURSORS.with_borrow_mut(|entries| {
+        let Some((_, st)) = entries.iter_mut().find(|(k, _)| *k == key) else {
+            return false;
+        };
+        if st.surface_id != surface_id || st.tab_id == Some(tab_id) {
+            return false;
+        }
+        st.tab_id = Some(tab_id);
+        true
     })
 }
 
-fn with_host_ime_mut<R>(host_key: usize, f: impl FnOnce(&mut HostImeState) -> R) -> R {
-    SURFACE_IME.with_borrow_mut(|entries| {
-        if let Some(pos) = entries.iter().position(|(k, _)| *k == host_key) {
-            return f(&mut entries[pos].1);
+fn note_hovered_tab(host: &BrowserHost, surface_id: u64, tab_id: u64, tx: &mut Tx) {
+    let desired = desired_tab_cursor(host, tab_id);
+    let key = hover_host_key(host);
+    let update = HOVERED_CURSORS.with_borrow_mut(|entries| {
+        if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+            let st = &mut entries[pos].1;
+            if let Some(cursor) = desired {
+                st.surface_id = surface_id;
+                st.tab_id = Some(tab_id);
+                if st.applied != Some(cursor) {
+                    st.applied = Some(cursor);
+                    return Some(Some(cursor));
+                }
+            } else if st.surface_id == surface_id {
+                let had = st.applied.take().is_some();
+                entries.remove(pos);
+                return had.then_some(None);
+            }
+            return None;
         }
-        if entries.len() >= MAX_IME_HOSTS {
+        let cursor = desired?;
+        if entries.len() >= HOVER_CAP {
             entries.remove(0);
         }
-        entries.push((host_key, HostImeState::default()));
-        f(&mut entries.last_mut().unwrap().1)
-    })
+        entries.push((key, HoveredCursor { surface_id, tab_id: Some(tab_id), applied: Some(cursor) }));
+        Some(Some(cursor))
+    });
+    if let Some(cursor) = update {
+        tx.set_cursor(cursor);
+    }
+}
+
+fn clear_hovered_cursor(host: &BrowserHost, surface_id: u64, require_tab: Option<u64>, tx: &mut Tx) {
+    let key = hover_host_key(host);
+    let clear = HOVERED_CURSORS.with_borrow_mut(|entries| {
+        let Some(pos) = entries.iter().position(|(k, _)| *k == key) else {
+            return false;
+        };
+        let st = &mut entries[pos].1;
+        if st.surface_id != surface_id || require_tab.is_some_and(|tid| st.tab_id != Some(tid)) {
+            return false;
+        }
+        let had = st.applied.take().is_some();
+        entries.remove(pos);
+        had
+    });
+    if clear {
+        tx.set_cursor(None);
+    }
+}
+
+/// Target kind for shared OSR pointer, wheel, and keyboard input forwarding.
+pub(crate) enum OsrTarget<S> {
+    Tab { pressed: fn(&mut S, u64) },
+    Popup,
+}
+
+impl<S> Copy for OsrTarget<S> {}
+impl<S> Clone for OsrTarget<S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Wires an OSR [`TabSurface`] onto `node` with shared pointer, drag, wheel, and key forwarding
+/// for both main browser tabs (`OsrTarget::Tab`) and anchored extension popups (`OsrTarget::Popup`).
+pub(crate) fn wire_osr_pointer_and_keys<S: 'static>(
+    node: El,
+    surface: &TabSurface,
+    tab_id: u64,
+    z: f32,
+    access: fn(&mut S) -> &mut BrowserHost,
+    target: OsrTarget<S>,
+) -> El {
+    wire_osr_pointer_and_keys_inner(node, surface, None, tab_id, z, None, access, target, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wire_osr_pointer_and_keys_inner<S: 'static>(
+    node: El,
+    surface: &TabSurface,
+    surface_id: Option<u64>,
+    tab_id: u64,
+    z: f32,
+    read: Option<fn(&S) -> &BrowserHost>,
+    access: fn(&mut S) -> &mut BrowserHost,
+    target: OsrTarget<S>,
+    capture_wheel: bool,
+) -> El {
+    let is_popup = matches!(target, OsrTarget::Popup);
+    frame::draw(node, surface)
+        .surface_anchor(Align::Start, Align::Start)
+        .surface_unscaled(!surface.is_downscaled())
+        .on_pointer_move_local(move |s: &mut S, p: PointerEvent, tx| {
+            let host: &BrowserHost = match read {
+                Some(r) => r(s),
+                None => access(s),
+            };
+            if !is_popup {
+                if host.tab(tab_id).is_some_and(|t| t.prompts.has_blocking_modal()) {
+                    if let Some(sid) = surface_id {
+                        clear_hovered_cursor(host, sid, None, tx);
+                    }
+                    return;
+                }
+                if let Some(sid) = surface_id {
+                    note_hovered_tab(host, sid, tab_id, tx);
+                }
+            }
+            host.send_mouse_move(tab_id, p.x * z, p.y * z, pack_mods(tx.mods()), false);
+            tx.live_only();
+        })
+        .on_hover_change(move |s: &mut S, inside: bool, tx| {
+            let host: &BrowserHost = match read {
+                Some(r) => r(s),
+                None => access(s),
+            };
+            if inside {
+                if !is_popup && let Some(sid) = surface_id {
+                    note_hovered_tab(host, sid, tab_id, tx);
+                }
+            } else {
+                let mods = if is_popup { 0 } else { pack_mods(tx.mods()) };
+                host.send_mouse_move(tab_id, -1.0, -1.0, mods, true);
+                if !is_popup && let Some(sid) = surface_id {
+                    clear_hovered_cursor(host, sid, None, tx);
+                }
+            }
+            tx.live_only();
+        })
+        .on_drag(move |s: &mut S, d: &mut Drag, tx| {
+            let modal = {
+                let host: &BrowserHost = match read {
+                    Some(r) => r(s),
+                    None => access(s),
+                };
+                !is_popup && host.tab(tab_id).is_some_and(|t| t.prompts.has_blocking_modal())
+            };
+            if modal {
+                return;
+            }
+            let (mods, btn) = (pack_mods(tx.mods()), PointerBtn::from(tx.button()));
+            match d.phase {
+                Phase::Down => {
+                    match target {
+                        OsrTarget::Tab { pressed } => pressed(s, tab_id),
+                        OsrTarget::Popup => access(s).set_popup_focused(true),
+                    }
+                    let host = access(s);
+                    if !is_popup && let Some(t) = host.tab_mut(tab_id) {
+                        t.prompts.record_document_input();
+                    }
+                    if matches!(btn, PointerBtn::Primary) {
+                        host.set_surface_ime_anchor(tab_id, d.x, d.y);
+                    }
+                    host.send_mouse_button(tab_id, d.x * z, d.y * z, btn, false, d.clicks, mods);
+                }
+                Phase::Move => {
+                    let host: &BrowserHost = match read {
+                        Some(r) => r(s),
+                        None => access(s),
+                    };
+                    host.send_mouse_move(tab_id, d.x * z, d.y * z, mods, false);
+                    tx.live_only();
+                }
+                Phase::Up => {
+                    let host: &BrowserHost = match read {
+                        Some(r) => r(s),
+                        None => access(s),
+                    };
+                    host.send_mouse_button(tab_id, d.x * z, d.y * z, btn, true, d.clicks, mods);
+                    tx.live_only();
+                }
+            }
+        })
+        .on_wheel(move |s: &mut S, w: WheelEvent, tx| {
+            if !capture_wheel { return false; }
+            let step_dir = {
+                let host: &BrowserHost = match read {
+                    Some(r) => r(s),
+                    None => access(s),
+                };
+                if !is_popup {
+                    if host.tab(tab_id).is_some_and(|t| t.prompts.has_blocking_modal()) {
+                        return false;
+                    }
+                    let zoom_mod = if cfg!(target_os = "macos") {
+                        w.mods.cmd && !w.mods.ctrl
+                    } else {
+                        w.mods.ctrl && !w.mods.logo
+                    };
+                    if zoom_mod && !w.mods.alt {
+                        if w.cancelled || w.phase == GesturePhase::Ended {
+                            host.reset_zoom_wheel(tab_id);
+                            tx.live_only();
+                            return true;
+                        }
+                        if w.phase == GesturePhase::Began {
+                            host.reset_zoom_wheel(tab_id);
+                        }
+                        if !w.momentum && w.dy.is_finite() && w.dy != 0.0 {
+                            let step_units = if w.notch && !w.precise {
+                                w.dy.signum()
+                            } else if let Some(ticks) = w.ticks.filter(|&t| t != 0.0) {
+                                ticks
+                            } else {
+                                (w.dy * z) / ZOOM_WHEEL_POINTS
+                            };
+                            if let Some(dir) = host.accumulate_zoom_wheel(tab_id, step_units) {
+                                Some(dir)
+                            } else {
+                                tx.live_only();
+                                return true;
+                            }
+                        } else {
+                            tx.live_only();
+                            return true;
+                        }
+                    } else {
+                        host.reset_zoom_wheel(tab_id);
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(dir) = step_dir {
+                access(s).step_zoom(tab_id, dir);
+                return true;
+            }
+            if !is_popup && read.is_none() {
+                access(s).note_wheel_scroll(tab_id);
+            }
+            let host: &BrowserHost = match read {
+                Some(r) => r(s),
+                None => access(s),
+            };
+            host.send_wheel(tab_id, w.x * z, w.y * z, w.dx, w.dy, pack_mods(w.mods));
+            tx.live_only();
+            true
+        })
+        .on_key(move |s: &mut S, ev: &KeyEvent, tx| {
+            if is_popup && ev.key == Key::Escape {
+                access(s).close_extension_popup();
+                return true;
+            }
+            let host = access(s);
+            let out = host.forward_key(tab_id, ev, true, tx);
+            if !is_popup && !matches!(out, KeyForward::Ignored) && let Some(t) = host.tab_mut(tab_id) {
+                t.prompts.record_document_input();
+            }
+            match out {
+                KeyForward::Ignored => false,
+                KeyForward::Forwarded => {
+                    tx.live_only();
+                    true
+                }
+                KeyForward::StateChanged => true,
+                KeyForward::PasteHost => {
+                    tx.read_clipboard(move |s: &mut S, content, _| {
+                        access(s).paste_host_clipboard(tab_id, content.text());
+                    });
+                    tx.live_only();
+                    true
+                }
+            }
+        })
+        .on_key_up(move |s: &mut S, ev: &KeyEvent, tx| {
+            if is_popup && ev.key == Key::Escape {
+                tx.live_only();
+                return true;
+            }
+            match access(s).forward_key(tab_id, ev, false, tx) {
+                KeyForward::Ignored => false,
+                KeyForward::Forwarded | KeyForward::PasteHost => {
+                    tx.live_only();
+                    true
+                }
+                KeyForward::StateChanged => true,
+            }
+        })
 }
 
 impl BrowserHost {
@@ -59,6 +358,118 @@ impl BrowserHost {
         self.send(HostMsg::Emulate { tab_id, device, scale });
     }
 
+    fn apply_tab_viewport(
+        &mut self,
+        tab_id: u64,
+        origin_zoom: Option<((f32, f32), f32)>,
+        width_pt: f32,
+        height_pt: f32,
+        sc: f32,
+    ) -> bool {
+        let connected = self.is_connected();
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        if let Some((origin, zoom)) = origin_zoom {
+            t.surface_origin = origin;
+            t.view_zoom = zoom;
+        }
+        t.viewport_pt = (width_pt, height_pt);
+        t.scale = sc;
+        let changed = t.sent_resize.is_none_or(|(pw, ph, ps)| {
+            (pw - width_pt).abs() > 0.5 || (ph - height_pt).abs() > 0.5 || (ps - sc).abs() > 0.01
+        });
+        if connected && changed {
+            t.sent_resize = Some((width_pt, height_pt, sc));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when a hovered tab's engine cursor differs from the last cursor pushed via
+    /// `Tx::set_cursor`, so non-`Tx` poll paths (`App::poll_browser`) wake the window once.
+    pub fn has_pending_hovered_cursor_update(&self) -> bool {
+        self.has_pending_hovered_cursor_update_with(false, |_| true)
+    }
+
+    /// Visibility- and occlusion-aware counterpart to [`Self::has_pending_hovered_cursor_update`],
+    /// matching [`Self::sync_hovered_cursor`] so occluded or hidden tabs with an active override
+    /// immediately report pending and wake polling to clear `Tx::set_cursor`.
+    pub fn has_pending_hovered_cursor_update_with(
+        &self,
+        occluded: bool,
+        is_visible: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let key = hover_host_key(self);
+        let Some(snapshot) = hovered_cursor_snapshot(key) else {
+            return false;
+        };
+        let mut checked_visibility = false;
+        let desired = snapshot.tab_id.and_then(|tid| {
+            if occluded {
+                return None;
+            }
+            desired_tab_cursor(self, tid).filter(|_| {
+                checked_visibility = true;
+                is_visible(tid)
+            })
+        });
+        if checked_visibility {
+            let Some(cur) = hovered_cursor_snapshot(key) else {
+                return false;
+            };
+            if cur.surface_id != snapshot.surface_id || cur.tab_id != snapshot.tab_id {
+                return true;
+            }
+            return cur.applied != desired;
+        }
+        snapshot.applied != desired
+    }
+
+    /// Pushes any updated engine cursor for the currently hovered browser tab directly to Rune's
+    /// OS cursor override (`Tx::set_cursor`) without invalidating `Dep::Browser` or rebuilding the
+    /// browser surface. Clears the override when occluded, hibernated, or hidden.
+    pub fn sync_hovered_cursor(&self, tx: &mut Tx, occluded: bool, is_visible: impl FnOnce(u64) -> bool) {
+        let key = hover_host_key(self);
+        let Some(snapshot) = hovered_cursor_snapshot(key) else {
+            return;
+        };
+        let desired = snapshot.tab_id.and_then(|tid| {
+            if occluded {
+                return None;
+            }
+            desired_tab_cursor(self, tid).filter(|_| is_visible(tid))
+        });
+        let update = HOVERED_CURSORS.with_borrow_mut(|entries| {
+            let pos = entries.iter().position(|(k, _)| *k == key)?;
+            let st = &mut entries[pos].1;
+            // Revalidate after releasing the borrow across `is_visible` so a re-entrant mutation
+            // is never overwritten using a stale desired cursor.
+            if *st != snapshot {
+                return None;
+            }
+            match desired {
+                Some(cursor) => {
+                    if st.applied != Some(cursor) {
+                        st.applied = Some(cursor);
+                        Some(Some(cursor))
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    let had = st.applied.take().is_some();
+                    entries.remove(pos);
+                    had.then_some(None)
+                }
+            }
+        });
+        if let Some(cursor) = update {
+            tx.set_cursor(cursor);
+        }
+    }
+
     /// The page's surface element. `scale` is the window's backing scale and `view_zoom` how many
     /// window points one layout point of this element covers (the app's own zoom). The page gets
     /// a viewport in window points, so it renders at its own zoom, not the app's. Frames draw
@@ -66,159 +477,125 @@ impl BrowserHost {
     /// last frame holds still, with the parent's fill in any gap, until one at the new size lands.
     /// `pressed` runs as any button goes down on the page, so the app can note that the keyboard
     /// is in it now (the page's own focus never reaches the app).
+    /// `surface_id` uniquely identifies this mounted surface instance independently of `key` so
+    /// simultaneous panes sharing a static `El::key` cannot clear each other's hovered cursor
+    /// override, while in-place tab switches on the same slot keep the same `surface_id`.
+    #[allow(clippy::too_many_arguments)]
     pub fn surface_el<S: 'static>(
         &self,
         key: impl Into<String>,
+        surface_id: u64,
         tab_id: u64,
         scale: f32,
         view_zoom: f32,
         access: fn(&mut S) -> &mut BrowserHost,
         pressed: fn(&mut S, u64),
     ) -> El {
+        self.surface_el_inner(key.into(), surface_id, tab_id, scale, view_zoom, None, access, pressed, true)
+    }
+
+    /// Like [`Self::surface_el`], using read-only `read` on pointer move, hover, wheel, drag move,
+    /// magnify, and unchanged layout ticks so high-frequency input never triggers `DerefMut` on an
+    /// enclosing `Tracked` cell.
+    #[allow(clippy::too_many_arguments)]
+    pub fn surface_el_with_read<S: 'static>(
+        &self,
+        key: impl Into<String>,
+        surface_id: u64,
+        tab_id: u64,
+        scale: f32,
+        view_zoom: f32,
+        read: fn(&S) -> &BrowserHost,
+        access: fn(&mut S) -> &mut BrowserHost,
+        pressed: fn(&mut S, u64),
+    ) -> El {
+        self.surface_el_inner(key.into(), surface_id, tab_id, scale, view_zoom, Some(read), access, pressed, true)
+    }
+
+    /// Embedded pages shorter than their scroll container may leave wheel input to their parent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn surface_el_with_read_and_wheel<S: 'static>(
+        &self, key: impl Into<String>, surface_id: u64, tab_id: u64, scale: f32, view_zoom: f32,
+        read: fn(&S) -> &BrowserHost, access: fn(&mut S) -> &mut BrowserHost, pressed: fn(&mut S, u64),
+        capture_wheel: bool,
+    ) -> El {
+        self.surface_el_inner(key.into(), surface_id, tab_id, scale, view_zoom, Some(read), access, pressed, capture_wheel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn surface_el_inner<S: 'static>(
+        &self,
+        key_str: String,
+        surface_id: u64,
+        tab_id: u64,
+        scale: f32,
+        view_zoom: f32,
+        read: Option<fn(&S) -> &BrowserHost>,
+        access: fn(&mut S) -> &mut BrowserHost,
+        pressed: fn(&mut S, u64),
+        capture_wheel: bool,
+    ) -> El {
         let z = view_zoom.max(0.01);
-        let key_str = key.into();
+        if retarget_hovered_surface(self, surface_id, tab_id)
+            && let Some(w) = &self.waker
+        {
+            w();
+        }
         let Some(tab) = self.tab(tab_id) else {
             return el().key(key_str);
         };
-        let focus_key = key_str.clone();
+        let drawn_rect = self.bind_surface_drawn_rect(tab_id, scale, z);
+        let host_key = self.viewport_host_key();
+        let probe_drawn = read.is_none().then(|| self.shared_probe.clone());
+        let probe_layout = probe_drawn.clone();
+        let focus_key: Arc<str> = Arc::from(key_str.as_str());
+        let unmount_key = Arc::clone(&focus_key);
         let ime_child = (self.is_surface_ime_focused(&key_str, tab_id)
             && !tab.prompts.has_blocking_modal())
         .then(|| {
             let (x, y, w, h) = self.surface_ime_rect(tab_id, tab.viewport_pt, z);
-            el().key(format!("{key_str}-ime"))
-                .absolute(x, y)
-                .size(w, h)
-                .a11y_hidden()
-                .ime_cursor()
+            el().key(format!("{key_str}-ime")).absolute(x, y).size(w, h).a11y_hidden().ime_cursor()
         });
-        let page = el().key(key_str)
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .w_full()
-            .focusable(true)
+        let page = el()
+            .key(key_str)
+            .grow(1.0).min_w(0.0).min_h(0.0).w_full().focusable(true)
             .cursor(tab.cursor.to_rune())
             // The engine takes the primary, middle and secondary buttons (CEF has no others): a
             // Back or Forward press would reach the page as a primary click on what's under it.
             .pointer_buttons([PointerButton::Middle])
             .children(ime_child);
-        crate::frame::draw(page, &tab.surface)
-            .surface_anchor(Align::Start, Align::Start)
-            .surface_unscaled(true)
+        wire_osr_pointer_and_keys_inner(
+            page,
+            &tab.surface,
+            Some(surface_id),
+            tab_id,
+            z,
+            read,
+            access,
+            OsrTarget::Tab { pressed },
+            capture_wheel,
+        )
             .on_focus_change(move |s: &mut S, focused: bool, _tx| {
                 access(s).set_surface_ime_focused(&focus_key, tab_id, focused);
             })
-            .on_layout_tx(move |s: &mut S, [x, y, w, h], tx| {
-                let width_pt = (w * z).max(1.0);
-                let height_pt = (h * z).max(1.0);
-                let sc = scale.max(1.0);
-                let host = access(s);
-                host.last_viewport = ((width_pt, height_pt), scale.max(1.0));
-                let connected = host.is_connected();
-                let mut should_send = false;
-                if let Some(t) = host.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    t.surface_origin = (x, y);
-                    t.view_zoom = z;
-                    t.viewport_pt = (width_pt, height_pt);
-                    t.scale = sc;
-                    let changed = t.sent_resize.is_none_or(|(pw, ph, ps)| {
-                        (pw - width_pt).abs() > 0.5
-                            || (ph - height_pt).abs() > 0.5
-                            || (ps - sc).abs() > 0.01
-                    });
-                    if connected && changed {
-                        t.sent_resize = Some((width_pt, height_pt, sc));
-                        should_send = true;
-                    }
-                }
-                if should_send {
-                    host.send(HostMsg::Resize { tab_id, width_pt, height_pt, scale: sc });
-                    if let Some(device) = host.tab(tab_id).and_then(|t| t.device.clone()) {
-                        // CEF receives ordinary surface-local input; the CDP metrics scale
-                        // maps the composited page to that surface's window points.
-                        let scale = device.fit([width_pt, height_pt]);
-                        host.send(HostMsg::Emulate { tab_id, device: Some(device), scale });
-                    }
-                }
+            .on_unmount(move |s: &mut S, tx| {
+                let host: &BrowserHost = match read {
+                    Some(r) => r(s),
+                    None => access(s),
+                };
+                let require_tab = tx.is_hovered(&unmount_key).then_some(tab_id);
+                clear_hovered_cursor(host, surface_id, require_tab, tx);
                 tx.live_only();
             })
-            .on_pointer_move_local(move |s: &mut S, p: PointerEvent, tx| {
-                let host = access(s);
-                if host.tab(tab_id).is_some_and(|t| t.prompts.has_blocking_modal()) {
-                    return;
-                }
-                host.send(HostMsg::MouseMove {
-                    tab_id,
-                    x: p.x * z,
-                    y: p.y * z,
-                    mods: pack_mods(tx.mods()),
-                    leave: false,
-                });
-                tx.live_only();
+            // Under `Feedback::Quiet`, `live_width` reflow writes `Node::target`, so Rune treats the
+            // move as layout feedback and suppresses `on_drawn_layout_tx`; `drawn_rect_into` backs it
+            // with a rest-only poll fallback while `on_drawn_layout_tx` handles open-feedback rest.
+            .drawn_rect_into(&drawn_rect)
+            .on_drawn_layout_tx(move |s: &mut S, rect, tx| {
+                viewport::on_surface_layout(s, host_key, probe_drawn.as_ref(), read, access, (tab_id, scale, z, false), rect, tx);
             })
-            .on_hover_change(move |s: &mut S, inside: bool, tx| {
-                if !inside {
-                    access(s).send(HostMsg::MouseMove {
-                        tab_id,
-                        x: -1.0,
-                        y: -1.0,
-                        mods: pack_mods(tx.mods()),
-                        leave: true,
-                    });
-                }
-                tx.live_only();
-            })
-            .on_drag(move |s: &mut S, d: &mut Drag, tx| {
-                if access(s).tab(tab_id).is_some_and(|t| t.prompts.has_blocking_modal()) {
-                    return;
-                }
-                let mods = pack_mods(tx.mods());
-                let btn = PointerBtn::from(tx.button());
-                if d.phase == Phase::Down {
-                    pressed(s, tab_id);
-                }
-                let host = access(s);
-                if d.phase == Phase::Down {
-                    if let Some(t) = host.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        t.prompts.record_document_input();
-                    }
-                    if matches!(btn, PointerBtn::Primary) {
-                        host.set_surface_ime_anchor(tab_id, d.x, d.y);
-                    }
-                }
-                match d.phase {
-                    Phase::Down => host.send(HostMsg::MouseButton {
-                        tab_id,
-                        x: d.x * z,
-                        y: d.y * z,
-                        button: btn,
-                        up: false,
-                        clicks: d.clicks.clamp(1, 3),
-                        mods,
-                    }),
-                    Phase::Move => {
-                        host.send(HostMsg::MouseMove {
-                            tab_id,
-                            x: d.x * z,
-                            y: d.y * z,
-                            mods,
-                            leave: false,
-                        });
-                        tx.live_only();
-                    }
-                    Phase::Up => {
-                        host.send(HostMsg::MouseButton {
-                            tab_id,
-                            x: d.x * z,
-                            y: d.y * z,
-                            button: btn,
-                            up: true,
-                            clicks: d.clicks.clamp(1, 3),
-                            mods,
-                        });
-                        tx.live_only();
-                    }
-                }
+            .on_layout_tx(move |s: &mut S, rect, tx| {
+                viewport::on_surface_layout(s, host_key, probe_layout.as_ref(), read, access, (tab_id, scale, z, true), rect, tx);
             })
             .on_secondary_press_local(move |s: &mut S, p: PointerEvent, tx| {
                 if access(s).tab(tab_id).is_some_and(|t| t.prompts.has_blocking_modal()) {
@@ -227,165 +604,101 @@ impl BrowserHost {
                 let mods = pack_mods(tx.mods());
                 pressed(s, tab_id);
                 let host = access(s);
-                if let Some(t) = host.tabs.iter_mut().find(|t| t.id == tab_id) {
+                if let Some(t) = host.tab_mut(tab_id) {
                     t.prompts.record_document_input();
                 }
                 host.set_surface_ime_anchor(tab_id, p.x, p.y);
                 for up in [false, true] {
-                    host.send(HostMsg::MouseButton {
-                        tab_id,
-                        x: p.x * z,
-                        y: p.y * z,
-                        button: PointerBtn::Secondary,
-                        up,
-                        clicks: 1,
-                        mods,
-                    });
+                    host.send_mouse_button(tab_id, p.x * z, p.y * z, PointerBtn::Secondary, up, 1, mods);
                 }
-            })
-            .on_wheel(move |s: &mut S, w: WheelEvent, tx| {
-                let host = access(s);
-                if host.tab(tab_id).is_some_and(|t| t.prompts.has_blocking_modal()) {
-                    return false;
-                }
-                let zoom_mod = if cfg!(target_os = "macos") { w.mods.cmd && !w.mods.ctrl } else { w.mods.ctrl && !w.mods.cmd };
-                if zoom_mod && !w.mods.alt && w.dy.abs() > 0.0 {
-                    host.step_zoom(tab_id, if w.dy > 0.0 { 1 } else { -1 });
-                    return true;
-                }
-                host.note_wheel_scroll(tab_id);
-                host.send(HostMsg::Wheel {
-                    tab_id,
-                    x: w.x * z,
-                    y: w.y * z,
-                    dx: w.dx,
-                    dy: w.dy,
-                    mods: pack_mods(w.mods),
-                });
-                tx.live_only();
-                true
             })
             // Ctrl + wheel (and off macOS a pinch, which arrives as one) steps the page's zoom
             // presets (`chromium.ts:289` `zoom-changed`), leaving the window's own pinch zoom alone.
             // A macOS pinch gesture is no `zoom-changed` in Electron, so it goes on to the window.
-            .on_magnify(move |s: &mut S, m: MagnifyEvent, _tx| {
+            // Deltas accumulate per tab so smooth-scroll / trackpad pinch gestures step at most one
+            // preset per notch threshold instead of blasting from 100% to 25% / 500%. Because
+            // `apps/browser-engine` has no unhandled-wheel round-trip, `browser-pane` stays
+            // authoritative for zoom so CEF, `SiteZoom`, `Ctrl+0`, and the zoom pill stay in sync.
+            .on_magnify(move |s: &mut S, m: MagnifyEvent, tx| {
                 if cfg!(target_os = "macos") && !m.wheel {
                     return false;
                 }
-                let host = access(s);
-                if host.tab(tab_id).is_some_and(|t| t.prompts.has_blocking_modal()) {
-                    return false;
+                let step_dir = {
+                    let host: &BrowserHost = match read {
+                        Some(r) => r(s),
+                        None => access(s),
+                    };
+                    if host.tab(tab_id).is_some_and(|t| t.prompts.has_blocking_modal()) {
+                        return false;
+                    }
+                    if m.cancelled || m.phase == GesturePhase::Ended {
+                        host.reset_zoom_wheel(tab_id);
+                        tx.live_only();
+                        return true;
+                    }
+                    if m.phase == GesturePhase::Began {
+                        host.reset_zoom_wheel(tab_id);
+                    }
+                    if m.delta.is_finite() && m.delta != 0.0 {
+                        let step_units = (1.0 + m.delta).max(0.01).ln() / 1.2_f32.ln();
+                        host.accumulate_zoom_wheel(tab_id, step_units)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(dir) = step_dir {
+                    access(s).step_zoom(tab_id, dir);
+                    return true;
                 }
-                if m.delta.abs() > 0.0 {
-                    host.step_zoom(tab_id, if m.delta > 0.0 { 1 } else { -1 });
-                }
+                tx.live_only();
                 true
-            })
-            .on_key(move |s: &mut S, ev: &KeyEvent, tx| {
-                let host = access(s);
-                match host.forward_key(tab_id, ev, true) {
-                    crate::client::KeyForward::Ignored => false,
-                    crate::client::KeyForward::Forwarded => {
-                        if let Some(t) = host.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            t.prompts.record_document_input();
-                        }
-                        tx.live_only();
-                        true
-                    }
-                    crate::client::KeyForward::StateChanged => {
-                        if let Some(t) = host.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            t.prompts.record_document_input();
-                        }
-                        true
-                    }
-                    crate::client::KeyForward::PasteHost => {
-                        if let Some(t) = host.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            t.prompts.record_document_input();
-                        }
-                        tx.read_clipboard(move |s: &mut S, content, _| {
-                            access(s).paste_host_clipboard(tab_id, content.text());
-                        });
-                        tx.live_only();
-                        true
-                    }
-                }
-            })
-            .on_key_up(move |s: &mut S, ev: &KeyEvent, tx| {
-                match access(s).forward_key(tab_id, ev, false) {
-                    crate::client::KeyForward::Ignored => false,
-                    crate::client::KeyForward::Forwarded | crate::client::KeyForward::PasteHost => {
-                        tx.live_only();
-                        true
-                    }
-                    crate::client::KeyForward::StateChanged => true,
-                }
             })
     }
 
     /// Updates layout bounds and notifies the engine for an embedded surface rendered in another
     /// window (for example a plugin auxiliary window forwarding input to its parent's host).
     pub fn embed_resize(&mut self, tab_id: u64, width_pt: f32, height_pt: f32, scale: f32) {
-        let width_pt = width_pt.max(1.0);
-        let height_pt = height_pt.max(1.0);
-        let sc = scale.max(1.0);
-        let connected = self.is_connected();
-        let mut should_send = false;
-        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            t.viewport_pt = (width_pt, height_pt);
-            t.scale = sc;
-            let changed = t.sent_resize.is_none_or(|(pw, ph, ps)| {
-                (pw - width_pt).abs() > 0.5 || (ph - height_pt).abs() > 0.5 || (ps - sc).abs() > 0.01
-            });
-            if connected && changed {
-                t.sent_resize = Some((width_pt, height_pt, sc));
-                should_send = true;
-            }
-        }
-        if should_send {
+        let (width_pt, height_pt, sc) = (width_pt.max(1.0), height_pt.max(1.0), scale.max(1.0));
+        if self.apply_tab_viewport(tab_id, None, width_pt, height_pt, sc) {
             self.send(HostMsg::Resize { tab_id, width_pt, height_pt, scale: sc });
         }
+        self.record_synced_viewport(tab_id);
+    }
+
+    fn send_mouse_move(&self, tab_id: u64, x: f32, y: f32, mods: u8, leave: bool) {
+        self.send(HostMsg::MouseMove { tab_id, x, y, mods, leave });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_mouse_button(&self, tab_id: u64, x: f32, y: f32, button: PointerBtn, up: bool, clicks: u32, mods: u8) {
+        self.send(HostMsg::MouseButton { tab_id, x, y, button, up, clicks: clicks.clamp(1, 3), mods });
+    }
+
+    fn send_wheel(&self, tab_id: u64, x: f32, y: f32, dx: f32, dy: f32, mods: u8) {
+        self.send(HostMsg::Wheel { tab_id, x, y, dx, dy, mods });
     }
 
     /// Forwards a pointer move to an embedded surface from an auxiliary window.
     pub fn embed_mouse_move(&mut self, tab_id: u64, x: f32, y: f32, mods: rune::Mods, leave: bool) {
-        if self.tab(tab_id).is_none() {
-            return;
+        if self.tab(tab_id).is_some() {
+            self.send_mouse_move(tab_id, x, y, pack_mods(mods), leave);
         }
-        self.send(HostMsg::MouseMove { tab_id, x, y, mods: pack_mods(mods), leave });
     }
 
     /// Forwards a pointer button press/release to an embedded surface from an auxiliary window.
-    pub fn embed_mouse_button(
-        &mut self,
-        tab_id: u64,
-        x: f32,
-        y: f32,
-        button: PointerButton,
-        up: bool,
-        clicks: u32,
-        mods: rune::Mods,
-    ) {
-        if self.tab(tab_id).is_none() {
-            return;
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_mouse_button(&mut self, tab_id: u64, x: f32, y: f32, button: PointerButton, up: bool, clicks: u32, mods: rune::Mods) {
+        if self.tab(tab_id).is_some() {
+            self.send_mouse_button(tab_id, x, y, PointerBtn::from(button), up, clicks, pack_mods(mods));
         }
-        self.send(HostMsg::MouseButton {
-            tab_id,
-            x,
-            y,
-            button: PointerBtn::from(button),
-            up,
-            clicks: clicks.clamp(1, 3),
-            mods: pack_mods(mods),
-        });
     }
 
     /// Forwards a wheel event to an embedded surface from an auxiliary window.
     pub fn embed_wheel(&mut self, tab_id: u64, x: f32, y: f32, dx: f32, dy: f32, mods: rune::Mods) {
-        if self.tab(tab_id).is_none() {
-            return;
+        if self.tab(tab_id).is_some() {
+            self.note_wheel_scroll(tab_id);
+            self.send_wheel(tab_id, x, y, dx, dy, pack_mods(mods));
         }
-        self.note_wheel_scroll(tab_id);
-        self.send(HostMsg::Wheel { tab_id, x, y, dx, dy, mods: pack_mods(mods) });
     }
 
     /// Focuses an embed tab inside the browser engine without overwriting `BrowserHost::focused_tab`
@@ -399,333 +712,32 @@ impl BrowserHost {
     /// Fans out `NativeSurface` frame wakes for `tab_id` to an auxiliary window waker in addition
     /// to this host's own window waker (or restores the parent-only waker when `None`).
     pub fn set_tab_aux_waker(&mut self, tab_id: u64, aux_waker: Option<rune::Waker>) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
-            return;
-        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else { return };
         match (self.waker.clone(), aux_waker) {
             (Some(parent), Some(aux)) => {
-                let combined: rune::Waker = std::sync::Arc::new(move || {
+                let combined: rune::Waker = Arc::new(move || {
                     parent();
                     aux();
                 });
-                crate::frame::wake_window(&tab.surface, &combined);
+                frame::wake_window(&tab.surface, &combined);
             }
-            (None, Some(aux)) => crate::frame::wake_window(&tab.surface, &aux),
-            (Some(parent), None) => crate::frame::wake_window(&tab.surface, &parent),
+            (None, Some(aux)) => frame::wake_window(&tab.surface, &aux),
+            (Some(parent), None) => frame::wake_window(&tab.surface, &parent),
             (None, None) => {}
         }
     }
 
     /// Forwards a keyboard event to an embedded surface from an auxiliary window and reports
     /// whether it was consumed or requires a host clipboard paste.
-    pub fn embed_key(&mut self, tab_id: u64, ev: &KeyEvent, down: bool) -> EmbedKeyOutcome {
+    pub fn embed_key(&mut self, tab_id: u64, ev: &KeyEvent, down: bool, tx: &Tx) -> EmbedKeyOutcome {
         if self.tab(tab_id).is_none() {
             return EmbedKeyOutcome::Ignored;
         }
-        match self.forward_key(tab_id, ev, down) {
-            crate::client::KeyForward::Ignored => EmbedKeyOutcome::Ignored,
-            crate::client::KeyForward::Forwarded | crate::client::KeyForward::StateChanged => {
-                EmbedKeyOutcome::Handled
-            }
-            crate::client::KeyForward::PasteHost => EmbedKeyOutcome::PasteHost,
+        match self.forward_key(tab_id, ev, down, tx) {
+            KeyForward::Ignored => EmbedKeyOutcome::Ignored,
+            KeyForward::Forwarded | KeyForward::StateChanged => EmbedKeyOutcome::Handled,
+            KeyForward::PasteHost => EmbedKeyOutcome::PasteHost,
         }
-    }
-
-    #[inline]
-    fn ime_host_key(&self) -> usize {
-        Arc::as_ptr(&self.shared) as usize
-    }
-
-    fn tab_alive_for_ime(&self, tab_id: u64) -> bool {
-        self.tabs.iter().any(|t| t.id == tab_id) || self.popup_tab_id() == Some(tab_id)
-    }
-
-    fn is_tab_replaced(&self, tid: u64) -> bool {
-        self.tab(tid).is_none() || (!self.visible_tabs.is_empty() && !self.visible_tabs.contains(&tid))
-    }
-
-    fn is_surface_ime_focused(&self, key: &str, tab_id: u64) -> bool {
-        if key == "browser-surface" && self.popup_focused() {
-            return false;
-        }
-        with_host_ime(self.ime_host_key(), |st| {
-            let Some((k, tid)) = st.and_then(|s| s.focused.as_ref()) else {
-                return false;
-            };
-            k == key
-                && (*tid == tab_id
-                    || (key == "browser-surface"
-                        && self.is_tab_replaced(*tid)
-                        && self.focused_tab == Some(tab_id)))
-        })
-    }
-
-    /// Returns the live tab ID whose surface `key` currently owns Rune keyboard focus.
-    pub fn focused_surface_tab_id(&self, key: &str) -> Option<u64> {
-        with_host_ime(self.ime_host_key(), |st| {
-            let (k, tid) = st?.focused.as_ref()?;
-            if k != key {
-                return None;
-            }
-            if !self.is_tab_replaced(*tid) {
-                Some(*tid)
-            } else if key == "browser-surface" {
-                self.focused_tab.filter(|&id| self.tab(id).is_some())
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Whether a surface other than `key` (for example a plugin `ui.embed`) currently owns
-    /// Rune keyboard focus on this host.
-    pub(crate) fn has_focused_other_surface(&self, key: &str) -> bool {
-        with_host_ime(self.ime_host_key(), |st| {
-            st.and_then(|s| s.focused.as_ref())
-                .is_some_and(|(k, tid)| k != key && !self.is_tab_replaced(*tid))
-        })
-    }
-
-    /// Snapshot of IME focus, click anchor, and live CEF caret rect for hashing inside plugin
-    /// surface version stamps so updates rebuild the cached `El::ime_cursor`.
-    pub fn surface_ime_stamp(&self, key: &str, tab_id: u64) -> SurfaceImeStamp {
-        let focused = self.is_surface_ime_focused(key, tab_id);
-        with_host_ime(self.ime_host_key(), |st| SurfaceImeStamp {
-            focused,
-            anchor: st.and_then(|s| s.anchors.get(&tab_id).copied()),
-            rect: st.and_then(|s| s.rects.get(&tab_id).copied()),
-        })
-    }
-
-    /// Version stamp for the open extension popup's IME focus, click anchor, and live caret rect.
-    pub fn popup_ime_stamp(&self) -> SurfaceImeStamp {
-        let focused = self.popup_focused();
-        let Some(tab_id) = self.popup_tab_id() else {
-            return SurfaceImeStamp { focused, anchor: None, rect: None };
-        };
-        with_host_ime(self.ime_host_key(), |st| SurfaceImeStamp {
-            focused,
-            anchor: st.and_then(|s| s.anchors.get(&tab_id).copied()),
-            rect: st.and_then(|s| s.rects.get(&tab_id).copied()),
-        })
-    }
-
-    /// Surface-local `(x, y, width, height)` in layout points for the open extension popup's
-    /// `El::ime_cursor` anchor (live CEF caret rect when available, else last pointer-down fallback).
-    pub fn popup_ime_rect(&self, view_zoom: f32) -> (f32, f32, f32, f32) {
-        let z = view_zoom.max(0.01);
-        let Some((tab_id, w_pt, h_pt)) = self.popup_layout_size() else {
-            return (0.0, 0.0, IME_CARET_W, IME_CARET_H);
-        };
-        self.surface_ime_rect(tab_id, (w_pt * z, h_pt * z), z)
-    }
-
-    fn set_surface_ime_focused(&mut self, key: &str, tab_id: u64, focused: bool) {
-        let host_key = self.ime_host_key();
-        let cancel_tab = with_host_ime_mut(host_key, |st| {
-            st.anchors.retain(|&id, _| self.tab_alive_for_ime(id));
-            st.rects.retain(|&id, _| self.tab_alive_for_ime(id));
-            st.composing.retain(|&id| self.tab_alive_for_ime(id));
-            if focused {
-                st.focused = Some((key.to_owned(), tab_id));
-                None
-            } else {
-                let mut cleared = None;
-                if let Some((k, tid)) = &st.focused
-                    && k == key
-                    && (*tid == tab_id || self.is_tab_replaced(*tid))
-                {
-                    cleared = Some(*tid);
-                    st.focused = None;
-                }
-                if st.composing.remove(&tab_id) {
-                    Some(tab_id)
-                } else {
-                    cleared.filter(|tid| st.composing.remove(tid))
-                }
-            }
-        });
-        if let Some(tid) = cancel_tab {
-            self.send(HostMsg::Ime { tab_id: tid, commit: None, preedit: Some(String::new()) });
-        }
-    }
-
-    pub(crate) fn set_surface_ime_anchor(&self, tab_id: u64, x: f32, y: f32) {
-        if !(x.is_finite() && y.is_finite()) {
-            return;
-        }
-        let pt = (x.round().max(0.0) as i32, y.round().max(0.0) as i32);
-        with_host_ime_mut(self.ime_host_key(), |st| {
-            st.anchors.retain(|&id, _| self.tab_alive_for_ime(id));
-            st.rects.retain(|&id, _| self.tab_alive_for_ime(id));
-            st.anchors.insert(tab_id, pt);
-            // Clear the previous field's engine rect so the fresh click anchors until CEF reports again.
-            st.rects.remove(&tab_id);
-        });
-    }
-
-    pub(crate) fn set_surface_ime_rect(
-        &self,
-        tab_id: u64,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-    ) -> bool {
-        if height == 0 || !self.tab_alive_for_ime(tab_id) {
-            return false;
-        }
-        let rect = (x.max(0), y.max(0), width, height);
-        with_host_ime_mut(self.ime_host_key(), |st| {
-            st.rects.retain(|&id, _| self.tab_alive_for_ime(id));
-            st.rects.insert(tab_id, rect) != Some(rect)
-        })
-    }
-
-    pub(crate) fn clear_tab_ime(&self, tab_id: u64) {
-        with_host_ime_mut(self.ime_host_key(), |st| {
-            st.anchors.remove(&tab_id);
-            st.rects.remove(&tab_id);
-            st.composing.remove(&tab_id);
-        });
-    }
-
-    pub(crate) fn clear_all_ime_rects(&self) {
-        with_host_ime_mut(self.ime_host_key(), |st| {
-            st.rects.clear();
-            st.composing.clear();
-        });
-    }
-
-    fn surface_ime_rect(
-        &self,
-        tab_id: u64,
-        viewport_pt: (f32, f32),
-        view_zoom: f32,
-    ) -> (f32, f32, f32, f32) {
-        let z = view_zoom.max(0.01);
-        let (surf_w, surf_h) = (viewport_pt.0 / z, viewport_pt.1 / z);
-        let live = with_host_ime(self.ime_host_key(), |st| {
-            st.and_then(|s| s.rects.get(&tab_id).copied())
-        });
-        if let Some((rx, ry, rw, rh)) = live {
-            let mut w = (rw as f32 / z).max(IME_CARET_W);
-            let mut h = (rh as f32 / z).max(1.0);
-            let mut x = (rx as f32 / z).max(0.0);
-            let mut y = (ry as f32 / z).max(0.0);
-            if surf_w > 0.0 && surf_h > 0.0 {
-                w = w.min(surf_w);
-                h = h.min(surf_h);
-                x = x.clamp(0.0, (surf_w - w).max(0.0));
-                y = y.clamp(0.0, (surf_h - h).max(0.0));
-            }
-            return (x, y, w, h);
-        }
-        let Some((ax, ay)) = with_host_ime(self.ime_host_key(), |st| {
-            st.and_then(|s| s.anchors.get(&tab_id).copied())
-        }) else {
-            return (0.0, 0.0, IME_CARET_W, IME_CARET_H);
-        };
-        let (ax, ay) = (ax as f32, (ay as f32 - IME_CARET_H * 0.5).max(0.0));
-        let (x, y) = if surf_w > 0.0 && surf_h > 0.0 {
-            (ax.clamp(0.0, (surf_w - IME_CARET_W).max(0.0)), ay.clamp(0.0, (surf_h - IME_CARET_H).max(0.0)))
-        } else {
-            (ax.max(0.0), ay)
-        };
-        (x, y, IME_CARET_W, IME_CARET_H)
-    }
-
-    fn dispatch_tab_ime(&mut self, tab_id: u64, ime: &rune::Ime) -> bool {
-        let host_key = self.ime_host_key();
-        match ime {
-            rune::Ime::Commit(s) => {
-                let was_composing = with_host_ime_mut(host_key, |st| st.composing.remove(&tab_id));
-                if s.is_empty() {
-                    if was_composing {
-                        self.send(HostMsg::Ime { tab_id, commit: None, preedit: Some(String::new()) });
-                        return true;
-                    }
-                    return false;
-                }
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    t.prompts.record_document_input();
-                }
-                self.send(HostMsg::Ime { tab_id, commit: Some(s.clone()), preedit: None });
-                true
-            }
-            rune::Ime::Preedit(s, ..) => {
-                if s.is_empty() {
-                    // Wayland's text-input protocol replies to cursor-area updates with an empty
-                    // preedit; skip idle no-op cancellations and avoid spurious frame commits.
-                    let was_composing = with_host_ime_mut(host_key, |st| st.composing.remove(&tab_id));
-                    if was_composing {
-                        self.send(HostMsg::Ime { tab_id, commit: None, preedit: Some(String::new()) });
-                        return true;
-                    }
-                    return false;
-                }
-                with_host_ime_mut(host_key, |st| {
-                    st.composing.insert(tab_id);
-                });
-                self.send(HostMsg::Ime { tab_id, commit: None, preedit: Some(s.clone()) });
-                true
-            }
-            rune::Ime::Disabled => {
-                if with_host_ime_mut(host_key, |st| st.composing.remove(&tab_id)) {
-                    self.send(HostMsg::Ime { tab_id, commit: None, preedit: Some(String::new()) });
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    fn ime_target(&self, tab_id: u64) -> Option<u64> {
-        if let Some(popup_id) = self.popup_tab_id().filter(|_| self.popup_focused()) {
-            Some(popup_id)
-        } else if self.tab(tab_id).is_some() {
-            Some(tab_id)
-        } else {
-            None
-        }
-    }
-
-    /// Whether forwarding `ime` to `tab_id` sends or clears composition state.
-    pub fn tab_ime_needs_dispatch(&self, tab_id: u64, ime: &rune::Ime) -> bool {
-        if !self.tab_alive_for_ime(tab_id) {
-            return false;
-        }
-        let composing = || {
-            with_host_ime(self.ime_host_key(), |st| {
-                st.is_some_and(|s| s.composing.contains(&tab_id))
-            })
-        };
-        match ime {
-            rune::Ime::Commit(s) | rune::Ime::Preedit(s, ..) => !s.is_empty() || composing(),
-            rune::Ime::Disabled => composing(),
-            _ => false,
-        }
-    }
-
-    /// Whether `send_tab_ime(tab_id, ime)` has work to forward (avoids bumping `Tracked` on no-ops).
-    pub fn send_tab_ime_needs_dispatch(&self, tab_id: u64, ime: &rune::Ime) -> bool {
-        self.ime_target(tab_id).is_some_and(|target| self.tab_ime_needs_dispatch(target, ime))
-    }
-
-    /// Forwards IME composition/commit to the open focused extension popup, or else to `tab_id`.
-    pub fn send_tab_ime(&mut self, tab_id: u64, ime: &rune::Ime) -> bool {
-        let Some(target) = self.ime_target(tab_id) else {
-            return false;
-        };
-        self.dispatch_tab_ime(target, ime)
-    }
-
-    /// Forwards IME composition/commit to an embedded surface.
-    pub fn embed_ime(&mut self, tab_id: u64, ime: &rune::Ime) -> bool {
-        if self.tab(tab_id).is_none() {
-            return false;
-        }
-        self.dispatch_tab_ime(tab_id, ime)
     }
 }
 

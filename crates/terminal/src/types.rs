@@ -17,6 +17,7 @@ pub enum CursorShape {
 }
 
 impl CursorShape {
+    #[cfg_attr(all(target_arch = "wasm32", not(terminal_wasm_guest)), allow(dead_code))]
     pub(crate) fn from_render_style(v: c_int) -> Self {
         match v {
             GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK => Self::Block,
@@ -29,14 +30,14 @@ impl CursorShape {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorSnapshot {
-    pub in_viewport: bool,
     pub col: u16,
     pub row: u16,
+    pub shape: CursorShape,
+    pub in_viewport: bool,
     pub wide_tail: bool,
     pub visible: bool,
     pub blinking: bool,
     pub password_input: bool,
-    pub shape: CursorShape,
 }
 
 impl Default for CursorSnapshot {
@@ -74,6 +75,7 @@ pub enum UnderlineKind {
 }
 
 impl UnderlineKind {
+    #[cfg_attr(all(target_arch = "wasm32", not(terminal_wasm_guest)), allow(dead_code))]
     pub(crate) fn from_ffi(v: c_int) -> Self {
         match v {
             GHOSTTY_SGR_UNDERLINE_SINGLE => Self::Single,
@@ -138,9 +140,12 @@ pub struct TerminalRow {
     pub id: u128,
     pub content_hash: u64,
     pub wrapped: bool,
-    pub cells: Vec<RenderedCell>,
-    pub bg_spans: Vec<BgSpan>,
-    pub text: String,
+    /// True iff `text.is_ascii()` and every cell in `cells` maps 1:1 to a single ASCII byte in
+    /// `text` (`text.len() == cells.len()`, width 1, no wide/spacer/multi-codepoint clusters).
+    pub ascii_1to1: bool,
+    pub cells: Box<[RenderedCell]>,
+    pub bg_spans: Box<[BgSpan]>,
+    pub text: Box<str>,
 }
 
 impl TerminalRow {
@@ -154,11 +159,6 @@ impl TerminalRow {
             .slice_range()
             .and_then(|(start, end)| self.text.get(start..end))
             .unwrap_or_default()
-    }
-
-    /// Resolves `cell`'s UTF-8 text using `scratch` when stored as an inline `char`.
-    pub fn cell_str<'a>(&'a self, cell: &RenderedCell, scratch: &'a mut [u8; 4]) -> &'a str {
-        cell.grapheme.as_str_in(&self.text, scratch)
     }
 
     /// Appends `cell`'s UTF-8 text (or `' '` when empty) directly to `out`.
@@ -180,9 +180,9 @@ impl TerminalRow {
     /// Approximate heap + struct bytes retained by this extracted row.
     pub fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(self.cells.capacity().saturating_mul(std::mem::size_of::<RenderedCell>()))
-            .saturating_add(self.bg_spans.capacity().saturating_mul(std::mem::size_of::<BgSpan>()))
-            .saturating_add(self.text.capacity())
+            .saturating_add(self.cells.len().saturating_mul(std::mem::size_of::<RenderedCell>()))
+            .saturating_add(self.bg_spans.len().saturating_mul(std::mem::size_of::<BgSpan>()))
+            .saturating_add(self.text.len())
     }
 }
 
@@ -199,6 +199,8 @@ pub struct TerminalSnapshot {
     pub selection_alpha: f32,
     pub alt_screen: bool,
     pub mouse_tracking: bool,
+    pub mouse_motion: bool,
+    pub mouse_sgr_pixels: bool,
     pub bracketed_paste: bool,
     pub focus_reporting: bool,
     pub kitty_keyboard_flags: u8,
@@ -212,6 +214,13 @@ pub struct TerminalSnapshot {
     /// Bytes written to the terminal so far: a view tells a write from a scroll or a selection
     /// by it.
     pub written: u64,
+}
+
+/// A command that finished: its exit code (when the shell said it) and its run time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandMark {
+    pub exit: Option<i32>,
+    pub ms: u32,
 }
 
 /// What finding shows: the matches in all, which one is selected (0 is the newest), and the
@@ -247,6 +256,8 @@ impl TerminalSnapshot {
             selection_alpha: theme.selection_alpha,
             alt_screen: false,
             mouse_tracking: false,
+            mouse_motion: false,
+            mouse_sgr_pixels: false,
             bracketed_paste: false,
             focus_reporting: false,
             kitty_keyboard_flags: 0,
@@ -261,14 +272,6 @@ impl TerminalSnapshot {
 
     pub fn line_text(&self, row: usize) -> &str {
         self.screen_rows.get(row).map_or("", |r| r.trimmed_text())
-    }
-
-    pub fn viewport_text(&self) -> String {
-        let mut lines: Vec<&str> = self.screen_rows.iter().map(|r| r.trimmed_text()).collect();
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
-        lines.join("\n")
     }
 
     /// Approximate heap bytes retained by this published snapshot and its extracted screen rows.
@@ -335,14 +338,14 @@ pub enum KeyAction {
 
 #[derive(Clone, Debug)]
 pub struct KeyInput {
+    pub text: Option<String>,
+    pub unshifted_codepoint: Option<u32>,
     pub key: GhosttyKey,
     pub action: KeyAction,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
     pub cmd: bool,
-    pub text: Option<String>,
-    pub unshifted_codepoint: Option<u32>,
 }
 
 impl KeyInput {
@@ -367,7 +370,7 @@ pub enum MouseKind {
     Move,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MouseBtn {
     None,
     Left,
@@ -381,10 +384,10 @@ pub enum MouseBtn {
 
 #[derive(Clone, Copy, Debug)]
 pub struct MouseInput {
-    pub kind: MouseKind,
-    pub button: MouseBtn,
     pub x_px: f32,
     pub y_px: f32,
+    pub kind: MouseKind,
+    pub button: MouseBtn,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
@@ -398,3 +401,15 @@ pub enum VtEvent {
     PwdChanged(String),
     RenderHold(bool),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<CursorSnapshot>() <= 12);
+    assert!(std::mem::size_of::<ScrollbarSnapshot>() <= 32);
+    assert!(std::mem::size_of::<BgSpan>() <= 10);
+    assert!(std::mem::size_of::<TerminalRow>() <= 80);
+    assert!(std::mem::size_of::<FindHit>() <= 8);
+    assert!(std::mem::size_of::<KeyInput>() <= 48);
+    assert!(std::mem::size_of::<MouseInput>() <= 16);
+    assert!(std::mem::size_of::<VtEvent>() <= 32);
+};

@@ -11,7 +11,8 @@
 
 use std::sync::Arc;
 
-use super::{Assistant, AssistantCold, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, NoticeKind, OptTimestamp, Outcome, PackedTokens, Part, Retry, StepError, Tokens, ToolPart, ToolPayload, ToolStatus, intern_agent, intern_model, intern_tool_name};
+use super::cold_chunks::{read_assistant_core, read_compaction, read_notice_core, write_assistant_core, write_compaction, write_notice_core};
+use super::{Attachment, Message, ModelRef, Outcome, ProseText, Tokens, ToolPayload, intern_model};
 use crate::mention::{MentionKind, UserMention};
 use crate::prompt::PathAttachment;
 use crate::quote::PromptComment;
@@ -38,7 +39,7 @@ const MAX_DECOMPRESSED_BYTES: usize = 8 << 20;
 const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 /// An inline file larger than this keeps its name and kind but not its bytes (the server's
 /// copy fills it in once it answers): a preview stays a few pages of the database.
-const INLINE_MAX: usize = 4 * 1024;
+pub(super) const INLINE_MAX: usize = 4 * 1024;
 
 fn varint_len(mut v: usize) -> usize {
     let mut n = 1;
@@ -53,32 +54,33 @@ fn is_supported_codec(codec: u8) -> bool {
     { matches!(codec, CODEC_RAW | CODEC_DEFLATE) }
 }
 
-fn try_compress(body: &[u8]) -> Option<(u8, Vec<u8>)> {
-    if body.len() < COMPRESS_MIN_BYTES || body.len() > MAX_DECOMPRESSED_BYTES { return None; }
+pub(super) fn compress_smaller(body: &[u8]) -> Option<(u8, Vec<u8>)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let c = zstd::bulk::compress(body, 1).ok()?;
+        let c = super::tool::ColdStr::compress_zstd_tls(body)?;
         (c.len() < body.len()).then_some((CODEC_ZSTD, c))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        use std::io::Write as _;
-        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-        enc.write_all(body).ok()?;
-        let c = enc.finish().ok()?;
+        let c = rune_deflate::compress_raw(body, 1);
         (c.len() < body.len()).then_some((CODEC_DEFLATE, c))
     }
 }
 
+fn try_compress(body: &[u8]) -> Option<(u8, Vec<u8>)> {
+    if !(COMPRESS_MIN_BYTES..=MAX_DECOMPRESSED_BYTES).contains(&body.len()) { return None; }
+    compress_smaller(body)
+}
+
 fn decompress_body(codec: u8, src: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    use std::io::Read as _;
     if src.is_empty() { return None; }
     let cap = src.len().saturating_mul(4).min(max_bytes).min(64 * 1024);
     let mut out = Vec::with_capacity(cap);
-    let limit = (max_bytes as u64).saturating_add(1);
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use std::io::Read as _;
         if codec != CODEC_ZSTD { return None; }
+        let limit = (max_bytes as u64).saturating_add(1);
         let mut dec = zstd::stream::read::Decoder::with_buffer(src).ok()?.single_frame();
         dec.window_log_max(ZSTD_WINDOW_LOG_MAX).ok()?;
         dec.by_ref().take(limit).read_to_end(&mut out).ok()?;
@@ -87,9 +89,8 @@ fn decompress_body(codec: u8, src: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     #[cfg(target_arch = "wasm32")]
     {
         if codec != CODEC_DEFLATE { return None; }
-        let mut dec = flate2::bufread::DeflateDecoder::new(src);
-        dec.by_ref().take(limit).read_to_end(&mut out).ok()?;
-        (out.len() <= max_bytes && dec.into_inner().is_empty()).then_some(out)
+        let consumed = rune_deflate::decompress_raw_into(src, &mut out, max_bytes).ok()?;
+        (consumed == src.len()).then_some(out)
     }
 }
 
@@ -99,12 +100,70 @@ fn pack_body(count: usize, body: &[u8]) -> Vec<u8> {
         Some((tag, c)) => (*tag, c.as_slice()),
         None => (CODEC_RAW, body),
     };
-    let mut w = W(Vec::with_capacity(HEADER_FIXED + varint_len(count) + slice.len()));
-    w.0.push(VERSION);
+    let mut w = W::with_capacity(HEADER_FIXED + varint_len(count) + slice.len());
+    w.push(VERSION);
     w.n(count);
-    w.0.push(codec);
-    w.0.extend_from_slice(slice);
-    w.0
+    w.push(codec);
+    w.extend_slice(slice);
+    w.into_inner()
+}
+
+/// Uncompressed wire-format preview (`[VERSION, count_varint, CODEC_RAW, body...]`) serialized
+/// directly from borrowed `&[Message]` slices without deep-cloning message trees, ready for
+/// off-UI compression (`zstd -1` native, fast deflate on `wasm32`) via [`RawEncoded::finish`].
+#[must_use]
+pub struct RawEncoded {
+    raw: Vec<u8>,
+    header_len: usize,
+    count: usize,
+}
+
+impl RawEncoded {
+    /// Number of messages serialized into this payload.
+    pub fn count(&self) -> usize { self.count }
+
+    /// Compresses the serialized body (when `>= 512 B` and strictly smaller) and returns the final
+    /// versioned wire bytes, bit-for-bit identical to [`encode_suffix_within`] /
+    /// [`encode_prefix_within`].
+    pub fn finish(self) -> Vec<u8> { finish_packed(self.raw, self.header_len) }
+
+    /// Returns the uncompressed versioned wire payload (`[VERSION, count_varint, CODEC_RAW, body...]`)
+    /// without running compression, remaining 100% backwards-compatible with [`decode`] and [`count`].
+    pub fn into_raw(self) -> Vec<u8> { self.raw }
+
+    /// Finalizes into valid `v7` wire bytes bounded by `max_bytes`:
+    /// - When `self.raw.len() <= max_bytes`, returns `CODEC_RAW` directly with zero compression cost.
+    /// - When a single oversized final message exceeds `max_bytes`, attempts compression so
+    ///   compressible giant messages stay within budget; if the compressed payload still exceeds
+    ///   `max_bytes`, returns a valid empty `v7` payload (`[VERSION, 0, CODEC_RAW]`) so persisted
+    ///   previews/copies never grow unbounded.
+    pub fn finish_raw_or_compress_within(self, max_bytes: usize) -> Vec<u8> {
+        if self.raw.len() <= max_bytes {
+            return self.raw;
+        }
+        let packed = finish_packed(self.raw, self.header_len);
+        if packed.len() <= max_bytes {
+            packed
+        } else {
+            vec![VERSION, 0, CODEC_RAW]
+        }
+    }
+}
+
+fn write_raw_header(dst: &mut [u8], mut count: usize) {
+    dst[0] = VERSION;
+    let mut i = 1;
+    loop {
+        let byte = (count & 0x7f) as u8;
+        count >>= 7;
+        if count == 0 {
+            dst[i] = byte;
+            dst[i + 1] = CODEC_RAW;
+            return;
+        }
+        dst[i] = byte | 0x80;
+        i += 1;
+    }
 }
 
 fn finish_packed(raw: Vec<u8>, header_len: usize) -> Vec<u8> {
@@ -119,65 +178,107 @@ fn finish_packed(raw: Vec<u8>, header_len: usize) -> Vec<u8> {
 /// Encodes `messages`, oldest first.
 pub fn encode(messages: &[Message]) -> Vec<u8> {
     if messages.is_empty() { return vec![VERSION, 0, CODEC_RAW]; }
-    let mut body = W(Vec::with_capacity(4096));
+    let mut body = W::with_capacity(4096);
     for m in messages { message(&mut body, m); }
-    pack_body(messages.len(), &body.0)
+    pack_body(messages.len(), &body.into_inner())
+}
+
+/// Serializes the longest suffix of `messages` whose uncompressed length fits in `max_bytes`
+/// into an uncompressed [`RawEncoded`] buffer (always keeping at least the last message when
+/// `messages` is non-empty, skipping `> 4 KiB` inline blobs immediately). Call
+/// [`RawEncoded::finish`] to compress.
+pub fn encode_suffix_raw_within(messages: &[Message], max_bytes: usize) -> RawEncoded {
+    if messages.is_empty() {
+        return RawEncoded { raw: vec![VERSION, 0, CODEC_RAW], header_len: HEADER_FIXED + 1, count: 0 };
+    }
+    let max_header = HEADER_FIXED + varint_len(messages.len());
+    let mut buf = Vec::with_capacity(4096.min(max_bytes).max(max_header));
+    buf.resize(max_header, 0);
+    let mut scratch = W::from_vec(buf);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for m in messages.iter().rev() {
+        let next_count = ranges.len() + 1;
+        let body_len = scratch.len() - max_header;
+        if !ranges.is_empty() && HEADER_FIXED.saturating_add(varint_len(next_count)).saturating_add(body_len) >= max_bytes {
+            break;
+        }
+        let start = scratch.len();
+        message(&mut scratch, m);
+        let end = scratch.len();
+        if !ranges.is_empty() && HEADER_FIXED.saturating_add(varint_len(next_count)).saturating_add(end - max_header) > max_bytes {
+            scratch.truncate(start);
+            break;
+        }
+        ranges.push((start, end));
+    }
+    let mut scratch = scratch.into_inner();
+    let count = ranges.len();
+    let header_len = HEADER_FIXED + varint_len(count);
+    let body_len = scratch.len() - max_header;
+    if count == 1 {
+        if header_len < max_header {
+            scratch.copy_within(max_header.., header_len);
+            scratch.truncate(header_len + body_len);
+        }
+        write_raw_header(&mut scratch[..header_len], 1);
+        return RawEncoded { raw: scratch, header_len, count: 1 };
+    }
+    let mut w = W::with_capacity(header_len + body_len);
+    w.push(VERSION);
+    w.n(count);
+    w.push(CODEC_RAW);
+    for &(start, end) in ranges.iter().rev() { w.extend_slice(&scratch[start..end]); }
+    RawEncoded { raw: w.into_inner(), header_len, count }
 }
 
 /// Encodes the longest suffix of `messages` whose uncompressed serialized length fits in
 /// `max_bytes` (then compresses the body when `>= 512 B` and strictly smaller), always keeping
 /// at least the last message when `messages` is non-empty (O(max_bytes) instead of O(N²)).
 pub fn encode_suffix_within(messages: &[Message], max_bytes: usize) -> Vec<u8> {
-    if messages.is_empty() { return encode(&[]); }
-    let mut scratch = W(Vec::with_capacity(4096.min(max_bytes)));
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for m in messages.iter().rev() {
-        let next_count = ranges.len() + 1;
-        let body_len = scratch.0.len();
-        if !ranges.is_empty() && HEADER_FIXED.saturating_add(varint_len(next_count)).saturating_add(body_len) >= max_bytes {
-            break;
-        }
-        let start = body_len;
-        message(&mut scratch, m);
-        let end = scratch.0.len();
-        if !ranges.is_empty() && HEADER_FIXED.saturating_add(varint_len(next_count)).saturating_add(end) > max_bytes {
-            scratch.0.truncate(start);
-            break;
-        }
-        ranges.push((start, end));
+    encode_suffix_raw_within(messages, max_bytes).finish()
+}
+
+/// Serializes at least `min_count` messages from the start of `messages`, then appends further
+/// messages while the uncompressed total stays within `grow_limit`, into a single uncompressed
+/// [`RawEncoded`] buffer. Returns `None` if the uncompressed result exceeds `hard_limit`.
+pub fn encode_prefix_raw_within(messages: &[Message], min_count: usize, grow_limit: usize, hard_limit: usize) -> Option<RawEncoded> {
+    let min_count = min_count.min(messages.len());
+    let max_header = HEADER_FIXED + varint_len(messages.len());
+    let mut buf = Vec::with_capacity(4096.min(hard_limit).max(max_header));
+    buf.resize(max_header, 0);
+    let mut w = W::from_vec(buf);
+    for m in &messages[..min_count] {
+        message(&mut w, m);
+        if HEADER_FIXED.saturating_add(varint_len(min_count)).saturating_add(w.len() - max_header) > hard_limit { return None; }
     }
-    let header_len = HEADER_FIXED + varint_len(ranges.len());
-    let mut w = W(Vec::with_capacity(header_len + scratch.0.len()));
-    w.0.push(VERSION);
-    w.n(ranges.len());
-    w.0.push(CODEC_RAW);
-    for &(start, end) in ranges.iter().rev() { w.0.extend_from_slice(&scratch.0[start..end]); }
-    finish_packed(w.0, header_len)
+    let mut count = min_count;
+    for m in &messages[min_count..] {
+        if HEADER_FIXED.saturating_add(varint_len(count + 1)).saturating_add(w.len() - max_header) >= grow_limit { break; }
+        let prev = w.len();
+        message(&mut w, m);
+        if HEADER_FIXED.saturating_add(varint_len(count + 1)).saturating_add(w.len() - max_header) > grow_limit {
+            w.truncate(prev);
+            break;
+        }
+        count += 1;
+    }
+    let mut raw = w.into_inner();
+    let body_len = raw.len() - max_header;
+    let header_len = HEADER_FIXED + varint_len(count);
+    if header_len.saturating_add(body_len) > hard_limit { return None; }
+    if header_len < max_header {
+        raw.copy_within(max_header.., header_len);
+        raw.truncate(header_len + body_len);
+    }
+    write_raw_header(&mut raw[..header_len], count);
+    Some(RawEncoded { raw, header_len, count })
 }
 
 /// Encodes at least `min_count` messages from the start of `messages`, then appends further
 /// messages while the uncompressed total stays within `grow_limit` (then compresses when `>= 512 B`
 /// and strictly smaller). Returns `None` if the uncompressed result exceeds `hard_limit`.
 pub fn encode_prefix_within(messages: &[Message], min_count: usize, grow_limit: usize, hard_limit: usize) -> Option<Vec<u8>> {
-    let min_count = min_count.min(messages.len());
-    let mut body = W(Vec::with_capacity(4096.min(hard_limit)));
-    for m in &messages[..min_count] {
-        message(&mut body, m);
-        if HEADER_FIXED.saturating_add(varint_len(min_count)).saturating_add(body.0.len()) > hard_limit { return None; }
-    }
-    let mut count = min_count;
-    for m in &messages[min_count..] {
-        if HEADER_FIXED.saturating_add(varint_len(count + 1)).saturating_add(body.0.len()) >= grow_limit { break; }
-        let prev = body.0.len();
-        message(&mut body, m);
-        if HEADER_FIXED.saturating_add(varint_len(count + 1)).saturating_add(body.0.len()) > grow_limit {
-            body.0.truncate(prev);
-            break;
-        }
-        count += 1;
-    }
-    if HEADER_FIXED.saturating_add(varint_len(count)).saturating_add(body.0.len()) > hard_limit { return None; }
-    Some(pack_body(count, &body.0))
+    encode_prefix_raw_within(messages, min_count, grow_limit, hard_limit).map(RawEncoded::finish)
 }
 
 /// Decodes what [`encode`] wrote, putting each user message's files, path cards, comments,
@@ -185,7 +286,8 @@ pub fn encode_prefix_within(messages: &[Message], min_count: usize, grow_limit: 
 pub fn decode(bytes: &[u8]) -> Option<Vec<Message>> { read(bytes, Extras::Restore) }
 
 /// Reads message bodies for an offline index. Unlike restoring a timeline, this never
-/// populates global attachment, path or comment stores for sessions nobody opened.
+/// populates global attachment, path or comment stores for sessions nobody opened and skips
+/// compressing settled tool/reasoning fields that the caller immediately discards.
 pub fn decode_for_search(bytes: &[u8]) -> Option<Vec<Message>> { read(bytes, Extras::Skip) }
 
 fn supported(version: u8) -> bool { (MIN_VERSION..=VERSION).contains(&version) }
@@ -227,29 +329,137 @@ fn read_messages(r: &mut R<'_>, n: usize, version: u8, extras: Extras) -> Option
     r.is_eof().then_some(out)
 }
 
-pub(super) struct W(Vec<u8>);
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Stack-allocated streaming 64-bit word-chunked FNV-1a hasher and byte counter (`0 B` heap
+/// allocation) producing the exact bit-for-bit hash of the contiguous wire byte stream.
+struct ChunkHasher {
+    hash: u64,
+    len: usize,
+    tail: [u8; 8],
+    tail_len: usize,
+}
+
+impl ChunkHasher {
+    const fn new() -> Self {
+        Self { hash: FNV_OFFSET, len: 0, tail: [0; 8], tail_len: 0 }
+    }
+
+    #[inline]
+    fn write_byte(&mut self, b: u8) {
+        self.len += 1;
+        self.tail[self.tail_len] = b;
+        self.tail_len += 1;
+        if self.tail_len == 8 {
+            let w = u64::from_le_bytes(self.tail);
+            self.hash = (self.hash ^ w).wrapping_mul(FNV_PRIME);
+            self.tail_len = 0;
+        }
+    }
+
+    #[inline]
+    fn write_slice(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() { return; }
+        self.len += bytes.len();
+        if self.tail_len > 0 {
+            let need = 8 - self.tail_len;
+            if bytes.len() < need {
+                self.tail[self.tail_len..self.tail_len + bytes.len()].copy_from_slice(bytes);
+                self.tail_len += bytes.len();
+                return;
+            }
+            self.tail[self.tail_len..8].copy_from_slice(&bytes[..need]);
+            let w = u64::from_le_bytes(self.tail);
+            self.hash = (self.hash ^ w).wrapping_mul(FNV_PRIME);
+            self.tail_len = 0;
+            bytes = &bytes[need..];
+        }
+        let chunks = bytes.chunks_exact(8);
+        let rem = chunks.remainder();
+        for c in chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.hash = (self.hash ^ w).wrapping_mul(FNV_PRIME);
+        }
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> (usize, u64) {
+        let mut h = self.hash;
+        for &b in &self.tail[..self.tail_len] {
+            h = (h ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+        }
+        (self.len, h ^ (self.len as u64).rotate_left(17))
+    }
+}
+
+/// Fast 64-bit word-chunked FNV-1a over contiguous encoded chunk bytes (identical to [`W::hasher`]).
+#[inline]
+pub(super) fn hash_raw_bytes(bytes: &[u8]) -> u64 {
+    let mut h = ChunkHasher::new();
+    h.write_slice(bytes);
+    h.finish().1
+}
+
+enum WireSink {
+    Buf(Vec<u8>),
+    Hash(ChunkHasher),
+}
+
+pub(super) struct W(WireSink);
 
 impl W {
-    pub(super) fn with_capacity(cap: usize) -> Self { Self(Vec::with_capacity(cap)) }
-    pub(super) fn into_inner(self) -> Vec<u8> { self.0 }
-    pub(super) fn len(&self) -> usize { self.0.len() }
-    pub(super) fn truncate(&mut self, len: usize) { self.0.truncate(len); }
-    pub(super) fn push(&mut self, b: u8) { self.0.push(b); }
+    fn from_vec(v: Vec<u8>) -> Self { Self(WireSink::Buf(v)) }
+    pub(super) fn with_capacity(cap: usize) -> Self { Self(WireSink::Buf(Vec::with_capacity(cap))) }
+    pub(super) fn hasher() -> Self { Self(WireSink::Hash(ChunkHasher::new())) }
+    pub(super) fn into_inner(self) -> Vec<u8> {
+        match self.0 { WireSink::Buf(v) => v, WireSink::Hash(_) => Vec::new() }
+    }
+    pub(super) fn finish_hash(self) -> (usize, u64) {
+        match self.0 {
+            WireSink::Hash(h) => h.finish(),
+            WireSink::Buf(v) => (v.len(), hash_raw_bytes(&v)),
+        }
+    }
+    pub(super) fn len(&self) -> usize {
+        match &self.0 { WireSink::Buf(v) => v.len(), WireSink::Hash(h) => h.len }
+    }
+    pub(super) fn truncate(&mut self, len: usize) {
+        if let WireSink::Buf(v) = &mut self.0 { v.truncate(len); }
+    }
+    #[inline]
+    pub(super) fn push(&mut self, b: u8) {
+        match &mut self.0 {
+            WireSink::Buf(v) => v.push(b),
+            WireSink::Hash(h) => h.write_byte(b),
+        }
+    }
+    #[inline]
+    fn extend_slice(&mut self, bytes: &[u8]) {
+        match &mut self.0 {
+            WireSink::Buf(v) => v.extend_from_slice(bytes),
+            WireSink::Hash(h) => h.write_slice(bytes),
+        }
+    }
 
     pub(super) fn u64(&mut self, mut v: u64) {
         loop {
             let byte = (v & 0x7f) as u8;
             v >>= 7;
-            if v == 0 { self.0.push(byte); return; }
-            self.0.push(byte | 0x80);
+            if v == 0 { self.push(byte); return; }
+            self.push(byte | 0x80);
         }
     }
     pub(super) fn n(&mut self, v: usize) { self.u64(v as u64); }
     pub(super) fn i(&mut self, v: i64) { self.u64(((v << 1) ^ (v >> 63)) as u64); }
-    pub(super) fn b(&mut self, v: bool) { self.0.push(u8::from(v)); }
-    pub(super) fn f(&mut self, v: f64) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    pub(super) fn b(&mut self, v: bool) { self.push(u8::from(v)); }
+    pub(super) fn f(&mut self, v: f64) { self.extend_slice(&v.to_le_bytes()); }
     pub(super) fn s(&mut self, v: &str) { self.bytes(v.as_bytes()); }
-    pub(super) fn bytes(&mut self, v: &[u8]) { self.n(v.len()); self.0.extend_from_slice(v); }
+    pub(super) fn bytes(&mut self, v: &[u8]) { self.n(v.len()); self.extend_slice(v); }
     pub(super) fn os(&mut self, v: Option<&str>) { self.b(v.is_some()); if let Some(v) = v { self.s(v); } }
     pub(super) fn oi(&mut self, v: Option<i64>) { self.b(v.is_some()); if let Some(v) = v { self.i(v); } }
 }
@@ -293,80 +503,37 @@ impl<'a> R<'a> {
 
 fn message(w: &mut W, m: &Message) {
     match m {
-        Message::User { id, text } => {
-            w.0.push(0);
-            w.s(id);
-            w.s(text);
-            user_extras(w, id);
-        }
-        Message::Assistant(a) => {
-            w.0.push(1);
-            assistant(w, a);
-        }
-        Message::Note { id, text, failed, step } => {
-            w.0.push(2);
-            w.s(id);
-            w.s(text);
-            w.b(*failed);
-            assistant(w, step);
-        }
-        Message::Compaction(c) => {
-            w.0.push(3);
-            w.s(&c.id);
-            w.0.push(match c.status {
-                CompactionStatus::Running => 0,
-                CompactionStatus::Completed => 1,
-                CompactionStatus::Failed => 2,
-            });
-            w.b(c.manual);
-            w.s(&c.summary);
-            tokens(w, c.tokens.as_ref());
-            w.b(c.native);
-            w.b(c.error.is_some());
-            if let Some((kind, message)) = &c.error {
-                w.s(kind);
-                w.s(message);
-            }
-            w.i(c.created);
-        }
-        Message::Notice(n) => {
-            w.0.push(4);
-            notice(w, n);
-        }
+        Message::User { id, text } => { w.push(0); w.s(id); w.s(&text.as_cow()); user_extras(w, id); }
+        Message::Assistant(a) => { w.push(1); write_assistant_core(w, a, false); }
+        Message::Note { id, text, failed, step } => { w.push(2); w.s(id); w.s(text); w.b(*failed); write_assistant_core(w, step, false); }
+        Message::Compaction(c) => { w.push(3); write_compaction(w, c); }
+        Message::Notice(n) => { w.push(4); write_notice_core(w, n, false); }
     }
 }
 
 fn read_message(r: &mut R<'_>, version: u8, extras: Extras) -> Option<Message> {
     Some(match r.u8()? {
         0 => {
-            let (id, text) = (r.s()?, r.s()?);
+            let id = r.s()?;
+            let raw = r.str_slice()?;
+            let text = match extras {
+                Extras::Restore => ProseText::settled(raw),
+                Extras::Skip => ProseText::live(raw.to_owned()),
+            };
             match extras { Extras::Restore => read_user_extras(r, &id)?, Extras::Skip => skip_extras(r)? }
             Message::User { id, text }
         }
-        1 => Message::Assistant(read_assistant(r, version)?),
-        2 => Message::Note { id: r.s()?, text: r.s()?, failed: r.b()?, step: Box::new(read_assistant(r, version)?) },
-        3 => Message::Compaction(Compaction {
-            id: r.s()?,
-            status: match r.u8()? {
-                0 => CompactionStatus::Running,
-                1 => CompactionStatus::Completed,
-                _ => CompactionStatus::Failed,
-            },
-            manual: r.b()?,
-            summary: r.s()?,
-            tokens: read_tokens(r)?,
-            native: r.b()?,
-            error: if r.b()? { Some((r.s()?, r.s()?)) } else { None },
-            created: r.i()?,
-        }),
-        4 => Message::Notice(read_notice(r)?),
+        1 => Message::Assistant(read_assistant_core(r, Some(version), matches!(extras, Extras::Restore))?),
+        2 => Message::Note { id: r.s()?, text: r.s()?, failed: r.b()?, step: Box::new(read_assistant_core(r, Some(version), matches!(extras, Extras::Restore))?) },
+        3 => Message::Compaction(read_compaction(r, false)?),
+        4 => Message::Notice(read_notice_core(r, false)?),
         _ => return None,
     })
 }
 
 /// What a user message keeps beside its text, from the stores the timeline reads.
 fn user_extras(w: &mut W, id: &str) {
-    files(w, &super::user_files(id));
+    write_files(w, &super::user_files(id), Some(INLINE_MAX));
     let paths = crate::mention::user_path_attachments(id);
     w.n(paths.len());
     for p in paths.iter() {
@@ -381,7 +548,7 @@ fn user_extras(w: &mut W, id: &str) {
     for m in mentions.iter() {
         w.n(m.range.start);
         w.n(m.range.end);
-        w.0.push(match m.kind {
+        w.push(match m.kind {
             MentionKind::Agent => 0,
             MentionKind::Skill => 1,
             MentionKind::File => 2,
@@ -440,183 +607,57 @@ fn read_user_extras(r: &mut R<'_>, id: &str) -> Option<()> {
     Some(())
 }
 
-fn files(w: &mut W, files: &[Attachment]) {
+pub(super) fn write_files(w: &mut W, files: &[Attachment], cap: Option<usize>) {
     w.n(files.len());
-    for f in files {
-        w.s(&f.mime);
-        w.s(&f.name);
-        w.bytes(if f.bytes.len() <= INLINE_MAX { &f.bytes } else { &[] });
-        w.os(f.media.as_deref());
+    for Attachment { mime, name, bytes, media } in files {
+        w.s(mime);
+        w.s(name);
+        w.bytes(if cap.is_none_or(|max| bytes.len() <= max) { bytes } else { &[] });
+        w.os(media.as_deref());
     }
 }
 
-fn read_files(r: &mut R<'_>) -> Option<Vec<Attachment>> {
+pub(super) fn read_files(r: &mut R<'_>) -> Option<Vec<Attachment>> {
     (0..r.n()?).map(|_| Some(Attachment { mime: r.s()?, name: r.s()?, bytes: Arc::from(r.raw()?), media: r.os()? })).collect()
 }
 
-fn tokens(w: &mut W, t: Option<&Tokens>) {
+pub(super) fn write_tokens(w: &mut W, t: Option<&Tokens>) {
     w.b(t.is_some());
-    if let Some(t) = t {
-        for v in [t.input, t.output, t.cache_read, t.cache_write, t.reasoning] {
-            w.u64(v);
-        }
+    if let Some(&Tokens { input, output, cache_read, cache_write, reasoning }) = t {
+        for v in [input, output, cache_read, cache_write, reasoning] { w.u64(v); }
     }
 }
 
-fn read_tokens(r: &mut R<'_>) -> Option<Option<Tokens>> {
-    if !r.b()? {
-        return Some(None);
-    }
+pub(super) fn read_tokens(r: &mut R<'_>) -> Option<Option<Tokens>> {
+    if !r.b()? { return Some(None); }
     Some(Some(Tokens { input: r.u64()?, output: r.u64()?, cache_read: r.u64()?, cache_write: r.u64()?, reasoning: r.u64()? }))
 }
 
-fn model(w: &mut W, m: Option<&ModelRef>) {
+pub(super) fn write_model(w: &mut W, m: Option<&ModelRef>) {
     w.b(m.is_some());
-    if let Some(m) = m {
-        w.s(&m.id);
-        w.s(&m.provider);
-        w.s(&m.variant);
-    }
+    if let Some(ModelRef { id, provider, variant }) = m { w.s(id); w.s(provider); w.s(variant); }
 }
 
-fn read_model(r: &mut R<'_>) -> Option<Option<Arc<ModelRef>>> {
-    if !r.b()? {
-        return Some(None);
-    }
+pub(super) fn read_model(r: &mut R<'_>) -> Option<Option<Arc<ModelRef>>> {
+    if !r.b()? { return Some(None); }
     Some(Some(intern_model(ModelRef { id: r.s()?, provider: r.s()?, variant: r.s()? })))
 }
 
-fn assistant(w: &mut W, a: &Assistant) {
-    w.s(&a.id);
-    w.oi(a.completed.get());
-    w.n(a.parts.len());
-    for p in &a.parts {
-        part(w, p);
-    }
-    w.f(a.cost);
-    let full_tokens = a.tokens();
-    tokens(w, full_tokens.as_ref());
-    w.os(a.error());
-    w.b(a.failure().is_some());
-    if let Some(e) = a.failure() {
-        w.s(&e.kind);
-        w.s(&e.message);
-        w.oi(e.status.map(i64::from));
-        w.oi(e.retry_after_ms);
-        w.os(e.body.as_deref());
-    }
-    w.b(a.retry().is_some());
-    if let Some(t) = a.retry() {
-        w.n(t.attempt as usize);
-        w.i(t.at);
-        w.s(&t.message);
-    }
-    w.i(a.created);
-    w.oi(a.first_token.get());
-    w.oi(a.streamed.get());
-    model(w, a.model.as_deref());
-    w.os(a.agent.as_deref());
-    let changed = a.changed();
-    w.n(changed.len());
-    for c in changed {
-        w.s(c);
-    }
+pub(super) fn outcome_byte(o: Outcome) -> u8 {
+    match o { Outcome::Completed => 0, Outcome::Error => 1, Outcome::Cancelled => 2 }
 }
 
-fn read_assistant(r: &mut R<'_>, version: u8) -> Option<Assistant> {
-    let id = r.s()?;
-    let completed = OptTimestamp::from_option(r.oi()?);
-    let parts = (0..r.n()?).map(|_| read_part(r, version)).collect::<Option<Vec<_>>>()?;
-    let cost = r.f()?;
-    let raw_tokens = read_tokens(r)?;
-    if version == 3 {
-        r.oi()?;
-    }
-    let error = r.os()?;
-    let failure = if r.b()? {
-        Some(StepError { kind: r.s()?, message: r.s()?, status: r.oi()?.and_then(|s| u16::try_from(s).ok()), retry_after_ms: r.oi()?, body: r.os()? })
-    } else {
-        None
-    };
-    let retry = if r.b()? { Some(Retry { attempt: u32::try_from(r.n()?).ok()?, at: r.i()?, message: r.s()? }) } else { None };
-    let (created, first_token, streamed, model, agent) = (
-        r.i()?,
-        OptTimestamp::from_option(r.oi()?),
-        OptTimestamp::from_option(r.oi()?),
-        read_model(r)?,
-        r.os()?.map(|s| intern_agent(&s)),
-    );
-    let changed = (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()?;
-    let mut cold = AssistantCold { text_phases: Vec::new(), error, failure, retry, changed, tokens_overflow: None };
-    let tokens = PackedTokens::pack_with_cold(raw_tokens, &mut cold);
-    Some(Assistant { id, completed, parts: parts.into(), cost, tokens, created, first_token, streamed, model, agent, cold: Assistant::box_cold(cold) })
-}
-
-fn part(w: &mut W, p: &Part) {
-    match p {
-        Part::Text { text } => {
-            w.0.push(0);
-            w.s(text);
-        }
-        Part::Reasoning { text, started, completed } => {
-            w.0.push(1);
-            w.s(text);
-            w.i(*started);
-            w.oi(completed.get());
-        }
-        Part::Tool(tool) => {
-            w.0.push(2);
-            w.s(&tool.id);
-            w.s(&tool.name);
-            w.0.push(match tool.status {
-                ToolStatus::Pending => 0,
-                ToolStatus::Running => 1,
-                ToolStatus::Completed => 2,
-                ToolStatus::Error => 3,
-            });
-            // Retain derived title in v7 wire format so older preview readers decode cleanly.
-            w.s(&tool.title());
-            files(w, tool.files());
-            tool.payload.write_preview(w);
-        }
-    }
-}
-
-fn read_part(r: &mut R<'_>, version: u8) -> Option<Part> {
+pub(super) fn read_outcome(r: &mut R<'_>, strict: bool) -> Option<Outcome> {
     Some(match r.u8()? {
-        0 => Part::Text { text: r.s()? },
-        1 => Part::Reasoning { text: r.s()?, started: r.i()?, completed: OptTimestamp::from_option(r.oi()?) },
-        2 => {
-            let id: Box<str> = r.str_slice()?.into();
-            let name = intern_tool_name(r.str_slice()?);
-            let status = match r.u8()? {
-                0 => ToolStatus::Pending,
-                1 => ToolStatus::Running,
-                2 => ToolStatus::Completed,
-                _ => ToolStatus::Error,
-            };
-            let _title = r.str_slice()?;
-            if version < 6 {
-                let (files, payload) = read_legacy_tool_payload(r, &name)?;
-                let files = (!files.is_empty()).then(|| files.into_boxed_slice());
-                return Some(Part::Tool(Box::new(ToolPart { id, name, payload, files, status })));
-            }
-            let files = read_files(r)?;
-            let in_raw = r.str_slice()?;
-            let meta_raw = r.str_slice()?;
-            let content_out = r.os()?.map(String::into_boxed_str);
-            let meta_out = r.os()?.map(String::into_boxed_str);
-            let err = r.os()?.map(String::into_boxed_str);
-            let ran = r.oi()?;
-            let payload = ToolPayload::from_preview(&name, in_raw, meta_raw, content_out, meta_out, err, ran);
-            let files = (!files.is_empty()).then(|| files.into_boxed_slice());
-            Part::Tool(Box::new(ToolPart { id, name, payload, files, status }))
-        }
+        0 => Outcome::Completed,
+        1 => Outcome::Error,
+        2 => Outcome::Cancelled,
+        _ if !strict => Outcome::Cancelled,
         _ => return None,
     })
 }
 
-fn read_legacy_tool_payload(r: &mut R<'_>, name: &str) -> Option<(Vec<Attachment>, ToolPayload)> {
+pub(super) fn read_legacy_tool_payload(r: &mut R<'_>, name: &str) -> Option<(Vec<Attachment>, ToolPayload)> {
     let mut buf = std::mem::take(&mut r.scratch);
     buf.clear();
     read_legacy_json(r, &mut buf, 0)?;
@@ -631,9 +672,7 @@ fn read_legacy_tool_payload(r: &mut R<'_>, name: &str) -> Option<(Vec<Attachment
 }
 
 fn read_legacy_json(r: &mut R<'_>, buf: &mut Vec<u8>, depth: usize) -> Option<()> {
-    if depth > 128 {
-        return None;
-    }
+    if depth > 128 { return None; }
     match r.u8()? {
         0 => buf.extend_from_slice(b"null"),
         1 => buf.extend_from_slice(b"false"),
@@ -648,9 +687,7 @@ fn read_legacy_json(r: &mut R<'_>, buf: &mut Vec<u8>, depth: usize) -> Option<()
             let n = r.n()?;
             buf.push(b'[');
             for i in 0..n {
-                if i > 0 {
-                    buf.push(b',');
-                }
+                if i > 0 { buf.push(b','); }
                 read_legacy_json(r, buf, depth + 1)?;
             }
             buf.push(b']');
@@ -659,9 +696,7 @@ fn read_legacy_json(r: &mut R<'_>, buf: &mut Vec<u8>, depth: usize) -> Option<()
             let n = r.n()?;
             buf.push(b'{');
             for i in 0..n {
-                if i > 0 {
-                    buf.push(b',');
-                }
+                if i > 0 { buf.push(b','); }
                 serde_json::to_writer(&mut *buf, r.str_slice()?).ok()?;
                 buf.push(b':');
                 read_legacy_json(r, buf, depth + 1)?;
@@ -671,112 +706,4 @@ fn read_legacy_json(r: &mut R<'_>, buf: &mut Vec<u8>, depth: usize) -> Option<()
         _ => return None,
     }
     Some(())
-}
-
-fn notice(w: &mut W, n: &Notice) {
-    w.s(&n.id);
-    match &n.kind {
-        NoticeKind::Agent { agent, previous } => {
-            w.0.push(0);
-            w.s(agent);
-            w.os(previous.as_deref());
-        }
-        NoticeKind::Model { model: m, previous } => {
-            w.0.push(1);
-            model(w, Some(m));
-            model(w, previous.as_deref());
-        }
-        NoticeKind::Moved { directory, previous: None } => {
-            w.0.push(2);
-            w.s(directory);
-        }
-        NoticeKind::Moved { directory, previous: Some(prev) } => {
-            w.0.push(11);
-            w.s(directory);
-            w.s(prev);
-        }
-        NoticeKind::Instructions { sources } => {
-            w.0.push(3);
-            w.n(sources.len());
-            for s in sources {
-                w.s(s);
-            }
-        }
-        NoticeKind::Restart => w.0.push(4),
-        NoticeKind::Finished(f) => {
-            w.0.push(5);
-            w.os(f.agent.as_deref());
-            w.b(f.subagent);
-            w.0.push(outcome_byte(f.outcome));
-            w.os(f.data.as_deref());
-            w.b(f.required);
-            w.os(f.shell.as_deref());
-            w.os(f.child.as_deref());
-        }
-        NoticeKind::Text(t) => {
-            w.0.push(6);
-            w.s(t);
-        }
-        NoticeKind::Idle => w.0.push(7),
-        NoticeKind::Job { id, description, script: None, required: false, .. } => {
-            w.0.push(8);
-            w.s(id);
-            w.s(description);
-        }
-        NoticeKind::Job { id, description, script: Some(outcome), body, .. } => {
-            w.0.push(if body.is_some() { 12 } else { 9 });
-            w.s(id);
-            w.s(description);
-            w.0.push(outcome_byte(*outcome));
-            if let Some(body) = body {
-                let cap = body.len().min(INLINE_MAX);
-                w.s(&body[..body.floor_char_boundary(cap)]);
-            }
-        }
-        NoticeKind::Job { id, description, script: None, required: true, .. } => {
-            w.0.push(10);
-            w.s(id);
-            w.s(description);
-        }
-    }
-}
-
-fn outcome_byte(o: Outcome) -> u8 {
-    match o { Outcome::Completed => 0, Outcome::Error => 1, Outcome::Cancelled => 2 }
-}
-
-fn byte_outcome(b: u8) -> Outcome {
-    match b { 0 => Outcome::Completed, 1 => Outcome::Error, _ => Outcome::Cancelled }
-}
-
-fn read_notice(r: &mut R<'_>) -> Option<Notice> {
-    let id = r.s()?;
-    let kind = match r.u8()? {
-        0 => NoticeKind::Agent { agent: r.s()?, previous: r.os()? },
-        1 => NoticeKind::Model { model: read_model(r)??, previous: read_model(r)? },
-        2 => NoticeKind::Moved { directory: r.s()?, previous: None },
-        11 => NoticeKind::Moved { directory: r.s()?, previous: Some(r.s()?) },
-        3 => NoticeKind::Instructions { sources: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? },
-        4 => NoticeKind::Restart,
-        5 => NoticeKind::Finished(Finished {
-            agent: r.os()?,
-            subagent: r.b()?,
-            outcome: byte_outcome(r.u8()?),
-            data: r.os()?,
-            required: r.b()?,
-            shell: r.os()?,
-            child: r.os()?,
-        }),
-        6 => NoticeKind::Text(r.s()?),
-        7 => NoticeKind::Idle,
-        8 => NoticeKind::Job { id: r.s()?, description: r.s()?, script: None, required: false, body: None },
-        tag @ (9 | 12) => {
-            let (id, description, outcome) = (r.s()?, r.s()?, byte_outcome(r.u8()?));
-            let body = if tag == 12 { super::notice::cap_job_body(r.str_slice()?) } else { None };
-            NoticeKind::Job { id, description, script: Some(outcome), required: outcome == Outcome::Error, body }
-        }
-        10 => NoticeKind::Job { id: r.s()?, description: r.s()?, script: None, required: true, body: None },
-        _ => return None,
-    };
-    Some(Notice { id, kind })
 }

@@ -17,8 +17,22 @@ impl EngineManager {
             HostMsg::ProfileCookiesList { request_id, partition } => {
                 self.cookies.list(&self.contexts, partition.as_deref(), request_id, self.out_tx.clone());
             }
-            HostMsg::ProfileCookiesSet { request_id, partition, cookies } => {
-                self.cookies.set_batch(&self.contexts, partition.as_deref(), cookies, request_id, self.out_tx.clone());
+            HostMsg::ProfileCookiesSet {
+                request_id,
+                partition,
+                cookies,
+                only_if_empty,
+                preserve_existing,
+            } => {
+                self.cookies.set_batch(
+                    &self.contexts,
+                    partition.as_deref(),
+                    cookies,
+                    only_if_empty,
+                    preserve_existing,
+                    request_id,
+                    self.out_tx.clone(),
+                );
             }
             HostMsg::ProfileCookieDelete { request_id, partition, url, name } => {
                 self.cookies.delete_one(&self.contexts, partition.as_deref(), &url, &name, request_id, self.out_tx.clone());
@@ -116,9 +130,12 @@ impl EngineManager {
             for mgr in &managers {
                 let part = counted.part();
                 let left = left.clone();
-                crate::cookies::visit_all(mgr, false, move |cookies| {
-                    left.fetch_add(cookies.len(), std::sync::atomic::Ordering::AcqRel);
-                    part(true);
+                crate::cookies::visit_all(mgr, false, move |res| match res {
+                    Ok(cookies) => {
+                        left.fetch_add(cookies.len(), std::sync::atomic::Ordering::AcqRel);
+                        part(true);
+                    }
+                    Err(_) => part(false),
                 });
             }
         }));
@@ -268,15 +285,28 @@ impl EngineManager {
             && tab.generation == generation
             && self.contexts.is_tab_ready(tab_id)
         {
-            tab.deferred_initial.store(false, Ordering::Release);
-            if !url.trim().eq_ignore_ascii_case("about:blank")
-                && !tab
+            let is_blank = url.trim().eq_ignore_ascii_case("about:blank");
+            let held = !is_blank
+                && tab
                     .clipboard_gate
-                    .hold_until_root_armed(tab.prompts.agent_driven.load(Ordering::Relaxed), &url)
-                && let Some(frame) = tab.browser.main_frame()
-            {
-                tab.prompts.set_pending_top_url(Some(url.clone()));
-                frame.load_url(Some(&CefString::from(url.as_str())));
+                    .hold_until_root_armed(tab.prompts.agent_driven.load(Ordering::Relaxed), &url);
+            tab.deferred_initial.store(held, Ordering::Release);
+            if !is_blank && !held {
+                if let Some(frame) = tab.browser.main_frame() {
+                    tab.prompts.set_pending_top_url(Some(url.clone()));
+                    frame.load_url(Some(&CefString::from(url.as_str())));
+                } else {
+                    crate::cdp_ledger::dispatch_released_url_retry(
+                        tab_id,
+                        &tab.browser,
+                        url,
+                        &tab.prompts,
+                        &tab.deferred_initial,
+                        &tab.snap,
+                        &self.out_tx,
+                        &self.events,
+                    );
+                }
             }
         }
     }

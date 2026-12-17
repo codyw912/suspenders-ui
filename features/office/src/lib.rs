@@ -23,8 +23,7 @@ pub use compositor::OfficeCompositor;
 pub use office_protocol::Kind;
 pub use registry::{Bitmap, BitmapPixels, SheetFrame};
 
-/// Maximum Office document size the sidecar protocol accepts (`256 MiB`, matching official
-/// `packages/app/src/workspaces/files/artifact.ts` `MAX_MEDIA_BYTES`).
+/// Maximum Office document size the sidecar protocol accepts (`512 MiB`).
 pub const MAX_BYTES: usize = office_protocol::MAX_BIN_BYTES;
 
 /// Host hooks the Office viewer needs from its embedding Rune app.
@@ -43,39 +42,23 @@ pub struct OfficeEnv {
     pub wall_ms: Option<fn() -> i64>,
 }
 
-enum CacheDir {
-    Unset,
-    Fn(fn() -> Option<PathBuf>),
-    Fixed(PathBuf),
-}
-
 struct EnvState {
-    cache_dir: CacheDir,
+    cache_dir: Option<fn() -> Option<PathBuf>>,
     wall_ms: Option<fn() -> i64>,
 }
 
-static ENV: Mutex<EnvState> = Mutex::new(EnvState { cache_dir: CacheDir::Unset, wall_ms: None });
+static ENV: Mutex<EnvState> = Mutex::new(EnvState { cache_dir: None, wall_ms: None });
 
 /// Configures the Office feature's cache directory resolver and optional wall-clock source.
 pub fn configure(env: OfficeEnv) {
     let mut state = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    state.cache_dir = CacheDir::Fn(env.cache_dir);
+    state.cache_dir = Some(env.cache_dir);
     state.wall_ms = env.wall_ms;
 }
 
-/// Sets a fixed base cache directory for optional CJK font packs (`<dir>/office-fonts`).
-pub fn set_cache_dir(dir: PathBuf) {
-    let mut state = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    state.cache_dir = CacheDir::Fixed(dir);
-}
-
 pub(crate) fn cache_dir() -> Option<PathBuf> {
-    let state = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    match &state.cache_dir {
-        CacheDir::Unset => None,
-        CacheDir::Fn(f) => f(),
-        CacheDir::Fixed(p) => Some(p.clone()),
-    }
+    let resolver = ENV.lock().unwrap_or_else(|e| e.into_inner()).cache_dir;
+    resolver.and_then(|f| f())
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -84,7 +67,9 @@ pub(crate) fn wall_ms() -> i64 {
     if let Some(f) = clock {
         return f();
     }
-    rune::time::SystemTime::now().duration_since(rune::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    rune::time::SystemTime::now()
+        .duration_since(rune::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Shuts down the office-engine sidecar cleanly when the app quits.

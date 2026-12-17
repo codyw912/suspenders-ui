@@ -17,15 +17,15 @@ const TITLE: TextStyle = TextStyle::new(13.0, 500.0).lh(16.0);
 
 /// Localized OS window title for the popped-out Settings window (`shell.tsx:99`).
 pub(crate) fn window_title() -> String {
-    format!("{} \u{00b7} OpenCode", t!("sidebar.settings"))
+    [t!("sidebar.settings"), " \u{00b7} OpenCode"].concat()
 }
 
 /// Dedicated Settings window layout (`SettingsWindowShell`).
 pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
     let p = &pal(s.dark(cx));
     cx.time_scale(crate::knobs::time_scale(s));
-    cx.reduced_motion(*s.appearance_state.reduced_motion);
-    let zoom = (*s.zoom).clamp(0.25, 4.0);
+    cx.reduced_motion(s.effective_reduced_motion(cx.system_reduced_motion()));
+    let zoom = s.effective_zoom_for(cx.system_text_scale()).clamp(0.25, 4.0);
     let mac = cfg!(target_os = "macos");
     let custom_titlebar = mac || chrome().caption_row;
     let titlebar = custom_titlebar.then(|| {
@@ -101,12 +101,13 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
                 .child(panel),
         )
         .children(right.elements);
-    col()
+    // Opaque ground comes from `zoom` (`view::app`); translucent plugin themes blend over black here.
+    let window = col()
         .key("window-column")
         .w_full()
         .h_full()
-        .fill(p.bg_deep)
         .children(titlebar)
         .child(body)
-        .children(bottom.elements)
+        .children(bottom.elements);
+    if p.bg_deep.a < 1.0 { window.fill(p.bg_deep) } else { window }
 }

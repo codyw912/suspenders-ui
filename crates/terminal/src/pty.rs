@@ -8,29 +8,38 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 use rune_core::time::Instant;
 
 use opencode_kit::client::Server;
-use parking_lot::Mutex;
 use rune_core::Waker;
 
 use crate::compress::{self, Compress};
-use crate::core::VtCore;
+use crate::VtCore;
 use crate::inbox::{Inbox, SocketWait};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::persistent_pty::run_persistent_worker;
-use crate::publish::{self, Handoff, Publish};
+use crate::publish::{self, FOREGROUND_ECHO_WINDOW, Handoff, PressureMode, Publish, Urgency};
+pub(crate) use crate::pty_worker::{DirtyKind, apply_worker_cmd};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pty_worker::run_stream_worker;
 use crate::theme::TerminalTheme;
-use crate::types::{
-    GridPoint, KeyInput, MouseInput, ScrollOp, SelectionOp, TerminalSnapshot, VtEvent,
-};
+use crate::types::{KeyInput, MouseInput, MouseKind, ScrollOp, SelectionOp, TerminalSnapshot, VtEvent};
 
 /// Matches official OpenCode's `persistedScrollbackRows` (`packages/gui-plugins/src/terminal/terminal.tsx`).
 pub const MAX_PERSIST_SCROLLBACK: usize = 2_000;
+/// Default scrollback lines retained per terminal (`TerminalConfig::scrollback_lines`).
+/// Desktop matches official OpenCode's `scrollback: 10_000`
+/// (`packages/gui-plugins/src/terminal/terminal.tsx`); `wasm32` caps at `2_000` lines because
+/// browser linear memory cannot reclaim idle scrollback pages (`compress.rs`), saving ~5–8 MiB
+/// per terminal tab on mobile/web.
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_SCROLLBACK_LINES: usize = 2_000;
 /// The most output fed before the worker looks at its commands again.
 pub(crate) const COALESCE_BUDGET: Duration = Duration::from_millis(2);
 pub(crate) const COALESCE_MAX_BYTES: usize = 256 * 1024;
@@ -57,8 +66,7 @@ impl Default for TerminalConfig {
             rows: 24,
             cell_w_px: 8,
             cell_h_px: 18,
-            // Matches official OpenCode's `scrollback: 10_000` (`packages/gui-plugins/src/terminal/terminal.tsx`).
-            scrollback_lines: 10_000,
+            scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             theme: TerminalTheme::default(),
         }
     }
@@ -94,6 +102,9 @@ pub(crate) enum WorkerCmd {
     WriteRaw(Vec<u8>),
     Key(KeyInput),
     Mouse(MouseInput),
+    /// Coalesced latest pointer motion stored in [`SharedState::pending_mouse_move`], fenced by
+    /// its monotonic generation so a stale wake never consumes a newer post-barrier move.
+    MouseMove(u64),
     Paste(String),
     Scroll(ScrollOp),
     Resize {
@@ -131,16 +142,44 @@ pub(crate) enum WorkerCmd {
     Shutdown,
 }
 
+/// OS-backed mutex recovering from poison (`PoisonError::into_inner`) with `Option`-returning
+/// `try_lock`, preserving call-site ergonomics across `crates/terminal` without `parking_lot`.
+#[repr(transparent)]
+pub(crate) struct Lock<T>(StdMutex<T>);
+
+impl<T> Lock<T> {
+    #[inline]
+    pub(crate) fn new(value: T) -> Self {
+        Self(StdMutex::new(value))
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        match self.0.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
 pub(crate) struct SharedState {
-    pub(crate) snapshot: Mutex<Arc<TerminalSnapshot>>,
+    pub(crate) snapshot: Lock<Arc<TerminalSnapshot>>,
     pub(crate) handoff: Handoff,
     /// Bumped by every publish and status change, so a view can tell it changed without reading.
     pub(crate) generation: AtomicU64,
     /// When the UI last read the snapshot (ns on the monotonic clock).
     pub(crate) read_at: AtomicU64,
-    pub(crate) status: Mutex<SessionStatus>,
-    pub(crate) selected_text: Mutex<Option<String>>,
-    pub(crate) events: Mutex<Vec<VtEvent>>,
+    pub(crate) status: Lock<SessionStatus>,
+    pub(crate) selected_text: Lock<Option<String>>,
+    pub(crate) events: Lock<Vec<VtEvent>>,
+    pub(crate) pending_mouse_move: Lock<Option<(u64, MouseInput)>>,
+    pub(crate) mouse_move_gen: AtomicU64,
     pub(crate) cursor: AtomicI64,
     pub(crate) revealed: AtomicBool,
     pub(crate) worker_cache_bytes: AtomicUsize,
@@ -149,9 +188,9 @@ pub(crate) struct SharedState {
 impl SharedState {
     fn new(snapshot: Arc<TerminalSnapshot>, status: SessionStatus, cursor: i64, revealed: bool) -> SharedState {
         SharedState {
-            snapshot: Mutex::new(snapshot), handoff: Handoff::default(), generation: AtomicU64::new(0),
-            read_at: AtomicU64::new(0), status: Mutex::new(status), selected_text: Mutex::new(None),
-            events: Mutex::new(Vec::new()), cursor: AtomicI64::new(cursor),
+            snapshot: Lock::new(snapshot), handoff: Handoff::default(), generation: AtomicU64::new(0),
+            read_at: AtomicU64::new(0), status: Lock::new(status), selected_text: Lock::new(None),
+            events: Lock::new(Vec::new()), pending_mouse_move: Lock::new(None), mouse_move_gen: AtomicU64::new(0), cursor: AtomicI64::new(cursor),
             revealed: AtomicBool::new(revealed), worker_cache_bytes: AtomicUsize::new(0),
         }
     }
@@ -160,14 +199,23 @@ impl SharedState {
         *self.status.lock() = status;
         self.generation.fetch_add(1, Ordering::Release);
     }
+
+    /// Takes the coalesced mouse move only if its generation matches `expected_seq` so a stale
+    /// `WorkerCmd::MouseMove` queued before a flush barrier cannot consume a newer post-barrier move.
+    pub(crate) fn take_pending_mouse_move(&self, expected_seq: u64) -> Option<MouseInput> {
+        let mut slot = self.pending_mouse_move.lock();
+        if slot.is_some_and(|(seq, _)| seq == expected_seq) {
+            slot.take().map(|(_, mouse)| mouse)
+        } else {
+            None
+        }
+    }
 }
 
 /// Handle returned by [`TerminalSession::spawn_stream`] to drive a headless/story terminal.
 #[derive(Clone)]
 pub struct StreamHandle {
     inbox: Inbox,
-    written: Arc<Mutex<Vec<u8>>>,
-    resizes: Arc<Mutex<Vec<(u16, u16)>>>,
 }
 
 impl StreamHandle {
@@ -177,14 +225,6 @@ impl StreamHandle {
 
     pub fn exit(&self, code: Option<u32>) {
         self.inbox.send(WorkerCmd::Exit(code));
-    }
-
-    pub fn take_written(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.written.lock())
-    }
-
-    pub fn take_resizes(&self) -> Vec<(u16, u16)> {
-        std::mem::take(&mut *self.resizes.lock())
     }
 }
 
@@ -213,6 +253,7 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn spawn_stream(
         config: TerminalConfig,
         restore: Option<RestoreState>,
@@ -220,30 +261,33 @@ impl TerminalSession {
     ) -> Result<(Self, StreamHandle), String> {
         let (tx, rx) = mpsc::channel();
         let inbox = Inbox::channel(tx);
-        let written = Arc::new(Mutex::new(Vec::new()));
-        let resizes = Arc::new(Mutex::new(Vec::new()));
 
         let (init_snap, init_revealed, init_cursor) = bootstrap_initial(&config, restore.as_ref())?;
         let shared = Arc::new(SharedState::new(init_snap, SessionStatus::Connected, init_cursor, init_revealed));
 
         let worker_shared = shared.clone();
-        let worker_written = written.clone();
-        let worker_resizes = resizes.clone();
         std::thread::Builder::new()
             .name("terminal-stream".into())
-            .spawn(move || {
-                run_stream_worker(config, restore, rx, worker_shared, worker_written, worker_resizes, waker);
-            })
+            .spawn(move || run_stream_worker(config, restore, rx, worker_shared, waker))
             .map_err(|e| format!("failed to spawn terminal worker: {e}"))?;
 
-        Ok((
-            Self { shared, inbox: inbox.clone() },
-            StreamHandle {
-                inbox,
-                written,
-                resizes,
-            },
-        ))
+        Ok((Self { shared, inbox: inbox.clone() }, StreamHandle { inbox }))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn spawn_stream(
+        config: TerminalConfig,
+        restore: Option<RestoreState>,
+        waker: Waker,
+    ) -> Result<(Self, StreamHandle), String> {
+        let (tx, rx) = mpsc::channel();
+        let wait = Arc::new(SocketWait::new().map_err(|e| format!("failed to start terminal worker: {e}"))?);
+        let inbox = Inbox::socket(tx, wait.clone());
+        let blank = Arc::new(TerminalSnapshot::blank(config.cols.max(1), config.rows.max(1), &config.theme));
+        let cursor = restore.as_ref().and_then(|r| r.cursor).unwrap_or(0);
+        let shared = Arc::new(SharedState::new(blank, SessionStatus::Connected, cursor, false));
+        crate::wasm::start_stream(config, restore, rx, wait, shared.clone(), waker);
+        Ok((Self { shared, inbox: inbox.clone() }, StreamHandle { inbox }))
     }
 
     /// Attaches to an OpenCode session terminal (`persistent_pty.rs`): restores its screen from
@@ -278,14 +322,17 @@ impl TerminalSession {
     pub fn snapshot(&self) -> Arc<TerminalSnapshot> {
         let now = monotonic_ns();
         let last = self.shared.read_at.swap(now, Ordering::AcqRel);
-        if self.shared.handoff.read() {
+        if self.shared.handoff.read(now) {
             // A page can't wait for its own task: it takes the next screen on a later read.
             if !cfg!(target_arch = "wasm32") && now.saturating_sub(last) >= SHOWN_AGAIN.as_nanos() as u64 {
                 let (tx, rx) = mpsc::channel();
                 if self.inbox.send(WorkerCmd::Show(tx)) {
                     rx.recv_timeout(SHOW_WAIT).ok();
-                    // The fresh snapshot is this read's.
-                    self.shared.handoff.read();
+                    // The fresh snapshot is this read's; if a newer change already marked `WANTED`
+                    // while `Show` was publishing, wake the worker so the final screen never stalls.
+                    if self.shared.handoff.consume_shown(monotonic_ns()) {
+                        self.inbox.nudge();
+                    }
                 }
             } else {
                 self.inbox.nudge();
@@ -325,19 +372,69 @@ impl TerminalSession {
         std::mem::take(&mut *self.shared.events.lock())
     }
 
+    fn next_mouse_move_seq(&self) -> u64 {
+        self.shared.mouse_move_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn flush_pending_mouse_move(&self) {
+        let pending = {
+            let mut slot = self.shared.pending_mouse_move.lock();
+            let taken = slot.take().map(|(_, mouse)| mouse);
+            if taken.is_some() {
+                let _ = self.next_mouse_move_seq();
+            }
+            taken
+        };
+        if let Some(pending) = pending {
+            self.inbox.send(WorkerCmd::Mouse(pending));
+        }
+    }
+
     pub fn write_bytes(&self, bytes: impl Into<Vec<u8>>) {
+        self.flush_pending_mouse_move();
         self.inbox.send(WorkerCmd::WriteRaw(bytes.into()));
     }
 
     pub fn send_key(&self, key: KeyInput) {
+        self.flush_pending_mouse_move();
         self.inbox.send(WorkerCmd::Key(key));
     }
 
     pub fn send_mouse(&self, mouse: MouseInput) {
-        self.inbox.send(WorkerCmd::Mouse(mouse));
+        if mouse.kind == MouseKind::Move {
+            let (flushed, notify_seq) = {
+                let mut slot = self.shared.pending_mouse_move.lock();
+                match *slot {
+                    None => {
+                        let seq = self.next_mouse_move_seq();
+                        *slot = Some((seq, mouse));
+                        (None, Some(seq))
+                    }
+                    Some((seq, prev)) if prev.button == mouse.button => {
+                        *slot = Some((seq, mouse));
+                        (None, None)
+                    }
+                    Some((_, prev)) => {
+                        let seq = self.next_mouse_move_seq();
+                        *slot = Some((seq, mouse));
+                        (Some(prev), Some(seq))
+                    }
+                }
+            };
+            if let Some(prev) = flushed {
+                self.inbox.send(WorkerCmd::Mouse(prev));
+            }
+            if let Some(seq) = notify_seq {
+                self.inbox.send(WorkerCmd::MouseMove(seq));
+            }
+        } else {
+            self.flush_pending_mouse_move();
+            self.inbox.send(WorkerCmd::Mouse(mouse));
+        }
     }
 
     pub fn paste(&self, text: impl Into<String>) {
+        self.flush_pending_mouse_move();
         self.inbox.send(WorkerCmd::Paste(text.into()));
     }
 
@@ -346,12 +443,8 @@ impl TerminalSession {
     }
 
     pub fn resize(&self, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) {
-        self.inbox.send(WorkerCmd::Resize {
-            cols,
-            rows,
-            cell_w_px,
-            cell_h_px,
-        });
+        self.flush_pending_mouse_move();
+        self.inbox.send(WorkerCmd::Resize { cols, rows, cell_w_px, cell_h_px });
     }
 
     pub fn select(&self, op: SelectionOp) {
@@ -361,12 +454,14 @@ impl TerminalSession {
     /// The user pressed on the pane: a shared session terminal comes under this window's
     /// control at its size (Desktop's `interacted`).
     pub fn interact(&self) {
+        self.flush_pending_mouse_move();
         self.inbox.send(WorkerCmd::Interact);
     }
 
     /// Ctrl+Break (`CTRL_BREAK_EVENT`) for the program in a Windows console: unlike Ctrl+C a
     /// program can't ignore it. Nothing for a terminal that isn't a Windows console.
     pub fn send_break(&self) {
+        self.flush_pending_mouse_move();
         self.inbox.send(WorkerCmd::Break);
     }
 
@@ -381,11 +476,15 @@ impl TerminalSession {
         self.inbox.send(WorkerCmd::FindStep(older));
     }
 
+    fn ask_worker<T>(&self, cmd: impl FnOnce(Sender<T>) -> WorkerCmd) -> Option<T> {
+        let (tx, rx) = mpsc::channel();
+        self.inbox.send(cmd(tx)).then_some(())?;
+        rx.recv_timeout(SHOW_WAIT).ok()
+    }
+
     /// The OSC 8 link of a viewport cell, asked of the worker (a click's wait: microseconds).
     pub fn hyperlink_at(&self, col: u16, row: u16) -> Option<String> {
-        let (tx, rx) = mpsc::channel();
-        self.inbox.send(WorkerCmd::LinkAt { col, row, reply: tx }).then_some(())?;
-        rx.recv_timeout(SHOW_WAIT).ok().flatten()
+        self.ask_worker(|reply| WorkerCmd::LinkAt { col, row, reply }).flatten()
     }
 
     /// Drops the scrollback in this window's view, keeping the screen (ED 3).
@@ -395,23 +494,7 @@ impl TerminalSession {
 
     /// The selection as HTML, its colours inline.
     pub fn selected_html(&self) -> Option<String> {
-        let (tx, rx) = mpsc::channel();
-        self.inbox.send(WorkerCmd::SelectionHtml(tx)).then_some(())?;
-        rx.recv_timeout(SHOW_WAIT).ok().flatten()
-    }
-
-    pub fn select_range_viewport(&self, start: (u16, u16), end: (u16, u16), rectangular: bool) {
-        self.select(SelectionOp::Range {
-            start: GridPoint::Viewport {
-                col: start.0,
-                row: start.1,
-            },
-            end: GridPoint::Viewport {
-                col: end.0,
-                row: end.1,
-            },
-            rectangular,
-        });
+        self.ask_worker(WorkerCmd::SelectionHtml).flatten()
     }
 
     pub fn set_theme(&self, theme: TerminalTheme) {
@@ -419,13 +502,7 @@ impl TerminalSession {
     }
 
     pub fn persist_handle(&self) -> SessionPersistHandle {
-        SessionPersistHandle {
-            inbox: self.inbox.clone(),
-        }
-    }
-
-    pub fn persist_snapshot(&self, timeout: Duration) -> Option<PersistedTerminal> {
-        self.persist_handle().capture(timeout)
+        SessionPersistHandle { inbox: self.inbox.clone() }
     }
 }
 
@@ -435,12 +512,21 @@ impl Drop for TerminalSession {
     }
 }
 
-/// Nanoseconds since the first call in this process, never 0.
-fn monotonic_ns() -> u64 {
+fn epoch() -> Instant {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    (EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64).max(1)
+    *EPOCH.get_or_init(Instant::now)
 }
 
+/// Nanoseconds since the first call in this process, never 0.
+fn monotonic_ns() -> u64 {
+    (epoch().elapsed().as_nanos() as u64).max(1)
+}
+
+fn instant_ns(at: Instant) -> u64 {
+    (at.saturating_duration_since(epoch()).as_nanos() as u64).max(1)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn bootstrap_initial(
     config: &TerminalConfig,
     restore: Option<&RestoreState>,
@@ -456,20 +542,10 @@ pub(crate) fn build_core(
     config: &TerminalConfig,
     restore: Option<&RestoreState>,
 ) -> Result<VtCore, String> {
-    let init_cols = restore
-        .and_then(|r| (!r.buffer.is_empty()).then_some(r.cols).flatten())
-        .unwrap_or(config.cols)
-        .max(1);
-    let init_rows = restore
-        .and_then(|r| (!r.buffer.is_empty()).then_some(r.rows).flatten())
-        .unwrap_or(config.rows)
-        .max(1);
-    let mut core = VtCore::new(
-        init_cols,
-        init_rows,
-        config.scrollback_lines,
-        config.theme.clone(),
-    )?;
+    let non_empty = restore.filter(|r| !r.buffer.is_empty());
+    let init_cols = non_empty.and_then(|r| r.cols).unwrap_or(config.cols).max(1);
+    let init_rows = non_empty.and_then(|r| r.rows).unwrap_or(config.rows).max(1);
+    let mut core = VtCore::new(init_cols, init_rows, config.scrollback_lines, config.theme.clone())?;
     core.resize(init_cols, init_rows, config.cell_w_px, config.cell_h_px);
     if let Some(res) = restore {
         if !res.buffer.is_empty() {
@@ -491,6 +567,9 @@ pub(crate) fn build_core(
 pub(crate) struct Screen {
     pub(crate) core: VtCore,
     pub(crate) publish: Publish,
+    pressure: PressureMode,
+    last_publish: Option<Instant>,
+    echo_until: Option<Instant>,
     compress: Compress,
     /// Whether the emulator's own title changes name the tab; a session terminal's come from
     /// the server (`title_changed`).
@@ -500,7 +579,21 @@ pub(crate) struct Screen {
 impl Screen {
     pub(crate) fn new(core: VtCore, titles: bool) -> Screen {
         let compress = Compress::new(core.compression_activity(), Instant::now());
-        Screen { core, publish: Publish::Current, compress, titles }
+        Screen {
+            core,
+            publish: Publish::Current,
+            pressure: PressureMode::Normal,
+            last_publish: None,
+            echo_until: None,
+            compress,
+            titles,
+        }
+    }
+
+    /// Arms the foreground echo window so output immediately following keyboard, mouse, paste, or
+    /// interact input flushes with zero visual coalescing delay.
+    pub(crate) fn note_user_input(&mut self, now: Instant) {
+        self.echo_until = Some(now + FOREGROUND_ECHO_WINDOW);
     }
 
     /// Earliest deadline owned by the screen (frame hold or idle scrollback compression).
@@ -521,33 +614,62 @@ impl Screen {
         self.compress = next;
     }
 
-    /// The emulator's events the UI hears (`titles` decides the title's).
-    fn take_events(&mut self) -> Vec<VtEvent> {
+    /// Forwards emulator events the UI hears (`titles` decides the title's); true if any landed.
+    fn flush_events(&mut self, shared: &SharedState) -> bool {
         let mut events = self.core.take_events();
         if !self.titles {
             events.retain(|e| !matches!(e, VtEvent::TitleChanged(_)));
         }
-        events
+        let has_events = !events.is_empty();
+        if has_events {
+            shared.events.lock().extend(events);
+        }
+        has_events
     }
 
     /// Steps the publish machine and carries out its action. Events the UI needs whatever it
     /// draws (bell, title, folder) reach it even when no snapshot goes.
     pub(crate) fn step(&mut self, event: publish::Event, shared: &SharedState, waker: &Waker) {
-        let (next, action) = self.publish.step(event, Instant::now(), &shared.handoff);
+        let now = Instant::now();
+        let now_ns = instant_ns(now);
+        let echo_active = self.echo_until.is_some_and(|until| now < until);
+        let pace_window = if echo_active {
+            Duration::ZERO
+        } else {
+            self.pressure.pace_window(shared.handoff.lag_ema_us())
+        };
+        let read_ns = shared.handoff.last_read_ns();
+        let since_read = if read_ns == 0 {
+            Duration::MAX
+        } else {
+            Duration::from_nanos(now_ns.saturating_sub(read_ns))
+        };
+        let since_publish = self
+            .last_publish
+            .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
+        let since_anchor = since_read.min(since_publish);
+        let event = match event {
+            publish::Event::Changed { held, urgency: Urgency::Replaceable } if echo_active => {
+                publish::Event::Changed { held, urgency: Urgency::Immediate }
+            }
+            publish::Event::Woke { held, immediate } => {
+                publish::Event::Woke { held, immediate: immediate || echo_active }
+            }
+            other => other,
+        };
+        let (next, action) = self
+            .publish
+            .step(event, now, pace_window, since_anchor, &shared.handoff);
         self.publish = next;
-        let events = self.take_events();
-        let has_events = !events.is_empty();
-        if has_events {
-            shared.events.lock().extend(events);
-        }
+        let has_events = self.flush_events(shared);
         match action {
-            publish::Action::Publish => self.extract(shared, waker),
+            publish::Action::Publish => self.extract(shared, waker, now, now_ns),
             publish::Action::Nothing if has_events => waker(),
             publish::Action::Nothing => {}
         }
     }
 
-    fn extract(&mut self, shared: &SharedState, waker: &Waker) {
+    fn extract(&mut self, shared: &SharedState, waker: &Waker, now: Instant, now_ns: u64) {
         self.core.clear_render_hold();
         let snap = self.core.snapshot();
         if !shared.revealed.load(Ordering::Acquire) && snap.screen_rows.iter().any(|r| !r.trimmed_text().is_empty()) {
@@ -555,19 +677,19 @@ impl Screen {
         }
         self.core.sync_cache_bytes(shared);
         *shared.snapshot.lock() = snap;
+        self.last_publish = Some(now);
+        shared.handoff.note_published(now_ns);
         shared.generation.fetch_add(1, Ordering::Release);
         waker();
     }
 
     /// Publishes the final screen of a worker that is ending, read or not.
     pub(crate) fn last(&mut self, shared: &SharedState, waker: &Waker) {
-        let events = self.take_events();
-        if !events.is_empty() {
-            shared.events.lock().extend(events);
-        }
+        let now = Instant::now();
+        self.flush_events(shared);
         shared.handoff.published();
         self.publish = Publish::Current;
-        self.extract(shared, waker);
+        self.extract(shared, waker, now, instant_ns(now));
     }
 
     /// Feeds a program's output, stepping the publish machine at the end of each synchronized
@@ -580,29 +702,46 @@ impl Screen {
             let (frame, rest) = bytes.split_at(at + END.len());
             self.core.feed(frame);
             if !self.core.render_held() {
-                self.changed(shared, waker);
+                self.changed_output(shared, waker);
             }
             bytes = rest;
         }
         self.core.feed(bytes);
     }
 
-    /// The screen changed.
+    /// The screen changed interactively (scroll, selection, resize, find, theme, checkpoint):
+    /// publish immediately without visual coalescing.
     pub(crate) fn changed(&mut self, shared: &SharedState, waker: &Waker) {
         let held = self.core.render_held();
-        self.step(publish::Event::Changed { held }, shared, waker);
+        self.step(
+            publish::Event::Changed { held, urgency: Urgency::Immediate },
+            shared,
+            waker,
+        );
+    }
+
+    /// Replaceable streaming output changed the screen: publishes immediately when unpressured or
+    /// within the foreground echo window, or coalesces visually under measured CPU pressure.
+    pub(crate) fn changed_output(&mut self, shared: &SharedState, waker: &Waker) {
+        let held = self.core.render_held();
+        self.step(
+            publish::Event::Changed { held, urgency: Urgency::Replaceable },
+            shared,
+            waker,
+        );
     }
 
     /// The worker woke without new output.
     pub(crate) fn woke(&mut self, shared: &SharedState, waker: &Waker) {
         let held = self.core.render_held();
-        self.step(publish::Event::Woke { held }, shared, waker);
+        self.step(publish::Event::Woke { held, immediate: false }, shared, waker);
     }
 
     /// Publishes now for a reader that waits (`WorkerCmd::Show`), unless the program holds its frame.
     pub(crate) fn show(&mut self, shared: &SharedState, waker: &Waker, reply: Sender<()>) {
-        if self.publish == Publish::Behind {
-            self.woke(shared, waker);
+        if matches!(self.publish, Publish::Behind { .. } | Publish::Coalescing { .. }) {
+            let held = self.core.render_held();
+            self.step(publish::Event::Show { held }, shared, waker);
         }
         reply.send(()).ok();
     }
@@ -618,178 +757,4 @@ fn find_frame_end(bytes: &[u8], end: &[u8]) -> Option<usize> {
         from = at + 1;
     }
     None
-}
-
-/// Applies a command that changes the emulator; `false` ends the worker. Encoded input goes to
-/// `out_bytes`, a resize to `resized`; `dirty` says the screen changed.
-pub(crate) fn apply_worker_cmd(
-    cmd: WorkerCmd,
-    screen: &mut Screen,
-    shared: &SharedState,
-    out_bytes: &mut Vec<u8>,
-    resized: &mut Option<(u16, u16)>,
-    dirty: &mut bool,
-) -> bool {
-    let core = &mut screen.core;
-    match cmd {
-        WorkerCmd::WriteRaw(data) => out_bytes.extend_from_slice(&data),
-        WorkerCmd::Key(key) => out_bytes.extend_from_slice(&core.encode_key(&key)),
-        WorkerCmd::Mouse(mouse) => out_bytes.extend_from_slice(&core.encode_mouse(mouse)),
-        WorkerCmd::Paste(text) => out_bytes.extend_from_slice(&core.encode_paste(&text)),
-        WorkerCmd::Scroll(op) => {
-            core.scroll(op);
-            *dirty = true;
-        }
-        WorkerCmd::Resize { cols, rows, cell_w_px, cell_h_px } => {
-            core.resize(cols, rows, cell_w_px, cell_h_px);
-            *resized = Some((cols.max(1), rows.max(1)));
-            *dirty = true;
-        }
-        WorkerCmd::Select(op) => {
-            core.select(op);
-            *shared.selected_text.lock() = core.selected_text();
-            screen.note_history_read();
-            *dirty = true;
-        }
-        WorkerCmd::SetTheme(theme) => {
-            core.set_theme(theme);
-            out_bytes.extend_from_slice(&core.take_pty_writes());
-            *dirty = true;
-        }
-        WorkerCmd::Persist(reply) => {
-            let snap = shared.snapshot.lock().clone();
-            let buffer = core.serialize_vt_capped(MAX_PERSIST_SCROLLBACK);
-            screen.note_history_read();
-            reply
-                .send(PersistedTerminal {
-                    buffer,
-                    cols: snap.cols,
-                    rows: snap.rows,
-                    scroll_y: snap.scrollbar.offset,
-                    cursor: shared.cursor.load(Ordering::Acquire),
-                })
-                .ok();
-        }
-        WorkerCmd::Output(chunk) => {
-            shared.cursor.fetch_add(chunk.len() as i64, Ordering::AcqRel);
-            core.feed(&chunk);
-            out_bytes.extend_from_slice(&core.take_pty_writes());
-            *dirty = true;
-        }
-        WorkerCmd::Exit(code) => {
-            shared.set_status(SessionStatus::Exited { code });
-            *dirty = true;
-        }
-        WorkerCmd::Find(needle) => {
-            core.find(needle.as_deref());
-            *dirty = true;
-        }
-        WorkerCmd::FindStep(older) => {
-            core.find_step(older);
-            *dirty = true;
-        }
-        WorkerCmd::LinkAt { col, row, reply } => {
-            reply.send(core.hyperlink_at(col, row)).ok();
-        }
-        WorkerCmd::SelectionHtml(reply) => {
-            let html = core.selected_html();
-            screen.note_history_read();
-            reply.send(html).ok();
-        }
-        WorkerCmd::ClearScrollback => {
-            core.feed(b"\x1b[3J");
-            core.trim_row_cache();
-            *dirty = true;
-        }
-        WorkerCmd::Interact | WorkerCmd::Break | WorkerCmd::Nudge | WorkerCmd::Show(_) => {}
-        WorkerCmd::Shutdown => return false,
-    }
-    true
-}
-
-fn run_stream_worker(
-    config: TerminalConfig,
-    restore: Option<RestoreState>,
-    rx: Receiver<WorkerCmd>,
-    shared: Arc<SharedState>,
-    written: Arc<Mutex<Vec<u8>>>,
-    resizes: Arc<Mutex<Vec<(u16, u16)>>>,
-    waker: Waker,
-) {
-    let Ok(core) = build_core(&config, restore.as_ref()) else {
-        return;
-    };
-    let mut screen = Screen::new(core, true);
-    let mut more = false;
-
-    loop {
-        // Asleep until a command, output, frame hold, or idle scrollback compression step.
-        let wait = if more { Some(Duration::ZERO) } else { screen.deadline().map(|at| at.saturating_duration_since(Instant::now())) };
-        let first = match wait {
-            Some(d) => match rx.recv_timeout(d) {
-                Ok(cmd) => Some(cmd),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            },
-            None => match rx.recv() {
-                Ok(cmd) => Some(cmd),
-                Err(_) => return,
-            },
-        };
-
-        let mut dirty = false;
-        let mut out_bytes = Vec::new();
-        let mut resized = None;
-        let mut show = None;
-        let burst = Instant::now();
-        let mut fed = 0usize;
-        let mut next = first;
-        more = false;
-        while let Some(cmd) = next.take() {
-            if let WorkerCmd::Output(chunk) = &cmd {
-                fed += chunk.len();
-            }
-            match cmd {
-                WorkerCmd::Show(reply) => show = Some(reply),
-                WorkerCmd::Output(chunk) => {
-                    shared.cursor.fetch_add(chunk.len() as i64, Ordering::AcqRel);
-                    screen.feed(&chunk, &shared, &waker);
-                    out_bytes.extend_from_slice(&screen.core.take_pty_writes());
-                    dirty = true;
-                }
-                cmd => {
-                    if !apply_worker_cmd(cmd, &mut screen, &shared, &mut out_bytes, &mut resized, &mut dirty) {
-                        return;
-                    }
-                }
-            }
-            if fed >= COALESCE_MAX_BYTES || burst.elapsed() >= COALESCE_BUDGET {
-                more = true;
-                break;
-            }
-            next = match rx.try_recv() {
-                Ok(cmd) => Some(cmd),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => return,
-            };
-        }
-
-        if let Some(sz) = resized {
-            resizes.lock().push(sz);
-        }
-        if !out_bytes.is_empty() {
-            written.lock().extend_from_slice(&out_bytes);
-        }
-        if dirty {
-            screen.changed(&shared, &waker);
-        } else {
-            screen.woke(&shared, &waker);
-        }
-        if let Some(reply) = show {
-            screen.show(&shared, &waker, reply);
-        }
-        if !more {
-            screen.tick_idle(&shared);
-        }
-    }
 }

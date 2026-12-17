@@ -3,18 +3,24 @@
 //! updated, failed, stopped and one with no session to open, then their reports. Shells: started,
 //! ran, failed, a group with one failure and one where all failed, then their reports, one a
 //! command over three lines. Notices:
-//! instructions, a restart, a job and a plain notice beside the dividers they share a timeline
-//! with. Rows that open something take a rounded fill under the pointer; the rest take none.
+//! instructions, a restart, a job, an image and a video generation report and a plain notice
+//! beside the dividers they share a timeline with. Rows that open something take a rounded fill
+//! under the pointer; the rest take none.
+//!
+//! The tiled variants and `Notices grouped` show the same notices standing alone and folded
+//! into an open tool group: each must lead with the same glyph either way.
 
 use opencode_kit::model::{
     Assistant, Finished, Message, ModelRef, Notice, NoticeKind, Outcome, Part, Pending,
     SessionInfo, ToolStatus, tool_error_metadata,
 };
-use rune::Play;
+use rune::{El, Play, col, row, text as label};
 use rune_knobs::Group;
 use serde_json::{Value, json};
+use session_view::activity::tiles::{self, TileFrame, TileKind, TileOpts, TileRunning, TileState};
 
 use crate::App;
+use crate::palette::Pal;
 use crate::stories::{Trigger, replay, sid};
 
 pub const VARIANTS: &[(&str, usize)] = &[
@@ -27,7 +33,82 @@ pub const VARIANTS: &[(&str, usize)] = &[
     ("Running stack", 6),
     ("Lifecycle & rhythm", 7),
     ("Script expand", 8),
+    ("Script completes", 9),
+    ("Corner runners", 10),
+    ("Notices grouped", 11),
 ];
+
+/// Every running indicator variation, with `Calm` listed last.
+const RUNNERS: &[(&str, TileRunning)] = &[
+    ("Corner spinner", TileRunning::CornerSpinner),
+    ("Sheen sweep", TileRunning::SheenSweep),
+    ("Border breath", TileRunning::BorderBreath),
+    ("Soft dot", TileRunning::SoftDot),
+    ("Micro grid", TileRunning::MicroGrid),
+    ("Corner ping", TileRunning::CornerPing),
+    ("Corner orbit", TileRunning::CornerOrbit),
+    ("Corner cross", TileRunning::CornerCross),
+    ("Four corners", TileRunning::FourCorners),
+    ("Calm", TileRunning::Calm),
+];
+
+/// `Corner runners`: every running indicator on its own `22 pt` tile at once, beside hovered-row
+/// and raised-card surfaces proving the true corner cutout across `Whisper` and `Border` frames.
+/// Each left-column row is keyed `runner-<slug>` for a cropped capture.
+fn runners_view(s: &App, p: &Pal) -> El {
+    let base = TileOpts::from_knobs(&s.diag.knobs, 0, *s.appearance_state.reduced_motion);
+    let mut list = col().key("runners").gap(13.0);
+    for (name, running) in RUNNERS {
+        let opts = TileOpts { running: *running, ..base };
+        let slug = name.to_lowercase().replace(' ', "-");
+        list = list.child(
+            row()
+                .key(format!("runner-{slug}"))
+                .gap(15.0)
+                .h(28.0)
+                .center_y()
+                .child(tiles::slot(p, opts, TileKind::Subagent, TileState::Running))
+                .child(label(*name).font(crate::view::UI).color(p.text)),
+        );
+    }
+    let sample = |frame: TileFrame, tag: &str| {
+        let mk = |running, state| tiles::slot(p, TileOpts { frame, running, ..base }, TileKind::Subagent, state);
+        row()
+            .gap(10.0)
+            .center_y()
+            .child(mk(TileRunning::MicroGrid, TileState::Running))
+            .child(mk(TileRunning::CornerSpinner, TileState::Running))
+            .child(mk(TileRunning::Calm, TileState::Waiting))
+            .child(label(tag).font(crate::view::UI).color(p.muted))
+    };
+    let surfaces = col()
+        .key("cutout-surfaces")
+        .gap(12.0)
+        .child(
+            col()
+                .key("surface-hover")
+                .gap(8.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(6.0)
+                .fill(p.hover)
+                .child(sample(TileFrame::Whisper, "Hovered · Whisper"))
+                .child(sample(TileFrame::Border, "Hovered · Border")),
+        )
+        .child(
+            col()
+                .key("surface-raised")
+                .gap(8.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(10.0)
+                .fill(p.layer2)
+                .border(1.0, p.border_muted)
+                .child(sample(TileFrame::Whisper, "Raised card · Whisper"))
+                .child(sample(TileFrame::Border, "Raised card · Border")),
+        );
+    row().gap(36.0).px(30.0).py(24.0).child(list).child(surfaces)
+}
 pub const KEYS: &[Trigger] = &[
     replay(open),
     Trigger {
@@ -88,7 +169,7 @@ fn subagents(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
     let from = s.session(parent).cloned().unwrap_or_default();
     let tasks = ["Audit print invariants", "Trace field order", "Build the sample project", "Repeat the full audit"];
     for (k, title) in tasks.iter().enumerate() {
-        s.sessions.push(SessionInfo { id: child(k).into(), parent: Some(parent.into()), project: from.project.clone(), directory: from.directory.share(), title: (*title).into(), agent: opencode_kit::model::intern_agent_opt("general"), ..Default::default() });
+        s.sessions.push(SessionInfo { id: child(k).into(), parent: opencode_kit::model::intern_parent(parent), project: from.project.clone(), directory: from.directory.share(), title: (*title).into(), agent: opencode_kit::model::intern_agent_opt("general"), ..Default::default() });
     }
     let call = |k: usize, agent: &str, title: &str, status, metadata: Value| tool(k, "subagent", status, json!({ "agent": agent, "description": title, "background": true }), metadata);
     let parts = vec![
@@ -147,11 +228,38 @@ fn notices() -> (Vec<Part>, Vec<NoticeKind>) {
         NoticeKind::Moved { directory: "examples/parser".into(), previous: None },
         NoticeKind::Instructions { sources: vec!["AGENTS.md".into()] },
         NoticeKind::Restart,
-        NoticeKind::Job { id: "cm_story_done".into(), description: "Script".into(), script: Some(Outcome::Completed), required: false, body: None },
-        NoticeKind::Job { id: "cm_story_fail".into(), description: "Script".into(), script: Some(Outcome::Error), required: true, body: None },
-        NoticeKind::Job { id: "cm_story_stop".into(), description: "Script".into(), script: Some(Outcome::Cancelled), required: false, body: None },
-        NoticeKind::Job { id: "job_story".into(), description: "Background job reported progress".into(), script: None, required: false, body: None },
+        job("cm_story_done", Outcome::Completed),
+        job("cm_story_fail", Outcome::Error),
+        job("cm_story_stop", Outcome::Cancelled),
+        job_notice("job_story", "Background job reported progress", false),
+        job_notice("image_story", "Image generation", false),
+        job_notice("image_story_err", "Image generation", true),
+        job_notice("video_story", "Video generation", false),
         NoticeKind::Text("Session notice".into()),
+    ];
+    (parts, notices)
+}
+
+fn job_notice(id: &str, description: &str, required: bool) -> NoticeKind {
+    NoticeKind::Job { id: id.into(), description: description.into(), script: None, required, body: None }
+}
+
+/// The same notice glyphs inside an open group, as Compact folds them in after the calls that
+/// started them: an image (and failed image) and video report, instructions, and a plain notice
+/// must lead with the very glyph and failure state each shows standing alone (Hex annotation `1796927034837`).
+fn notices_grouped(s: &mut App) -> (Vec<Part>, Vec<NoticeKind>) {
+    s.timeline_fx.expanded.insert("c-call_story_mark_00".into());
+    s.timeline_fx.expanded.insert("c-msg_story_mark_notice_00".into());
+    let parts = vec![
+        tool(0, "experimental_image_generate", ToolStatus::Completed, json!({ "prompt": "A seer at a desk of glowing cards", "background": true }), json!({ "jobID": "image_story_grouped" })),
+        tool(1, "read", ToolStatus::Completed, json!({ "path": "src/timeline/row.rs" }), json!({ "lines": 120 })),
+    ];
+    let notices = vec![
+        job_notice("image_story_grouped", "Image generation", false),
+        job_notice("image_story_grouped_err", "Image generation", true),
+        job_notice("video_story_grouped", "Video generation", false),
+        NoticeKind::Instructions { sources: vec!["AGENTS.md".into()] },
+        NoticeKind::Text("The release build finished on another machine".into()),
     ];
     (parts, notices)
 }
@@ -203,24 +311,25 @@ fn icon_tiles(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
     let now = (*s.now_ms).max(120_000);
     *s.now_ms = now;
     let from = s.session(parent).cloned().unwrap_or_default();
-    let push_child = |s: &mut App, k: usize, agent: &str, title: &str, created: i64, ended: Option<i64>| {
+    let push_child = |s: &mut App, k: usize, agent: &str, (provider, id): (&str, &str), title: &str, created: i64, ended: Option<i64>| {
         s.sessions.push(SessionInfo {
             id: child(k).into(),
-            parent: Some(parent.into()),
+            parent: opencode_kit::model::intern_parent(parent),
             project: from.project.clone(),
             directory: from.directory.share(),
             title: title.into(),
             agent: opencode_kit::model::intern_agent_opt(agent),
+            model: opencode_kit::model::intern_model_opt(ModelRef { provider: provider.into(), id: id.into(), variant: String::new() }),
             created,
             updated: ended.unwrap_or(now),
             idle: opencode_kit::model::OptTimestamp::from_option(ended),
             ..Default::default()
         });
     };
-    push_child(s, 10, "explore", "Trace auth token refresh", now - 12_000, None);
-    push_child(s, 11, "general", "Draft the session-store migration", now - 6_000, Some(now - 1_800));
-    push_child(s, 12, "review", "Review the session lock change", now - 31_000, None);
-    push_child(s, 13, "explore", "Build the sample project", now - 5_000, Some(now - 2_000));
+    push_child(s, 10, "explore", ("openai", "gpt-5"), "Trace auth token refresh", now - 12_000, None);
+    push_child(s, 11, "general", ("claude-agent", "opus"), "Draft the session-store migration", now - 6_000, Some(now - 1_800));
+    push_child(s, 12, "review", ("opencode", "gemini-2.5-pro"), "Review the session lock change", now - 31_000, None);
+    push_child(s, 13, "explore", ("opencode-go", "kimi-k2.5"), "Build the sample project", now - 5_000, Some(now - 2_000));
     s.running.insert(child(10));
     s.running.insert(child(12));
     s.pending.push(Pending::Permission {
@@ -231,6 +340,7 @@ fn icon_tiles(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
         message: "Allow running cargo check --workspace?".into(),
         input: Vec::new(),
         can_save: true,
+        automation: None,
         required: true,
     });
     s.kernel.slots.get_mut(&crate::subagents::SHELLS).push_running(opencode_feature_subagents::Shell {
@@ -263,6 +373,10 @@ fn icon_tiles(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
         job_with("cm_tiles_ok", Outcome::Completed, "typecheck passed (0 errors)"),
         job_with("cm_tiles_err", Outcome::Error, "Error: error[E0425]: cannot find value `tok` in this scope"),
         NoticeKind::Instructions { sources: vec!["AGENTS.md".into()] },
+        job_notice("image_story", "Image generation", false),
+        job_notice("image_story_err", "Image generation", true),
+        job_notice("video_story", "Video generation", false),
+        NoticeKind::Text("Session notice".into()),
     ];
     (parts, notices)
 }
@@ -270,11 +384,7 @@ fn icon_tiles(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
 fn anchor_now(s: &mut App) -> i64 {
     let min_ms = 240_150;
     let cur = *s.now_ms;
-    let target = if cur < min_ms {
-        min_ms
-    } else {
-        cur.div_euclid(1000) * 1000 + 150
-    };
+    let target = if cur < min_ms { min_ms } else { cur.div_euclid(1000) * 1000 + 150 };
     let shift = target - cur;
     *s.fixture_run.base_ms += shift;
     *s.now_ms = target;
@@ -295,7 +405,7 @@ fn push_story_child(
 ) {
     s.sessions.push(SessionInfo {
         id: child(k).into(),
-        parent: Some(parent.into()),
+        parent: opencode_kit::model::intern_parent(parent),
         project: from.project.clone(),
         directory: from.directory.share(),
         title: title.into(),
@@ -337,6 +447,7 @@ fn running_stack(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
         message: "Allow running cargo check --workspace?".into(),
         input: Vec::new(),
         can_save: true,
+        automation: None,
         required: true,
     });
     let sub = |k: usize, agent: &str, title: &str, status, metadata: Value| {
@@ -379,6 +490,7 @@ fn lifecycle_and_rhythm(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind
         message: "Allow running cargo check --workspace?".into(),
         input: Vec::new(),
         can_save: true,
+        automation: None,
         required: true,
     });
     let sub = |k: usize, agent: &str, title: &str, status, metadata: Value| {
@@ -462,22 +574,70 @@ fn script_expand(s: &mut App, parent: &str) -> (Vec<Part>, Vec<NoticeKind>) {
     (parts, notices)
 }
 
-fn open(s: &mut App, _tx: &mut Play<App>) {
+fn script_completes() -> (Vec<Part>, Vec<NoticeKind>) {
+    let placeholder = "Script cm_complete_01 is still running; its result will arrive in this session.";
+    let parts = vec![
+        tool(
+            50,
+            "execute",
+            ToolStatus::Completed,
+            json!({ "description": "Verify workspace bundle sizes and tree-shake report", "background": true }),
+            json!({ "jobID": "cm_complete_01", "output": placeholder }),
+        ),
+    ];
+    let notices = vec![job("cm_complete_01", Outcome::Completed)];
+    (parts, notices)
+}
+
+fn open(s: &mut App, tx: &mut Play<App>) {
     setup_open(s);
+    if *s.fixture_run.variant == 9 {
+        tx.after(1.2, |s, tx| {
+            tx.animated();
+            let parent = sid(s);
+            if let Some(t) = s.transcripts.get_mut(&parent) {
+                for m in &mut t.messages {
+                    if let Message::Notice(Notice { id, kind }) = m
+                        && id == "msg_story_mark_notice_00"
+                    {
+                        *kind = job_with(
+                            "cm_complete_01",
+                            Outcome::Completed,
+                            "{\"bundleKb\":412,\"treeShaken\":true,\"warnings\":0}",
+                        );
+                    }
+                }
+            }
+        });
+        tx.after(1.75, |s, tx| {
+            session_view::disclosure::set_in_row::<App>(
+                "ev-msg_story_mark_notice_00".into(),
+                false,
+                "ev-msg_story_mark_notice_00".into(),
+                "ev-msg_story_mark_notice_00/trigger".into(),
+                0.0,
+            )(s, tx);
+        });
+    }
 }
 
 fn setup_open(s: &mut App) {
     s.finish_stream();
     let parent = sid(s);
     let variant = *s.fixture_run.variant;
-    let tiled = matches!(variant, 5..=8);
+    if variant == 10 {
+        // Every running indicator at once, on its own tile, instead of a timeline.
+        crate::stories::stage(s, runners_view);
+        return;
+    }
+    let tiled = matches!(variant, 5..=9);
     s.settings.timeline_tiles = tiled.then_some(true);
     s.pending.clear();
     s.running.clear();
     s.kernel.slots.get_mut(&crate::subagents::SHELLS).set_running(Vec::new());
     // The Scripts and tiled variants give each report its own row; the others keep Compact's places.
     let mut detail = session_view::detail::Detail::default();
-    if matches!(variant, 3 | 5 | 6 | 7 | 8) {
+    if matches!(variant, 3 | 5 | 6 | 7 | 8 | 9) {
         detail.set(session_view::detail::Category::Notices, session_view::detail::Activity { placement: session_view::detail::Placement::Separate, expanded: false });
     }
     if tiled {
@@ -511,11 +671,13 @@ fn setup_open(s: &mut App) {
         5 => icon_tiles(s, &parent),
         6 => running_stack(s, &parent),
         8 => script_expand(s, &parent),
+        9 => script_completes(),
+        11 => notices_grouped(s),
         _ => notices(),
     };
     let answer = Assistant { id: "msg_story_marks".into(), completed: Some(*s.now_ms).into(), parts: parts.into(), ..Default::default() };
     let Some(t) = s.transcripts.get_mut(&parent) else { return };
-    if variant == 8 {
+    if matches!(variant, 8 | 9) {
         t.messages = vec![
             Message::User { id: "msg_story_expand_u".into(), text: "Run checks and collect the manifest and diff in the background.".into() },
             Message::Assistant(answer),

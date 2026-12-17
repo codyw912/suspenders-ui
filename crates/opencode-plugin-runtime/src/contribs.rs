@@ -156,8 +156,8 @@ fn push<S: DeserializeOwned + Record>(
             warn(&format!("{}: unknown key {name:?}", S::NAME));
         }
     }
-    let spec: S = data
-        .decode()
+    let json = data.to_json();
+    let spec: S = S::deserialize(&json)
         .map_err(|e| JsError::runtime(format!("{}: {e}", S::NAME)))?;
     let mut fns = BTreeMap::new();
     // A key that takes a value or a function (`enabled`) keeps only a function here; its value
@@ -175,6 +175,7 @@ fn push<S: DeserializeOwned + Record>(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const PLUGIN_MODULE: &str = r#"
 return (function(hot, contract) {
   function define(half) {
@@ -216,8 +217,16 @@ pub fn register_modules(host: &mut Host<'_>) -> JsResult<JsObj> {
         let hot_obj = JsObj::pin(ctx, hot_val)
             .ok_or_else(|| JsError::runtime("register_modules: failed to pin hot-state object"))?;
         let contract_val = ctx.new_str(spec::CONTRACT);
+        #[cfg(not(target_arch = "wasm32"))]
+        let plugin_val = crate::chunk::eval_call(
+            ctx,
+            "=@opencode/plugin",
+            PLUGIN_MODULE,
+            &[hot_val, contract_val],
+        )?;
+        #[cfg(target_arch = "wasm32")]
         let plugin_val =
-            crate::chunk::eval_call(ctx, "=@opencode/plugin", PLUGIN_MODULE, &[hot_val, contract_val])?;
+            crate::chunk::eval_call_precompiled(ctx, "=@opencode/plugin", &[hot_val, contract_val])?;
         (hot_obj, plugin_val)
     };
     host.register_module("@opencode/plugin", plugin_val);

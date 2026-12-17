@@ -1,32 +1,43 @@
 //! Non-generic changes engine entrypoints operating over `&mut dyn ReviewHost`: polling in-flight
 //! diff/file fetches, debounced event invalidation, mode/style/expand switches, and job execution.
 
-use opencode_code_view::data::review::{
-    FetchedDiffs, FetchedVcs, ReviewFetchSpec, collapsed_folders, fetch_live_diff_only, fetch_live_file_text,
-    fetch_live_vcs, load_fixture_diffs,
-};
-use opencode_code_view::{ExpandMode, FoldEvent};
+mod reads;
+
+use opencode_code_view::data::review::{ChangeList, ReviewFetchScope, fetch_live_file_text};
+use opencode_code_view::ExpandMode;
 use opencode_kit::client::Server;
-use opencode_kit::wire_error::WireKind;
 use rune::Tx;
 use rune::time::Instant;
-use rune_kit::diff::{DiffMode, Side};
+use rune_kit::diff::{DiffMode, FileStatus, Side};
 use serde_json::Value;
 
 use crate::focus::{Anchor, focus_change};
-use crate::folders::{self, expand_folder};
+use crate::folders;
 use crate::{
-    CachedVcs, ChangeMode, Load, Refresh, RefreshEffect, RefreshEvent, ReviewCacheKey,
-    ReviewHost, ReviewJob, ReviewPane, ReviewReply, dir_key,
+    CachedReview, ChangeMode, DiffWidthEffect, DiffWidthEvent, FetchedFileText, Load, Refresh,
+    RefreshEffect, RefreshEvent, ReviewCacheKey, ReviewHost, ReviewJob, ReviewPane, ReviewReply,
+    SessionReview,
+};
+
+pub use reads::{
+    ensure_session, ensure_session_summary, note_branch_updated, prefetch_vcs, refresh,
+    refresh_on_open, set_mode, set_session_mode,
+};
+use reads::{
+    apply_fetched_diffs, apply_fetched_vcs, set_session_mode_with_scope,
+    take_next_deferred_file_text,
 };
 
 /// Executes a [`ReviewJob`] off the UI thread against the live [`Server`].
 pub fn execute_job(server: &Server, job: ReviewJob) -> ReviewReply {
     match job {
-        ReviewJob::ReadFolder { session_id, path, mode, generation, url } => {
+        ReviewJob::ReadFolder { session_id, server_base, path, mode, generation, url } => {
             // Matches `REVIEW_DIFF_TIMEOUT_MS = 30_000` (`packages/gui-plugins/src/review/model.ts`).
-            let result = server.get_within(&url, std::time::Duration::from_secs(30)).map_err(|e| e.to_string());
-            ReviewReply::FolderLoaded { session_id, path, mode, generation, result }
+            let server_base = if server_base.is_empty() { server.base.clone() } else { server_base };
+            let result = server
+                .get_json_within_with(&url, std::time::Duration::from_secs(30), ChangeList::read_json_bytes)
+                .map_err(|e| e.to_string());
+            ReviewReply::FolderLoaded { session_id, server_base, path, mode, generation, result }
         }
     }
 }
@@ -34,52 +45,138 @@ pub fn execute_job(server: &Server, job: ReviewJob) -> ReviewReply {
 /// Applies a completed [`ReviewReply`] back onto `host` on the UI thread.
 pub fn apply_reply(host: &mut dyn ReviewHost, reply: ReviewReply, tx: &mut Tx) {
     match reply {
-        ReviewReply::FolderLoaded { session_id, path, mode, generation, result } => {
-            folders::apply_loaded(host, &session_id, &path, mode, generation, result, tx);
+        ReviewReply::FolderLoaded { session_id, server_base, path, mode, generation, result } => {
+            folders::apply_loaded(host, &session_id, &server_base, &path, mode, generation, result, tx);
         }
     }
 }
 
 /// Lands the reads in flight; reads again after file events while the changes show.
 pub fn poll(host: &mut dyn ReviewHost, tx: &mut Tx) -> bool {
-    let mut changed = if opencode_code_view::any_pending_docs() { crate::mobile::poll_syntax(host, tx) } else { false };
+    let mut changed = if host.review_surface_visible() && opencode_code_view::any_pending_docs() {
+        crate::mobile::poll_syntax(host, tx)
+    } else {
+        false
+    };
     if let Some((server_base, dkey, vcs)) = host.review().vcs_fetch.take()
         && apply_fetched_vcs(host, server_base, dkey, vcs)
     {
         tx.instant();
         changed = true;
     }
+    let mut pending_diff_action = None;
     if let Some(fetched) = host.review().diff_fetch.take() {
         let sid = fetched.session_id.clone();
         let (did_change, focus) = apply_fetched_diffs(host, fetched);
+        let r = host.review();
+        if !r.diff_fetch.is_busy() && r.asked.is_some() {
+            host.review_mut().asked = None;
+        }
         if did_change || focus.is_some() {
             tx.instant();
             changed = true;
+            // Defer focus/expand file-text fetches until `file_fetch.take()` drains below so
+            // `Latest::request` cannot discard a pending or completed-but-untaken reply.
+            pending_diff_action = Some((sid, focus));
         }
+    }
+    let mut drained_file_sid = None;
+    let mut drained_file_checked = false;
+    if let Some(fetched) = host.review().file_fetch.take() {
+        let same_server = host.live_server().is_some_and(|s| s.base == fetched.server_base);
+        let clear_session =
+            host.review().file_fetch_session.as_deref() == Some(fetched.session_id.as_str());
+        let matches_session = host
+            .review()
+            .sessions
+            .get(&fetched.session_id)
+            .is_some_and(|sr| matches_server(sr, &fetched.server_base));
+        if clear_session || matches_session {
+            let same_dir = same_server
+                && host
+                    .session_directory(&fetched.session_id)
+                    .is_some_and(|d| crate::dir_key(d) == fetched.dir_key);
+            let just_refreshed = pending_diff_action.as_ref().is_some_and(|(sid, _)| sid == &fetched.session_id);
+            // Only attach text while server and directory still match; otherwise fail waiting
+            // folds on the matching session so switching back does not leave them stuck.
+            let content = fetched.content.filter(|_| same_dir);
+            let review = host.review_mut();
+            if clear_session {
+                review.file_fetch_session = None;
+            }
+            let mut attached = false;
+            let updated = review.sessions.get_mut(&fetched.session_id).is_some_and(|sr| {
+                if !matches_server(sr, &fetched.server_base) {
+                    return false;
+                }
+                tx.instant();
+                sr.file_text_failures.clear_deferred();
+                let has_missing_path = |sr: &SessionReview| {
+                    sr.diffs.files().iter().enumerate().any(|(f, fd)| fd.path() == fetched.path.as_str() && needs_file_text(sr, f))
+                        || sr.diffs.file_index(&fetched.path).is_some_and(|f| needs_file_text(sr, f))
+                };
+                let was_missing = has_missing_path(sr);
+                let before = (sr.diffs.only().is_none()
+                    && sr.diffs.expand_mode() == ExpandMode::Expand)
+                    .then(|| count_missing_file_texts(sr));
+                // The ranges waiting on this file's text open as asked, or fold again without it.
+                let mut did_attach = false;
+                match &content {
+                    Some(text) => {
+                        if sr.diffs.attach_file_text(&fetched.path, text) {
+                            did_attach = true;
+                            attached = before.is_none_or(|n| count_missing_file_texts(sr) < n);
+                        }
+                        if let Some(nd) = sr.narrow.diff_mut(&fetched.path) {
+                            nd.attach_file_text(&fetched.path, text);
+                        }
+                    }
+                    None => {
+                        sr.diffs.text_failed(&fetched.path);
+                        if let Some(nd) = sr.narrow.diff_mut(&fetched.path) {
+                            nd.text_failed(&fetched.path);
+                        }
+                    }
+                }
+                let still_missing = has_missing_path(sr);
+                if !was_missing && same_dir && before.is_none_or(|n| count_missing_file_texts(sr) <= n) && !still_missing {
+                    attached = true;
+                }
+                if same_dir && !attached && !just_refreshed && sr.diffs.expand_mode() == ExpandMode::Expand && (did_attach || still_missing) {
+                    if did_attach {
+                        // An attach evicted another file under budget; stop chaining for this view.
+                        sr.file_text_failures.mark_budget_exhausted();
+                        drained_file_checked = true;
+                    } else {
+                        // Skip the failed file and advance to the next file.
+                        sr.record_failed_file_text(&fetched.path);
+                        attached = true;
+                    }
+                }
+                sr.stamp += 1;
+                true
+            });
+            if updated {
+                host.on_review_changed(&fetched.session_id);
+                changed = true;
+            }
+            if attached {
+                request_missing_file_texts(host, &fetched.session_id);
+                drained_file_checked = true;
+            }
+        }
+        drained_file_sid = Some(fetched.session_id);
+    }
+    if let Some((sid, focus)) = pending_diff_action {
         if let Some((path, anchor)) = focus {
             focus_change(host, &sid, &path, anchor.as_ref(), tx);
+        } else if !host.review().file_fetch.is_busy()
+            || host.review().file_fetch_session.as_deref() != Some(sid.as_str())
+        {
+            request_missing_file_texts(host, &sid);
         }
     }
-    if let Some((session_id, path, content)) = host.review().file_fetch.take() {
-        let updated = if let Some(sr) = host.review_mut().sessions.get_mut(&session_id) {
-            tx.instant();
-            // The ranges waiting on this file's text open as asked, or fold again without it.
-            match content {
-                Some(text) => {
-                    sr.diffs.attach_file_text(&path, &text);
-                }
-                None => sr.diffs.text_failed(&path),
-            }
-            sr.stamp += 1;
-            true
-        } else {
-            false
-        };
-        if updated {
-            host.on_review_changed(&session_id);
-            changed = true;
-        }
-    }
+    drain_idle_file_text_fetches(host, drained_file_sid.as_deref(), drained_file_checked);
     if !host.review().waiting.is_empty() {
         ask_known(host);
     }
@@ -89,15 +186,15 @@ pub fn poll(host: &mut dyn ReviewHost, tx: &mut Tx) -> bool {
             host.review().wake_due.set(None);
             RefreshEffect::None
         }
+        Refresh::Waiting(_) if !host.review_surface_visible() => {
+            host.review().wake_due.set(None);
+            host.review_mut().refresh.step(RefreshEvent::Clear)
+        }
         Refresh::Waiting(due) if now < due => {
-            let delay = due - now;
-            let clock = host.clock();
+            let (delay, clock) = (due - now, host.clock());
             let already = matches!(
                 host.review().wake_due.get(),
-                Some((armed_due, due_clock))
-                    if armed_due == due
-                        && due_clock > clock + 1e-3
-                        && due_clock - clock <= delay.as_secs_f64() + 0.5
+                Some((d, c)) if d == due && c > clock + 1e-3 && c - clock <= delay.as_secs_f64() + 0.5
             );
             if already {
                 RefreshEffect::None
@@ -118,13 +215,15 @@ pub fn poll(host: &mut dyn ReviewHost, tx: &mut Tx) -> bool {
                 && host.should_refresh_on_poll()
             {
                 let live = host.is_live();
-                ensure_session(host, &sid);
-                if !live {
-                    changed = true;
-                }
+                if host.review_surface_visible() { ensure_session(host, &sid); } else { ensure_session_summary(host, &sid); }
+                if !live { changed = true; }
             }
         }
         RefreshEffect::None | RefreshEffect::WakeNow => {}
+    }
+    if folders::reopen_expanded(host) {
+        tx.instant();
+        changed = true;
     }
     changed
 }
@@ -141,15 +240,19 @@ fn ask_known(host: &mut dyn ReviewHost) {
         .filter(|sid| host.session_directory(sid).is_some_and(|d| !d.is_empty()))
         .cloned()
         .collect();
+    let mut cleared_fetch = false;
     for sid in known {
         if host.active_session_id() == Some(sid.as_str()) {
-            ensure_session(host, &sid);
+            if host.review_surface_visible() { ensure_session(host, &sid); } else { ensure_session_summary(host, &sid); }
         } else {
             // Read again, with its saved source, when a page next shows it.
             let review = host.review_mut();
-            review.waiting.remove(&sid);
-            if let Some(old) = review.sessions.remove(&sid) { old.drop_heavy_off_ui(); }
+            cleared_fetch |= review.file_fetch_session.as_deref() == Some(sid.as_str());
+            review.remove_session(&sid);
         }
+    }
+    if cleared_fetch {
+        drain_deferred_file_texts(host);
     }
 }
 
@@ -161,42 +264,93 @@ pub fn show(host: &mut dyn ReviewHost, sid: &str, tx: &mut Tx) {
 }
 
 /// Records an incoming server event that may invalidate session diffs and schedules a debounced
-/// or immediate refresh when the changes surface is visible.
+/// refresh when a Review diff surface is visible, or an immediate lightweight summary refresh on
+/// step/execution/revert events while the side pane or a Review surface is shown.
 pub fn note_event(host: &mut dyn ReviewHost, ty: &str, data: &Value) -> bool {
-    if !matches!(
-        ty,
-        "filesystem.changed"
-            | "session.execution.succeeded"
-            | "session.step.ended"
-            | "session.revert.committed"
-    ) {
+    if !matches!(ty, "filesystem.changed" | "session.execution.succeeded" | "session.step.ended" | "session.revert.committed") {
         return false;
     }
-    host.review_mut().revision += 1;
-    if !host.review_shown() {
+    if !host.route_matches_server() {
+        invalidate_server(host);
         return false;
     }
     if host.is_live() && !event_matches_active(host, data) {
         return false;
     }
-    if ty == "filesystem.changed" && host.is_live() {
-        host.review_mut().refresh.step(RefreshEvent::Debounced(Instant::now()));
+    let fs_live = ty == "filesystem.changed" && host.is_live();
+    let visible = if fs_live { host.review_surface_visible() } else { host.review_shown() };
+    if !visible {
+        if needs_revision_bump(host.review_untracked()) {
+            host.review_mut().revision += 1;
+        }
         return false;
     }
-    host.review_mut().refresh.step(RefreshEvent::Immediate) == RefreshEffect::WakeNow
+    let review = host.review_mut();
+    review.revision += 1;
+    if fs_live {
+        review.refresh.step(RefreshEvent::Debounced(Instant::now()));
+        false
+    } else {
+        review.refresh.step(RefreshEvent::Immediate) == RefreshEffect::WakeNow
+    }
+}
+
+/// Marks sessions (and any matching in-flight diff read) bound to the currently checked-out
+/// non-routed server stale without bumping the shared [`ReviewPane::revision`], so live sessions
+/// on other servers stay valid.
+fn invalidate_server(host: &mut dyn ReviewHost) {
+    let Some(base) = host.live_server().map(|s| s.base.as_str()).filter(|b| !b.is_empty()) else {
+        return;
+    };
+    let r = host.review_untracked();
+    let rev = r.revision;
+    let on_server = |sr: &SessionReview| sr.server_base == base;
+    let stale_asked = r.asked.as_ref().is_some_and(|(sid, _, asked_rev, _)| {
+        *asked_rev >= rev && r.sessions.get(sid.as_str()).is_some_and(on_server)
+    });
+    let stale_sessions = r.sessions.values().any(|sr| {
+        on_server(sr) && sr.load.loaded_revision().is_some_and(|(_, lr)| lr >= rev)
+    });
+    if !stale_asked && !stale_sessions {
+        return;
+    }
+    let base = base.to_owned();
+    let review = host.review_mut();
+    let rev = review.revision;
+    if stale_asked {
+        review.clear_asked();
+    }
+    if stale_sessions {
+        for sr in review.sessions.values_mut() {
+            if sr.server_base == base
+                && let Load::Ready { revision, .. }
+                | Load::NoVcs { revision, .. }
+                | Load::Failed { revision, .. } = &mut sr.load
+                && *revision >= rev
+            {
+                *revision = 0;
+                sr.file_text_failures.clear_failures();
+            }
+        }
+    }
+}
+
+fn needs_revision_bump(r: &ReviewPane) -> bool {
+    let rev = r.revision;
+    r.asked.as_ref().is_some_and(|(_, _, asked_rev, _)| *asked_rev >= rev)
+        || r.sessions.values().any(|sr| sr.load.loaded_revision().is_some_and(|(_, lr)| lr >= rev))
 }
 
 fn event_matches_active(host: &dyn ReviewHost, data: &Value) -> bool {
     let Some(active_sid) = host.active_session_id() else { return false };
-    let event_sid = data["sessionID"].as_str().filter(|s| !s.is_empty());
+    fn non_empty(v: &Value) -> Option<&str> { v.as_str().filter(|s| !s.is_empty()) }
+    let event_sid = non_empty(&data["sessionID"]);
     if event_sid == Some(active_sid) {
         return true;
     }
-    let Some(cur_dir) = host.session_directory(active_sid).filter(|d| !d.is_empty()) else { return true };
-    let event_dir = data["eventLocation"]["directory"]
-        .as_str()
-        .filter(|d| !d.is_empty())
-        .or_else(|| data["directory"].as_str().filter(|d| !d.is_empty()))
+    let Some(cur_dir) = host.session_directory(active_sid).filter(|d| !d.is_empty()) else { return event_sid.is_none() };
+    let event_dir = non_empty(&data["eventLocation"]["directory"])
+        .or_else(|| non_empty(&data["directory"]))
         .or_else(|| event_sid.and_then(|sid| host.session_directory(sid)).filter(|d| !d.is_empty()));
     event_dir.is_none_or(|ed| {
         related_directory(ed, cur_dir)
@@ -206,519 +360,363 @@ fn event_matches_active(host: &dyn ReviewHost, data: &Value) -> bool {
     })
 }
 
-/// Prefetches `/api/vcs` for `directory` without blocking diff loads, matching Desktop's
-/// `location.vcs.sync({ directory })` (`packages/app/src/session/timeline/message-timeline.tsx:194`,
-/// `packages/client/src/solid/data.ts:1596`).
-pub fn prefetch_vcs(host: &mut dyn ReviewHost, directory: &str) {
-    if directory.is_empty() {
-        return;
-    }
-    let Some(srv) = host.live_server().cloned() else { return };
-    let key = (srv.base.clone(), dir_key(directory));
-    {
-        let review = host.review();
-        if review.vcs_cache.contains_key(&key) || review.vcs_asked.as_ref() == Some(&key) {
-            return;
-        }
-    }
-    let dir = directory.to_owned();
-    host.review_mut().vcs_asked = Some(key.clone());
-    host.review_mut().vcs_fetch.request((key, dir), move |((base, dkey), dir)| {
-        let fetched = fetch_live_vcs(&srv, &dir);
-        (base, dkey, fetched)
-    });
-}
-
-/// Invalidates cached VCS metadata for `directory` when `vcs.branch.updated` arrives and refreshes
-/// any shown review in that directory.
-pub fn note_branch_updated(host: &mut dyn ReviewHost, directory: &str, branch: Option<String>) {
-    let Some(srv) = host.live_server() else { return };
-    let base = srv.base.clone();
-    let dkey = dir_key(directory);
-    let sids: Vec<String> = {
-        let review = host.review_mut();
-        review.vcs_cache.remove(&(base.clone(), dkey.clone()));
-        if review.vcs_asked.as_ref().is_some_and(|k| k.0 == base && k.1 == dkey) {
-            review.vcs_asked = None;
-        }
-        review.revision += 1;
-        review.sessions.keys().cloned().collect()
-    };
-    let mut notify: Vec<String> = Vec::new();
-    for sid in sids {
-        if host.session_directory(&sid).is_some_and(|d| dir_key(d) == dkey)
-            && let Some(sr) = host.review_mut().sessions.get_mut(&sid)
-            && sr.branch_current != branch
-        {
-            sr.branch_current = branch.clone();
-            sr.stamp += 1;
-            notify.push(sid);
-        }
-    }
-    for sid in notify {
-        host.on_review_changed(&sid);
-    }
-    if host.review_shown() {
-        prefetch_vcs(host, directory);
-        host.review_mut().refresh.step(RefreshEvent::Immediate);
-    }
-}
-
-/// Refreshes `sid` when the Review panel opens or reopens: already-loaded diffs stay painted
-/// immediately while a background refresh runs (`packages/gui-plugins/src/review/model.ts:427-443`,
-/// `machine.ts:116-117, 228`).
-pub fn refresh_on_open(host: &mut dyn ReviewHost, sid: &str) {
-    let needs_bump = {
-        let review = host.review();
-        review
-            .sessions
-            .get(sid)
-            .is_some_and(|sr| sr.load.loaded_revision() == Some((sr.mode, review.revision)))
-    };
-    if needs_bump {
-        host.review_mut().revision += 1;
-    }
-    ensure_session(host, sid);
-}
-
-/// Ensures session `session_id`'s diffs are loaded for its current mode and revision.
-pub fn ensure_session(host: &mut dyn ReviewHost, session_id: &str) {
-    let directory = host.session_directory(session_id).unwrap_or_default().to_owned();
-    let wrap = host.wrap_lines();
-    let live_server = host.live_server().cloned();
-    // Desktop's `waiting` (`packages/gui-plugins/src/review/machine.ts:22-28, 50, 92`): a session
-    // the server hasn't listed yet (a subagent's page at launch) has no folder to ask about, and
-    // the server answers a request without one for its own folder. It stays loading; `poll`
-    // asks once its folder is known.
-    if live_server.is_some() && directory.is_empty() {
-        let review = host.review_mut();
-        review.refresh.step(RefreshEvent::Clear);
-        review.sessions.entry(session_id.to_owned()).or_default();
-        review.waiting.insert(session_id.to_owned());
-        return;
-    }
-    // Listed since it began to wait. The source it last chose is kept under its folder, so what
-    // was read before found none: it's read now, before anything is asked (Desktop asks for
-    // nothing until the stored state is in, `packages/gui-plugins/src/review/model.ts`).
-    if host.review_mut().waiting.remove(session_id)
-        && let Some(mode) = host.saved_mode(session_id)
-        && host.review().sessions.get(session_id).is_some_and(|sr| sr.mode != mode)
-    {
-        return set_session_mode(host, session_id, mode);
-    }
-    let active = host.active_session_id().map(str::to_owned);
-    let (diff_mode, expand_mode, rev, mode, already_loaded, hydrated) = {
-        let review = host.review_mut();
-        review.session_seq = review.session_seq.wrapping_add(1);
-        let use_seq = review.session_seq;
-        let ReviewPane { sessions, cache, vcs_cache, refresh, waiting, diff_mode, expand_mode, revision, .. } = review;
-        refresh.step(RefreshEvent::Clear);
-        waiting.remove(session_id);
-        let (diff_mode, expand_mode, rev) = (*diff_mode, *expand_mode, *revision);
-        let sr = sessions.entry(session_id.to_owned()).or_default();
-        sr.last_used = use_seq;
-        let mode = sr.mode;
-        let already_loaded = sr.load.loaded_revision() == Some((mode, rev));
-        let mut hydrated = false;
-        if already_loaded {
-            sr.diffs.set_mode(diff_mode);
-            sr.diffs.set_expand_mode(expand_mode);
-        } else if !sr.load.ready() {
-            let server_base = live_server.as_ref().map_or("", |s| s.base.as_str());
-            let dkey = dir_key(&directory);
-            let vcs_cached = (!server_base.is_empty() && !dkey.is_empty())
-                .then(|| vcs_cache.get(&(server_base.to_owned(), dkey)))
-                .flatten();
-            let cached_entry = (!server_base.is_empty())
-                .then(|| cache.get(&ReviewCacheKey::for_target(server_base, &directory, session_id, mode)))
-                .flatten();
-            if let Some(cached) = cached_entry {
-                sr.hydrate_from_cache(cached, vcs_cached, diff_mode, expand_mode, wrap);
-                hydrated = true;
-            } else if let Some(vcs) = vcs_cached
-                && (sr.branch_current != vcs.branch_current || sr.branch_default != vcs.branch_default)
-            {
-                sr.branch_current = vcs.branch_current.clone();
-                sr.branch_default = vcs.branch_default.clone();
-                sr.stamp += 1;
-                hydrated = true;
-            }
-        }
-        review.evict_inactive_sessions(session_id, active.as_deref());
-        (diff_mode, expand_mode, rev, mode, already_loaded, hydrated)
-    };
-    if hydrated {
-        host.on_review_changed(session_id);
-    }
-    if already_loaded {
-        return;
-    }
-
-    let Some(srv) = live_server else {
-        let empty = Value::Null;
-        let fixture = host.fixture_root().unwrap_or(&empty);
-        let (files, meta, listed, cur_b, def_b, texts) = load_fixture_diffs(fixture, session_id, mode);
-        {
-            let sr = host.review_mut().sessions.entry(session_id.to_owned()).or_default();
-            sr.branch_current = cur_b;
-            sr.branch_default = def_b;
-            sr.root_count = meta.len();
-            sr.land(files, meta, listed, diff_mode, expand_mode, wrap);
-            for (path, text) in texts {
-                sr.diffs.attach_file_text(&path, &text);
-            }
-            let _ = sr.load.landed(mode, rev, false);
-        }
-        host.on_review_changed(session_id);
-        return;
-    };
-
-    // Fetch `/api/vcs` concurrently on its own channel so `/api/vcs/diff` never waits on it.
-    prefetch_vcs(host, &directory);
-
-    let ask = (session_id.to_owned(), mode, rev);
-    if host.review().asked.as_ref() == Some(&ask) {
-        return;
-    }
-    let spec = {
-        let review = host.review_mut();
-        review.asked = Some(ask);
-        let (collapsed, active_path, find_query, narrow_open) = review
-            .sessions
-            .get(session_id)
-            .map(|sr| {
-                (
-                    collapsed_folders(&sr.tree),
-                    sr.active_path.clone(),
-                    sr.diffs.find_query(),
-                    sr.narrow.open_paths(),
-                )
-            })
-            .unwrap_or_default();
-        ReviewFetchSpec {
-            session_id: session_id.to_owned(),
-            directory,
-            mode,
-            revision: rev,
-            diff_mode,
-            expand_mode,
-            collapsed,
-            active_path,
-            find_query,
-            narrow_open,
-        }
-    };
-    host.trace_review_asked(session_id, rev);
-    host.review_mut()
-        .diff_fetch
-        .request(spec, move |spec| fetch_live_diff_only(&srv, spec));
-}
-
-/// Forces a fresh read for session `session_id` (e.g. pressing Retry).
-pub fn refresh(host: &mut dyn ReviewHost, session_id: &str) {
-    host.review_mut().revision += 1;
-    ensure_session(host, session_id);
-}
-
-/// Applies a completed `/api/vcs` read progressively: updates branch options immediately even
-/// while diffs are still loading, and reconciles `NoVcs` on empty diff lists.
-fn apply_fetched_vcs(host: &mut dyn ReviewHost, server_base: String, dkey: String, fetched: Option<FetchedVcs>) -> bool {
-    {
-        let review = host.review_mut();
-        if review.vcs_asked.as_ref().is_some_and(|k| k.0 == server_base && k.1 == dkey) {
-            review.vcs_asked = None;
-        }
-    }
-    let Some(vcs) = fetched else { return false };
-    let cached = CachedVcs {
-        branch_current: vcs.branch_current,
-        branch_default: vcs.branch_default,
-        lacks_provider: vcs.lacks_provider,
-    };
-    {
-        let review = host.review_mut();
-        let vcs_key = (server_base.clone(), dkey.clone());
-        if review.vcs_cache.len() >= crate::VCS_CACHE_CAP
-            && !review.vcs_cache.contains_key(&vcs_key)
-            && let Some(evict) = review.vcs_cache.keys().next().cloned()
-        {
-            review.vcs_cache.remove(&evict);
-        }
-        review.vcs_cache.insert(vcs_key, cached.clone());
-        for (k, entry) in &mut review.cache {
-            if let ReviewCacheKey::Vcs { server_base: b, directory: d, .. } = k
-                && b == &server_base
-                && d == &dkey
-            {
-                entry.branch_current = cached.branch_current.clone();
-                entry.branch_default = cached.branch_default.clone();
-                entry.no_git = cached.lacks_provider && entry.count == 0;
-            }
-        }
-    }
-    if host.live_server().is_none_or(|s| s.base != server_base) {
-        return false;
-    }
-    let matching: Vec<String> = host
-        .review()
-        .sessions
-        .keys()
-        .filter(|sid| host.session_directory(sid).is_some_and(|d| dir_key(d) == dkey))
-        .cloned()
-        .collect();
-    let mut notify: Vec<String> = Vec::new();
-    for sid in matching {
-        let mut dirty = false;
-        if let Some(sr) = host.review_mut().sessions.get_mut(&sid) {
-            if sr.branch_current != cached.branch_current || sr.branch_default != cached.branch_default {
-                sr.branch_current = cached.branch_current.clone();
-                sr.branch_default = cached.branch_default.clone();
-                dirty = true;
-            }
-            let want_no_git = cached.lacks_provider && sr.root_count == 0;
-            if let Load::Ready { mode, revision } = sr.load
-                && want_no_git
-            {
-                sr.load = Load::NoVcs { mode, revision };
-                dirty = true;
-            } else if let Load::NoVcs { mode, revision } = sr.load
-                && !want_no_git
-            {
-                sr.load = Load::Ready { mode, revision };
-                dirty = true;
-            }
-            if dirty {
-                sr.stamp += 1;
-            }
-        }
-        if dirty {
-            notify.push(sid);
-        }
-    }
-    let any = !notify.is_empty();
-    for sid in notify {
-        host.on_review_changed(&sid);
-    }
-    any
-}
-
-/// Lands a read; returns whether visible review state changed and any deferred focus target.
-fn apply_fetched_diffs(host: &mut dyn ReviewHost, fetched: FetchedDiffs) -> (bool, Option<(String, Option<Anchor>)>) {
-    let swap = Instant::now();
-    let stale_server = !fetched.server_base.is_empty() && host.live_server().is_none_or(|s| s.base != fetched.server_base);
-    if stale_server {
-        if let Ok(prepared) = fetched.changes {
-            opencode_code_view::prepared::drop_off_ui(prepared);
-        }
-        return (false, None);
-    }
-    // Desktop drops the answer of a target it no longer waits for (`machine.ts:137, 212`): a
-    // folder's changes aren't the session's once the session is in another folder, or unlisted.
-    let other_folder = fetched.mode != ChangeMode::Turn
-        && host.session_directory(&fetched.session_id).is_none_or(|d| dir_key(d) != dir_key(&fetched.directory));
-    if other_folder {
-        if let Ok(prepared) = fetched.changes {
-            opencode_code_view::prepared::drop_off_ui(prepared);
-        }
-        let review = host.review_mut();
-        if review.asked.as_ref().is_some_and(|(sid, ..)| *sid == fetched.session_id) {
-            review.asked = None;
-        }
-        review.refresh.step(RefreshEvent::Immediate);
-        return (false, None);
-    }
-    let (diff_mode, expand_mode) = (host.review().diff_mode, host.review().expand_mode);
-    let wrap = host.wrap_lines();
-    let prepared = match fetched.changes {
-        Ok(prepared) => prepared,
-        Err(e) => {
-            let what = opencode_i18n::t!("rune.review.readFailed").to_owned();
-            let offline = matches!(e.kind, WireKind::Unreachable(_) | WireKind::TimedOut);
-            let why = host.format_wire_error(&what, &e);
-            let changed = {
-                let review = host.review_mut();
-                review.session_seq = review.session_seq.wrapping_add(1);
-                let use_seq = review.session_seq;
-                let sr = review.sessions.entry(fetched.session_id.clone()).or_default();
-                sr.last_used = use_seq;
-                if sr.mode == fetched.mode {
-                    sr.load.failed_with(fetched.mode, fetched.revision, why, offline);
-                    sr.stamp += 1;
-                    true
-                } else {
-                    false
-                }
-            };
-            if changed {
-                host.on_review_changed(&fetched.session_id);
-            }
-            return (changed, None);
-        }
-    };
-    let active = host.active_session_id().map(str::to_owned);
-    let (changed, reopen, file_count, focus) = {
-        let review = host.review_mut();
-        let vcs = (!fetched.server_base.is_empty() && !fetched.directory.is_empty())
-            .then(|| review.vcs_cache.get(&(fetched.server_base.clone(), dir_key(&fetched.directory))).cloned())
-            .flatten();
-        let branch_current = fetched.branch_current.or_else(|| vcs.as_ref().and_then(|v| v.branch_current.clone()));
-        let branch_default = fetched.branch_default.or_else(|| vcs.as_ref().and_then(|v| v.branch_default.clone()));
-        let no_git = fetched.no_git || (vcs.as_ref().is_some_and(|v| v.lacks_provider) && prepared.count == 0);
-        let cache_key = (!fetched.server_base.is_empty()).then(|| ReviewCacheKey::for_target(&fetched.server_base, &fetched.directory, &fetched.session_id, fetched.mode));
-        // Only skip replacing an unchanged cache entry for per-session `Turn` keys; shared `Vcs`
-        // keys always update the shared `Rc` entry so another session's stale diff is never kept.
-        let skip_unchanged_cache = matches!(&cache_key, Some(k @ ReviewCacheKey::Turn { .. }) if review.cache.contains_key(k));
-        review.session_seq = review.session_seq.wrapping_add(1);
-        let (applied, file_count) = {
-            let ReviewPane { sessions, cache, session_seq, .. } = review;
-            let sr = sessions.entry(fetched.session_id.clone()).or_default();
-            sr.last_used = *session_seq;
-            if sr.mode != fetched.mode {
-                opencode_code_view::prepared::drop_off_ui(prepared);
-                return (false, None);
-            }
-            let existing = cache_key.as_ref().and_then(|k| cache.get(k));
-            let applied = sr.apply_prepared(prepared, (fetched.mode, fetched.revision, no_git, cache_key.is_some(), skip_unchanged_cache), (branch_current, branch_default), (diff_mode, expand_mode, wrap), existing);
-            (applied, sr.diffs.files().len())
-        };
-        if let Some(key) = cache_key {
-            if let Some(entry) = applied.cache { review.store_cache(key, entry); }
-            else if !applied.within_budget { if let Some(old) = review.cache.remove(&key) { old.drop_heavy_off_ui(); } }
-            else if skip_unchanged_cache { review.touch_cache(&key); }
-        }
-        review.evict_inactive_sessions(&fetched.session_id, active.as_deref());
-        (applied.changed, applied.reopen, file_count, applied.focus)
-    };
-    for folder in reopen {
-        expand_folder(host, &fetched.session_id, &folder, true);
-    }
-    host.trace_review_landed(&fetched.session_id, fetched.revision, swap, file_count);
-    if changed {
-        host.on_review_changed(&fetched.session_id);
-    }
-    (changed, focus)
-}
-
-/// Compares `mode` in the routed session's review.
-pub fn set_mode(host: &mut dyn ReviewHost, mode: ChangeMode) {
-    let Some(sid) = host.active_session_id().map(str::to_owned) else { return };
-    set_session_mode(host, &sid, mode);
-}
-
-/// Switches session `sid`'s change source (`git`, `branch`, or `turn`) and ensures its diffs load.
-pub fn set_session_mode(host: &mut dyn ReviewHost, sid: &str, mode: ChangeMode) {
-    let directory = host.session_directory(sid).unwrap_or_default().to_owned();
-    let server_base = host.live_server().map(|s| s.base.clone()).unwrap_or_default();
-    let wrap = host.wrap_lines();
-    let changed = {
-        let ReviewPane { sessions, cache, vcs_cache, asked, diff_mode, expand_mode, .. } = host.review_mut();
-        let (diff_mode, expand_mode) = (*diff_mode, *expand_mode);
-        let sr = sessions.entry(sid.to_owned()).or_default();
-        if sr.mode != mode {
-            sr.mode = mode;
-            let cached_entry = (!server_base.is_empty())
-                .then(|| cache.get(&ReviewCacheKey::for_target(&server_base, &directory, sid, mode)))
-                .flatten();
-            if let Some(cached) = cached_entry {
-                let dkey = dir_key(&directory);
-                let vcs_cached = (!dkey.is_empty()).then(|| vcs_cache.get(&(server_base, dkey))).flatten();
-                sr.hydrate_from_cache(cached, vcs_cached, diff_mode, expand_mode, wrap);
-            } else {
-                sr.clear_for_mode_switch();
-            }
-            *asked = None;
-            true
-        } else {
-            false
-        }
-    };
-    if changed {
-        host.on_review_changed(sid);
-    }
-    ensure_session(host, sid);
-}
-
-/// Sets the diff layout style (`DiffMode::Unified` or `DiffMode::Split`) across every session.
+/// Sets the user's preferred diff layout style (`DiffMode::Unified` or `DiffMode::Split`)
+/// across every session, applying each session's [`SessionReview::effective_diff_mode`].
 pub fn set_diff_mode(host: &mut dyn ReviewHost, mode: DiffMode) {
     if host.review().diff_mode == mode {
         return;
     }
-    let review = host.review_mut();
-    review.diff_mode = mode;
-    for sr in review.sessions.values_mut() {
-        sr.diffs.set_mode(mode);
-        sr.stamp += 1;
+    host.review_mut().diff_mode = mode;
+    stamp_all_sessions(host, |sr| {
+        let effective = sr.effective_diff_mode(mode);
+        sr.diffs.set_mode(effective);
+    });
+}
+
+/// Records the rendered review diff pane width (in logical points) for session `sid` and switches
+/// only that session's diff between [`DiffMode::Unified`] (`< 680 pt`) and the user's saved
+/// [`ReviewPane::diff_mode`] (`>= 682 pt`) without mutating `ReviewPane::diff_mode` or
+/// interfering with other sessions' panes. While `flight_active` is `true`, holds the current
+/// [`DiffWidthMode`] and stashes `width` in [`SessionReview::deferred_pane_width`] (without
+/// dirtying `ReviewPane`) so it resolves cleanly once settled. Returns `true` when rendered diffs
+/// changed mode and need a redraw.
+pub fn set_pane_width(
+    host: &mut dyn ReviewHost,
+    sid: &str,
+    width: f32,
+    flight_active: bool,
+) -> bool {
+    let live_base = host.live_server().map(|s| s.base.as_str());
+    let review = host.review();
+    let Some(sr) = review.session_for(sid, live_base) else {
+        return false;
+    };
+    if flight_active && width.is_finite() && width > 0.0 {
+        sr.deferred_pane_width.set(Some(width));
+    } else if !flight_active {
+        sr.deferred_pane_width.set(None);
     }
+    let mut next_width = sr.diff_width;
+    if next_width.step(DiffWidthEvent::Measured { width, flight_active })
+        == DiffWidthEffect::Unchanged
+    {
+        return false;
+    }
+    let preferred = review.diff_mode;
+    let prev_effective = sr.effective_diff_mode(preferred);
+    let next_effective = next_width.effective(preferred);
+    let live_base = live_base.map(str::to_owned);
+    let Some(sr_mut) = host.review_mut().session_for_mut(sid, live_base.as_deref()) else {
+        return false;
+    };
+    sr_mut.diff_width = next_width;
+    if prev_effective == next_effective {
+        return false;
+    }
+    sr_mut.diffs.set_mode(next_effective);
+    sr_mut.stamp += 1;
+    true
+}
+
+/// Pre-seeds session `sid`'s [`DiffWidthMode`] from an estimated settled panel width when no
+/// deferred measured layout width is pending and the estimate changed since the last seed or
+/// authoritative measurement (never clobbering a pending or conflicting real measurement).
+pub fn seed_pane_width(host: &mut dyn ReviewHost, sid: &str, width: f32) -> bool {
+    if !width.is_finite() || width <= 0.0 {
+        return false;
+    }
+    let Some(sr) = host.review().session_for(sid, host.live_server().map(|s| s.base.as_str())) else {
+        return false;
+    };
+    if sr.deferred_pane_width.get().is_some() {
+        return false;
+    }
+    let bits = Some(width.to_bits());
+    if sr.seeded_pane_width.get() == bits {
+        return false;
+    }
+    sr.seeded_pane_width.set(bits);
+    set_pane_width(host, sid, width, false)
+}
+
+/// Flushes any [`SessionReview::deferred_pane_width`] measurements recorded during an active
+/// horizontal layout flight or divider drag once settled. Returns `true` when any session's
+/// rendered diff changed mode and needs a redraw.
+pub fn flush_deferred_pane_widths(host: &mut dyn ReviewHost) -> bool {
+    let expected = host.live_server().map_or("", |s| s.base.as_str());
+    let pending: Vec<(String, f32)> = host
+        .review()
+        .sessions
+        .iter()
+        .filter(|(_, sr)| sr.server_base == expected)
+        .filter_map(|(sid, sr)| sr.deferred_pane_width.take().map(|w| (sid.clone(), w)))
+        .collect();
+    let mut changed = false;
+    for (sid, width) in pending {
+        changed |= set_pane_width(host, &sid, width, false);
+    }
+    changed
 }
 
 /// Steps the unchanged-context expand mode across every session, requesting full file text when
 /// unfolding if needed.
 pub fn set_expand_mode(host: &mut dyn ReviewHost, mode: ExpandMode) {
-    let (next, event) = host.review().expand_mode.step(mode);
-    let Some(event) = event else { return };
-    host.review_mut().expand_mode = next;
-    if event == FoldEvent::Unfold
+    if host.review().expand_mode == mode {
+        return;
+    }
+    host.review_mut().expand_mode = mode;
+    let clear_failures = mode == ExpandMode::Expand;
+    stamp_all_sessions(host, |sr| {
+        sr.diffs.set_expand_mode(mode);
+        sr.narrow.set_expand_mode(mode);
+        if clear_failures {
+            sr.file_text_failures.clear();
+        } else {
+            sr.file_text_failures.clear_deferred();
+        }
+    });
+    if mode == ExpandMode::Expand
         && let Some(sid) = host.active_session_id().map(str::to_owned)
     {
         request_missing_file_texts(host, &sid);
     }
-    for sr in host.review_mut().sessions.values_mut() {
-        sr.diffs.set_expand_mode(next);
-        sr.stamp += 1;
-    }
 }
 
-fn request_missing_file_texts(host: &mut dyn ReviewHost, session_id: &str) {
-    let Some(srv) = host.live_server().cloned() else { return };
-    let directory = host.session_directory(session_id).unwrap_or_default().to_owned();
-    let missing = {
-        let Some(sr) = host.review().sessions.get(session_id) else { return };
-        let shown = sr
-            .diffs
-            .only()
-            .map_or_else(|| (0..sr.diffs.files().len()).collect::<Vec<_>>(), |f| vec![f]);
-        shown
-            .into_iter()
-            .find(|&f| !sr.diffs.has_full_text(f))
-            .map(|f| sr.diffs.files()[f].path().to_owned())
+fn spawn_file_text_fetch(
+    host: &mut dyn ReviewHost,
+    srv: Server,
+    sid: String,
+    directory: String,
+    path: String,
+) {
+    let server_base = srv.base.clone();
+    let dir_key = crate::dir_key(&directory);
+    let review = host.review_mut();
+    review.file_fetch_session = Some(sid.clone());
+    review.file_fetch.request(
+        (sid, server_base, dir_key, directory, path),
+        move |(session_id, server_base, dir_key, dir, path)| {
+            let content = fetch_live_file_text(&srv, &dir, &path);
+            FetchedFileText { session_id, server_base, dir_key, path, content }
+        },
+    );
+}
+
+/// Re-hydrates a reclaimed, summary-only, or stale-revision session (when no full diff fetch is
+/// in flight and not waiting on server listing) once Review, narrow Changes, or a mounted
+/// `ui.diffView` is visible for `sid`.
+pub fn rehydrate_if_reclaimed(host: &mut dyn ReviewHost, sid: &str, tx: &mut Tx) -> bool {
+    let needs = {
+        let r = host.review();
+        let full_in_flight = r.diff_fetch.is_pending()
+            && r.asked.as_ref().is_some_and(|(_, _, _, scope)| *scope == ReviewFetchScope::Full);
+        let idle_refresh = matches!(r.refresh, Refresh::Idle);
+        let rev = r.revision;
+        !full_in_flight
+            && !r.waiting.contains(sid)
+            && r.sessions.get(sid).is_some_and(|sr| {
+                sr.needs_full_hydration()
+                    || (idle_refresh && !sr.satisfies_read(sr.mode, rev, ReviewFetchScope::Full))
+            })
     };
-    if let Some(path) = missing {
-        let sid = session_id.to_owned();
-        host.review_mut()
-            .file_fetch
-            .request((sid, directory, path), move |(sid, dir, path)| {
-                let content = fetch_live_file_text(&srv, &dir, &path);
-                (sid, path, content)
-            });
+    if !needs || (host.is_live() && host.session_directory(sid).is_none_or(str::is_empty)) {
+        return false;
     }
+    ensure_session(host, sid);
+    tx.instant();
+    true
 }
 
-/// Loads the whole text of file `f` of the active session's review, which a fold waits on
-/// (`FoldEffect::FetchText`); without a server to ask, the fold gives up at once.
-pub fn request_file_text(host: &mut dyn ReviewHost, f: usize) {
-    let Some(sid) = host.active_session_id().map(str::to_owned) else { return };
-    let Some(path) = host
-        .review()
-        .sessions
-        .get(&sid)
-        .and_then(|sr| sr.diffs.files().get(f))
-        .map(|fd| fd.path().to_owned())
-    else {
+fn missing_file_range(sr: &SessionReview) -> std::ops::Range<usize> {
+    let len = sr.diffs.files().len();
+    sr.diffs.only().map_or(0..len, |f| f..f.saturating_add(1).min(len))
+}
+
+fn needs_file_text(sr: &SessionReview, f: usize) -> bool {
+    let fd = &sr.diffs.files()[f];
+    !sr.diffs.can_expand(f)
+        && fd.status != FileStatus::Deleted
+        && !fd.binary
+        && !fd.hunks.is_empty()
+        && (0..=fd.hunks.len()).any(|g| {
+            let hidden = sr.diffs.hidden(f, g);
+            hidden.is_some_and(|n| n > 0) || (hidden.is_none() && fd.status != FileStatus::Added)
+        })
+}
+
+fn count_missing_file_texts(sr: &SessionReview) -> usize {
+    missing_file_range(sr).filter(|&f| needs_file_text(sr, f)).count()
+}
+
+fn matches_server(sr: &SessionReview, server_base: &str) -> bool {
+    sr.server_base.is_empty() || sr.server_base == server_base
+}
+
+fn next_unblocked_file(sr: &SessionReview) -> Option<&str> {
+    if sr.file_text_failures.is_budget_exhausted() {
+        return None;
+    }
+    let files = sr.diffs.files();
+    missing_file_range(sr)
+        .find(|&f| needs_file_text(sr, f) && !sr.file_text_failures.is_blocked(f))
+        .map(|f| files[f].path())
+}
+
+fn first_missing_file_text<'a>(sr: &'a SessionReview, server_base: &str) -> Option<&'a str> {
+    (sr.diffs.expand_mode() == ExpandMode::Expand && matches_server(sr, server_base))
+        .then(|| next_unblocked_file(sr))
+        .flatten()
+}
+
+fn has_deferred_file_texts(review: &ReviewPane) -> bool {
+    review.sessions.values().any(|sr| sr.file_text_failures.is_deferred())
+}
+
+fn request_next_deferred_file_text(
+    host: &mut dyn ReviewHost,
+    skip_a: Option<&str>,
+    skip_b: Option<&str>,
+) {
+    if !has_deferred_file_texts(host.review()) {
         return;
-    };
-    let Some(srv) = host.live_server().cloned() else {
-        if let Some(sr) = host.review_mut().sessions.get_mut(&sid) {
-            sr.diffs.text_failed(&path);
+    }
+    let Some(srv) = host.live_server() else {
+        for sr in host.review_mut().sessions.values_mut() {
+            sr.file_text_failures.clear_deferred();
         }
         return;
     };
-    let directory = host.session_directory(&sid).unwrap_or_default().to_owned();
-    host.review_mut()
-        .file_fetch
-        .request((sid, directory, path), move |(sid, dir, path)| {
-            let content = fetch_live_file_text(&srv, &dir, &path);
-            (sid, path, content)
-        });
+    if host.review().file_fetch.is_busy() {
+        return;
+    }
+    let srv = srv.clone();
+    if let Some((sid, dir, path)) = take_next_deferred_file_text(host, &srv.base, skip_a, skip_b) {
+        spawn_file_text_fetch(host, srv, sid, dir, path);
+    }
+}
+
+fn drain_deferred_file_texts(host: &mut dyn ReviewHost) {
+    drain_idle_file_text_fetches(host, None, false);
+}
+
+fn drain_idle_file_text_fetches(
+    host: &mut dyn ReviewHost,
+    drained_file_sid: Option<&str>,
+    drained_file_checked: bool,
+) {
+    let review = host.review();
+    if (drained_file_sid.is_none() && !has_deferred_file_texts(review))
+        || review.file_fetch.is_busy()
+    {
+        return;
+    }
+    let skip_drained = drained_file_sid.filter(|_| drained_file_checked);
+    let check_visible = drained_file_sid.is_some() && host.review_surface_visible();
+    let active = host
+        .active_session_id()
+        .filter(|&id| {
+            skip_drained != Some(id)
+                && (check_visible
+                    || review
+                        .sessions
+                        .get(id)
+                        .is_some_and(|sr| sr.file_text_failures.is_deferred()))
+        })
+        .map(str::to_owned);
+    if let Some(active) = active.as_deref() {
+        request_missing_file_texts(host, active);
+    }
+    if !host.review().file_fetch.is_busy() {
+        request_next_deferred_file_text(host, skip_drained, active.as_deref());
+    }
+}
+
+/// When `ExpandMode::Expand` is active on `session_id` and a shown file lacks whole-file text,
+/// fetches it from the matching live server (skipping files that already failed in this view) or
+/// defers `session_id` until another session's in-flight file fetch drains.
+pub fn request_missing_file_texts(host: &mut dyn ReviewHost, session_id: &str) {
+    let Some(srv) = host.live_server() else { return };
+    let review = host.review();
+    let Some(sr) = review.sessions.get(session_id) else { return };
+    let was_deferred = sr.file_text_failures.is_deferred();
+    let missing = host
+        .session_directory(session_id)
+        .filter(|d| !d.is_empty())
+        .and_then(|dir| first_missing_file_text(sr, &srv.base).map(|path| (dir, path)));
+    let Some((dir, path)) = missing else {
+        if was_deferred && let Some(sr) = host.review_mut().sessions.get_mut(session_id) {
+            sr.file_text_failures.clear_deferred();
+        }
+        return;
+    };
+    if review.file_fetch.is_busy() && review.file_fetch_session.as_deref() != Some(session_id) {
+        if !was_deferred && let Some(sr) = host.review_mut().sessions.get_mut(session_id) {
+            sr.defer_file_text();
+        }
+        return;
+    }
+    let (srv, dir, path) = (srv.clone(), dir.to_owned(), path.to_owned());
+    if was_deferred && let Some(sr) = host.review_mut().sessions.get_mut(session_id) {
+        sr.file_text_failures.clear_deferred();
+    }
+    spawn_file_text_fetch(host, srv, session_id.to_owned(), dir, path);
+}
+
+/// Loads the whole text of file `f` of the active session's review, which a fold waits on
+/// (`FoldEffect::FetchText`); without a matching server and session directory to ask, the fold
+/// gives up at once.
+pub fn request_file_text(host: &mut dyn ReviewHost, f: usize) {
+    let Some(sid) = host.active_session_id().map(str::to_owned) else { return };
+    let Some((path, target)) = host.review().sessions.get(&sid).and_then(|sr| {
+        let path = sr.diffs.files().get(f)?.path().to_owned();
+        let target = host
+            .live_server()
+            .filter(|srv| matches_server(sr, &srv.base))
+            .and_then(|srv| {
+                host.session_directory(&sid)
+                    .filter(|d| !d.is_empty())
+                    .map(|dir| (srv.clone(), dir.to_owned()))
+            });
+        Some((path, target))
+    }) else {
+        return;
+    };
+    let Some((srv, dir)) = target else {
+        if let Some(sr) = host.review_mut().sessions.get_mut(&sid) {
+            sr.diffs.text_failed(&path);
+            if let Some(nd) = sr.narrow.diff_mut(&path) {
+                nd.text_failed(&path);
+            }
+        }
+        return;
+    };
+    let prev_to_defer = {
+        let review = host.review();
+        review
+            .file_fetch_session
+            .as_deref()
+            .filter(|&id| {
+                review.file_fetch.is_busy()
+                    && id != sid.as_str()
+                    && review.sessions.get(id).is_some_and(|sr| {
+                        sr.diffs.expand_mode() == ExpandMode::Expand && matches_server(sr, &srv.base)
+                    })
+                    && host.session_directory(id).is_some_and(|d| !d.is_empty())
+            })
+            .map(str::to_owned)
+    };
+    {
+        let review = host.review_mut();
+        if let Some(prev_id) = prev_to_defer
+            && let Some(sr) = review.sessions.get_mut(&prev_id)
+        {
+            sr.defer_file_text();
+        }
+        if let Some(sr) = review.sessions.get_mut(&sid) {
+            sr.file_text_failures.clear_file(f);
+        }
+    }
+    spawn_file_text_fetch(host, srv, sid, dir, path);
 }
 
 /// Opens the review of `sid` (the MCP `open_diff` tool, a tool step's change), in `mode` and
@@ -737,33 +735,16 @@ pub fn open_for_session(
     }
     host.show_review_tab(sid, false, tx);
     if let Some(m) = mode {
-        set_session_mode(host, sid, m);
+        set_session_mode_with_scope(host, sid, m, ReviewFetchScope::Full);
     } else {
         refresh_on_open(host, sid);
     }
-    if let Some(p) = path {
-        let anchor = line.map(|n| Anchor { side: Side::New, text: String::new(), near: Some(n.max(1)) });
-        let defer = {
-            let rev = host.review().revision;
-            if let Some(sr) = host.review_mut().sessions.get_mut(sid) {
-                match &mut sr.load {
-                    Load::Loading { focus } => {
-                        *focus = Some((p.to_owned(), anchor.clone()));
-                        true
-                    }
-                    Load::Ready { revision, .. } if *revision != rev && !sr.listed.iter().any(|l| l == p) => {
-                        sr.pending_focus = Some((p.to_owned(), anchor.clone()));
-                        true
-                    }
-                    _ => false,
-                }
-            } else {
-                false
-            }
-        };
-        if !defer {
-            focus_change(host, sid, p, anchor.as_ref(), tx);
-        }
+    let Some(p) = path else { return };
+    let anchor = line.map(|n| Anchor { side: Side::New, text: String::new(), near: Some(n.max(1)) });
+    let rev = host.review().revision;
+    let defer = host.review_mut().sessions.get_mut(sid).is_some_and(|sr| sr.defer_focus(p, anchor.as_ref(), Some(rev)));
+    if !defer {
+        focus_change(host, sid, p, anchor.as_ref(), tx);
     }
 }
 
@@ -771,9 +752,14 @@ pub fn open_for_session(
 pub fn sync_narrow_wrap(host: &mut dyn ReviewHost) {
     let wrap = host.wrap_lines();
     if host.review().sessions.values().any(|sr| sr.narrow.wraps_otherwise(wrap)) {
-        for sr in host.review_mut().sessions.values_mut() {
-            sr.narrow.set_wrap(wrap);
-        }
+        host.review_mut().sessions.values_mut().for_each(|sr| sr.narrow.set_wrap(wrap));
+    }
+}
+
+fn stamp_all_sessions(host: &mut dyn ReviewHost, mut f: impl FnMut(&mut SessionReview)) {
+    for sr in host.review_mut().sessions.values_mut() {
+        f(sr);
+        sr.stamp += 1;
     }
 }
 
@@ -782,16 +768,25 @@ fn related_directory(a: &str, b: &str) -> bool {
 }
 
 impl ReviewPane {
-    /// Approximate heap bytes retained by open session diffs and cached review snapshots.
+    /// Approximate heap bytes retained by open session diffs, change trees, file metadata, narrow
+    /// diffs, untracked folder maps, cached review snapshots, and VCS metadata (deduplicating
+    /// shared `Rc`/`Arc` allocations via `seen`).
     pub fn estimated_bytes(&self) -> usize {
         let mut seen = std::collections::HashSet::new();
-        let sessions = self.sessions.values().fold(0usize, |a, sr| {
-            let listed = sr.listed.iter().fold(sr.listed.capacity().saturating_mul(std::mem::size_of::<String>()), |b, s| b.saturating_add(s.capacity()));
-            a.saturating_add(sr.diffs.estimated_bytes_dedup(&mut seen)).saturating_add(listed)
+        let sessions_base = self.sessions.capacity().saturating_mul(
+            std::mem::size_of::<String>() + std::mem::size_of::<SessionReview>() + 1,
+        );
+        let sessions = self.sessions.iter().fold(sessions_base, |a, (sid, sr)| {
+            a.saturating_add(crate::reclaim::session_extra_bytes(sid.capacity(), sr, &mut seen))
         });
-        self.cache.values().fold(sessions, |a, c| {
-            let uniq = if !c.files.is_empty() && seen.insert(std::rc::Rc::as_ptr(&c.files) as usize) { c.bytes } else { 0 };
-            a.saturating_add(uniq)
-        })
+        let cache_base = self.cache.capacity().saturating_mul(
+            std::mem::size_of::<ReviewCacheKey>() + std::mem::size_of::<CachedReview>() + 1,
+        );
+        let cache = self.cache.iter().fold(cache_base, |a, (k, c)| {
+            a.saturating_add(crate::reclaim::cache_entry_bytes(k, c, &mut seen))
+        });
+        sessions
+            .saturating_add(cache)
+            .saturating_add(crate::reclaim::vcs_cache_bytes(&self.vcs_cache))
     }
 }

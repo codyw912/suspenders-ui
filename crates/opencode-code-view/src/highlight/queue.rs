@@ -1,6 +1,7 @@
 //! Explicit background syntax-stepping queue state machine, in-flight job fencing,
 //! deferred non-blocking pool removals, and cross-platform window waker registry.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
@@ -14,7 +15,7 @@ const MAX_WAKERS: usize = 16;
 static SETTLED_EPOCH: AtomicU64 = AtomicU64::new(0);
 static HAS_REMOVALS: AtomicBool = AtomicBool::new(false);
 static QUEUE: OnceLock<Mutex<JobQueue>> = OnceLock::new();
-static WAKERS: OnceLock<Mutex<Vec<rune::Waker>>> = OnceLock::new();
+static WAKERS: OnceLock<Mutex<VecDeque<rune::Waker>>> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
 static WORKER_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
@@ -66,24 +67,35 @@ pub(super) enum WorkerPhase {
     Running,
 }
 
+/// Distinguishes user/viewport highlight requests from silent background compaction drains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JobKind {
+    Viewport,
+    #[cfg(not(target_arch = "wasm32"))]
+    BackgroundDrain,
+}
+
 pub(super) struct StepRequest {
     pub(super) key: SessionKey,
     pub(super) lang: &'static str,
     pub(super) content_id: u64,
     pub(super) base_line: u32,
     /// Dropped once staged into a `SyntaxSession`'s linear memory.
-    pub(super) source: Option<Arc<String>>,
+    pub(super) source: Option<Arc<str>>,
     /// Exclusive 0-based line index inside the session needed for the requested viewport chunk.
     pub(super) target_end: usize,
     /// Monotonic enqueue sequence: preserved on `Requeue` so one document finishes settling
     /// instead of alternating with an older peer, while a newer scroll still preempts it.
     pub(super) seq: u64,
+    /// Explicit job classification so background drains never masquerade as viewport requests.
+    pub(super) kind: JobKind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CancelFilter {
     File(u64),
     DiffDoc(u64),
+    Key(SessionKey),
     Exact(SessionKey, u64),
     All,
 }
@@ -93,6 +105,7 @@ impl CancelFilter {
         match self {
             Self::File(id) => key == SessionKey::File(id),
             Self::DiffDoc(doc) => matches!(key, SessionKey::Diff { doc: d, .. } if d == doc),
+            Self::Key(k) => key == k,
             Self::Exact(k, cid) => key == k && content_id == cid,
             Self::All => true,
         }
@@ -128,11 +141,17 @@ impl Drop for ActiveGuard {
 
 pub(super) enum QueueEvent {
     Enqueue(StepRequest),
-    /// Non-evicting, low-priority (`seq = 0`) recovery insert for orphaned `Pending` chunks.
+    /// Non-evicting, low-priority (`seq = 0`) recovery or background-drain insert.
     EnqueueRecovery(StepRequest),
     Requeue(StepRequest),
+    /// Atomic non-evicting requeue of a low-priority `BackgroundDrain` slice from an active worker
+    /// job (`active_id`), verifying cancellation, newer content, and free capacity under one lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    TryRequeueDrain { req: StepRequest, active_id: u64 },
     Cancel { filter: CancelFilter, record_removal: bool },
     PopNext,
+    #[cfg(not(target_arch = "wasm32"))]
+    ResetIdle,
     #[cfg(target_arch = "wasm32")]
     FinishWasmSlice,
 }
@@ -151,8 +170,10 @@ struct JobQueue {
     phase: WorkerPhase,
     next_seq: u64,
     next_active_id: u64,
-    /// Ordered ascending by `seq` (highest `seq` sits at the back and pops next).
-    jobs: Vec<StepRequest>,
+    /// Ordered ascending by `seq` (highest `seq` sits at the back and pops next). A ring
+    /// buffer, so the low-priority recovery insert and the oldest-job eviction at the front are
+    /// O(1) instead of shifting every queued job.
+    jobs: VecDeque<StepRequest>,
     /// In-flight jobs executing outside the `POOL` lock (worker step or prewarm).
     active: Vec<ActiveJob>,
     /// Deferred pool removals queued by non-blocking UI callers when `POOL` is contended.
@@ -206,7 +227,7 @@ fn step_queue(state: &mut JobQueue, event: QueueEvent) -> QueueEffect {
             }
             state.jobs.retain(|j| j.key != req.key);
             req.seq = 0;
-            state.jobs.insert(0, req);
+            state.jobs.push_front(req);
             if state.phase == WorkerPhase::Idle {
                 state.phase = WorkerPhase::Running;
                 QueueEffect::KickWorker
@@ -216,6 +237,40 @@ fn step_queue(state: &mut JobQueue, event: QueueEvent) -> QueueEffect {
         }
         QueueEvent::Requeue(req) => {
             upsert_job(&mut state.jobs, req);
+            QueueEffect::None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        QueueEvent::TryRequeueDrain { mut req, active_id } => {
+            let cancelled = state
+                .active
+                .iter()
+                .find(|a| a.id == active_id)
+                .is_none_or(|a| a.cancelled);
+            if cancelled {
+                return QueueEffect::None;
+            }
+            let already_live = state
+                .jobs
+                .iter()
+                .any(|j| j.key == req.key && j.content_id >= req.content_id)
+                || state.active.iter().any(|a| {
+                    a.id != active_id
+                        && !a.cancelled
+                        && a.key == req.key
+                        && a.content_id >= req.content_id
+                });
+            let other_active = state
+                .active
+                .iter()
+                .filter(|a| a.id != active_id && !a.cancelled)
+                .count();
+            if already_live || state.jobs.len().saturating_add(other_active) >= MAX_PENDING_JOBS {
+                return QueueEffect::None;
+            }
+            state.jobs.retain(|j| j.key != req.key);
+            req.seq = 0;
+            req.kind = JobKind::BackgroundDrain;
+            state.jobs.push_front(req);
             QueueEffect::None
         }
         QueueEvent::Cancel { filter, record_removal } => {
@@ -242,7 +297,7 @@ fn step_queue(state: &mut JobQueue, event: QueueEvent) -> QueueEffect {
             }
             QueueEffect::Cancelled(cleared)
         }
-        QueueEvent::PopNext => match state.jobs.pop() {
+        QueueEvent::PopNext => match state.jobs.pop_back() {
             Some(job) => {
                 state.next_active_id = state.next_active_id.saturating_add(1);
                 let id = state.next_active_id;
@@ -259,6 +314,11 @@ fn step_queue(state: &mut JobQueue, event: QueueEvent) -> QueueEffect {
                 QueueEffect::Job(None)
             }
         },
+        #[cfg(not(target_arch = "wasm32"))]
+        QueueEvent::ResetIdle => {
+            state.phase = WorkerPhase::Idle;
+            QueueEffect::None
+        }
         #[cfg(target_arch = "wasm32")]
         QueueEvent::FinishWasmSlice => {
             if state.jobs.is_empty() {
@@ -271,7 +331,7 @@ fn step_queue(state: &mut JobQueue, event: QueueEvent) -> QueueEffect {
     }
 }
 
-fn upsert_job(jobs: &mut Vec<StepRequest>, req: StepRequest) {
+fn upsert_job(jobs: &mut VecDeque<StepRequest>, req: StepRequest) {
     if let Some(pos) = jobs.iter().position(|j| j.key == req.key) {
         let same = jobs[pos].content_id == req.content_id
             && jobs[pos].lang == req.lang
@@ -279,6 +339,10 @@ fn upsert_job(jobs: &mut Vec<StepRequest>, req: StepRequest) {
         if same {
             jobs[pos].target_end = jobs[pos].target_end.max(req.target_end);
             jobs[pos].seq = jobs[pos].seq.max(req.seq);
+            #[cfg(not(target_arch = "wasm32"))]
+            if req.kind == JobKind::Viewport {
+                jobs[pos].kind = JobKind::Viewport;
+            }
             if jobs[pos].source.is_none() {
                 jobs[pos].source = req.source;
             }
@@ -287,14 +351,15 @@ fn upsert_job(jobs: &mut Vec<StepRequest>, req: StepRequest) {
         } else {
             return;
         }
-        jobs.sort_by_key(|j| j.seq);
+        // Stable sort: equal-`seq` recovery jobs (`seq = 0`) keep their queue order.
+        jobs.make_contiguous().sort_by_key(|j| j.seq);
         return;
     }
     while jobs.len() >= MAX_PENDING_JOBS {
-        jobs.remove(0);
+        jobs.pop_front();
     }
-    jobs.push(req);
-    jobs.sort_by_key(|j| j.seq);
+    jobs.push_back(req);
+    jobs.make_contiguous().sort_by_key(|j| j.seq);
 }
 
 fn queue() -> &'static Mutex<JobQueue> {
@@ -333,11 +398,24 @@ pub(super) fn requeue(req: StepRequest) {
     let _ = step_queue(&mut lock_unpoison(queue()), QueueEvent::Requeue(req));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn try_requeue_drain(req: StepRequest, guard: &ActiveGuard) {
+    let _ = step_queue(
+        &mut lock_unpoison(queue()),
+        QueueEvent::TryRequeueDrain { req, active_id: guard.0 },
+    );
+}
+
 pub(super) fn pop_next_job() -> Option<(StepRequest, ActiveGuard)> {
     match step_queue(&mut lock_unpoison(queue()), QueueEvent::PopNext) {
         QueueEffect::Job(job) => job,
         _ => None,
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn reset_worker_idle() {
+    let _ = step_queue(&mut lock_unpoison(queue()), QueueEvent::ResetIdle);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -417,7 +495,7 @@ pub(super) fn queue_overhead_bytes() -> usize {
             if matches!(job.key, SessionKey::Diff { .. })
                 && let Some(src) = &job.source
             {
-                acc.saturating_add(src.capacity())
+                acc.saturating_add(src.len())
             } else {
                 acc
             }
@@ -426,8 +504,8 @@ pub(super) fn queue_overhead_bytes() -> usize {
     })
 }
 
-fn wakers() -> &'static Mutex<Vec<rune::Waker>> {
-    WAKERS.get_or_init(|| Mutex::new(Vec::new()))
+fn wakers() -> &'static Mutex<VecDeque<rune::Waker>> {
+    WAKERS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 pub(super) fn wake_all() {
@@ -446,7 +524,7 @@ pub fn register_syntax_waker(waker: rune::Waker) {
         return;
     }
     if list.len() >= MAX_WAKERS {
-        list.remove(0);
+        list.pop_front();
     }
-    list.push(waker);
+    list.push_back(waker);
 }

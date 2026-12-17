@@ -2,14 +2,17 @@
 //! (`packages/app/src/composer/attachments/upload-machine.ts`): each upload has its own id and the
 //! attempt it started with, so an answer for an upload that was cancelled changes nothing. An
 //! upload is `queued` until its body starts moving, `sending` while it moves, and `sent` once all
-//! of it has gone and it waits on the server's answer. Only `sending` can stall: a body that
-//! stops advancing for [`STALL`] fails instead of holding sends back. While any is listed,
+//! of it has gone and it waits on the server's answer. Both `sending` and `sent` carry explicit
+//! stall deadlines ([`STALL`] / [`RESPONSE_TIMEOUT`]) so a hung transfer or hung HTTP response
+//! fails cleanly instead of wedging composer submission indefinitely. While any is listed,
 //! sending waits.
 
 use rune::machine::{Attempt, Effects, Seq};
 
-/// `UPLOAD_STALL_TIMEOUT_MS`.
+/// `UPLOAD_STALL_TIMEOUT_MS`: maximum idle gap while streaming the request body.
 pub const STALL: f64 = 60.0;
+/// Maximum wait for the server's HTTP response once all bytes have been sent (`Transfer::Sent`).
+pub const RESPONSE_TIMEOUT: f64 = 60.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Upload {
@@ -23,18 +26,18 @@ pub struct Upload {
 }
 
 impl Upload {
-    /// `uploadPercent`: how much has gone, rounded down; all of an empty file.
+    /// `uploadPercent`: how much has gone, rounded down; `0` while total size is unknown (`0`).
     pub fn percent(&self) -> u32 {
-        if self.size == 0 { 100 } else { ((self.loaded as f64 / self.size as f64) * 100.0).floor() as u32 }
+        if self.size == 0 { 0 } else { ((self.loaded as f64 / self.size as f64) * 100.0).floor() as u32 }
     }
 }
 
-/// `UploadEntry.transfer`; a moving body carries the time it stalls at.
+/// `UploadEntry.transfer`; both `Sending` and `Sent` carry explicit stall deadlines.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Transfer {
     Queued,
     Sending { stall: f64 },
-    Sent,
+    Sent { stall: f64 },
 }
 
 /// `UploadMachineState`.
@@ -48,11 +51,13 @@ pub enum Uploads {
 
 pub enum Event<'a> {
     Started { id: &'a str, name: &'a str, mime: &'a str, size: u64 },
-    /// The body has gone this far by `now` (`upload.progress`).
-    Progress { attempt: Attempt, loaded: u64, now: f64 },
+    /// Like [`Self::Started`], using a caller-reserved [`Attempt`] for sequential batch fallbacks.
+    StartedWithAttempt { attempt: Attempt, id: &'a str, name: &'a str, mime: &'a str, size: u64 },
+    /// The body has gone this far out of `total` bytes by `now` (`upload.progress`).
+    Progress { attempt: Attempt, loaded: u64, total: u64, now: f64 },
     Succeeded { attempt: Attempt },
     Failed { attempt: Attempt },
-    /// The window clock reached `now`: a body that stopped moving by then has stalled
+    /// The window clock reached `now`: a transfer whose body or response stalled by then fails
     /// (`upload.timed-out`).
     Tick { now: f64 },
     Cancelled { id: &'a str },
@@ -92,9 +97,15 @@ impl Uploads {
         matches!(self, Uploads::Idle)
     }
 
-    /// When the first moving body stalls.
+    /// Earliest stall deadline across both `Sending` and `Sent` transfers.
     pub fn next_stall(&self) -> Option<f64> {
-        self.list().iter().filter_map(|u| if let Transfer::Sending { stall } = u.transfer { Some(stall) } else { None }).min_by(f64::total_cmp)
+        self.list()
+            .iter()
+            .filter_map(|u| match u.transfer {
+                Transfer::Sending { stall } | Transfer::Sent { stall } => Some(stall),
+                Transfer::Queued => None,
+            })
+            .min_by(f64::total_cmp)
     }
 }
 
@@ -110,11 +121,18 @@ pub fn step(seq: &mut Seq, state: &mut Uploads, event: Event<'_>) -> Effects<Eff
             Effects::one(Effect::Run(attempt))
         }
         Event::Started { .. } => Effects::none(),
-        Event::Progress { attempt, loaded, now } => progress(&mut list, attempt, loaded, now),
+        Event::StartedWithAttempt { attempt, id, name, mime, size }
+            if !list.iter().any(|u| u.id == id || u.attempt == attempt) =>
+        {
+            list.push(Upload { id: id.to_owned(), attempt, name: name.to_owned(), mime: mime.to_owned(), size, loaded: 0, transfer: Transfer::Queued });
+            Effects::one(Effect::Run(attempt))
+        }
+        Event::StartedWithAttempt { .. } => Effects::none(),
+        Event::Progress { attempt, loaded, total, now } => progress(&mut list, attempt, loaded, total, now),
         Event::Succeeded { attempt } => finish(&mut list, |u| u.attempt == attempt, |a| vec![Effect::Resolve(a)]),
         Event::Failed { attempt } => finish(&mut list, |u| u.attempt == attempt, |a| vec![Effect::Reject(a, Reject::Failed)]),
         Event::Tick { now } => {
-            let stalled = |u: &Upload| matches!(u.transfer, Transfer::Sending { stall } if now + 1e-9 >= stall);
+            let stalled = |u: &Upload| matches!(u.transfer, Transfer::Sending { stall } | Transfer::Sent { stall } if now + 1e-9 >= stall);
             let mut effects = Effects::none();
             while list.iter().any(stalled) {
                 effects.extend(finish(&mut list, stalled, |a| vec![Effect::Abort(a), Effect::Reject(a, Reject::TimedOut)]));
@@ -128,12 +146,19 @@ pub fn step(seq: &mut Seq, state: &mut Uploads, event: Event<'_>) -> Effects<Eff
     effects
 }
 
-fn progress(list: &mut [Upload], attempt: Attempt, loaded: u64, now: f64) -> Effects<Effect> {
+fn progress(list: &mut [Upload], attempt: Attempt, loaded: u64, total: u64, now: f64) -> Effects<Effect> {
     let Some(entry) = list.iter_mut().find(|u| u.attempt == attempt) else { return Effects::none() };
+    let size_changed = if entry.size == 0 && total > 0 {
+        entry.size = total;
+        true
+    } else {
+        false
+    };
     let loaded = loaded.max(entry.loaded).min(entry.size);
     let sending = loaded != entry.size;
     let was_sending = matches!(entry.transfer, Transfer::Sending { .. });
-    if loaded == entry.loaded && sending == was_sending && (sending || entry.transfer == Transfer::Sent) {
+    let was_sent = matches!(entry.transfer, Transfer::Sent { .. });
+    if !size_changed && loaded == entry.loaded && sending == was_sending && (sending || was_sent) {
         return Effects::none();
     }
     entry.loaded = loaded;
@@ -142,7 +167,11 @@ fn progress(list: &mut [Upload], attempt: Attempt, loaded: u64, now: f64) -> Eff
         entry.transfer = Transfer::Sending { stall };
         return Effects::one(Effect::WakeAt(stall));
     }
-    entry.transfer = Transfer::Sent;
+    if !was_sent {
+        let stall = now + RESPONSE_TIMEOUT;
+        entry.transfer = Transfer::Sent { stall };
+        return Effects::one(Effect::WakeAt(stall));
+    }
     Effects::none()
 }
 

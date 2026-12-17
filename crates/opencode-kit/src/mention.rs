@@ -2,6 +2,7 @@
 //! the server keeps with each a `mention {start, end, text}` in UTF-16 units, as byte ranges.
 //! Session mentions are `@session:<id>` in the text itself ([`session_tokens`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -55,9 +56,64 @@ pub struct UserMention {
     pub kind: MentionKind,
 }
 
+static MENTION_STORE: OnceLock<Mutex<HashMap<String, Arc<[UserMention]>>>> = OnceLock::new();
+static CREATED_STORE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+static PATH_STORE: OnceLock<Mutex<HashMap<String, Arc<[PathAttachment]>>>> = OnceLock::new();
+
 fn store() -> &'static Mutex<HashMap<String, Arc<[UserMention]>>> {
-    static STORE: OnceLock<Mutex<HashMap<String, Arc<[UserMention]>>>> = OnceLock::new();
-    STORE.get_or_init(Default::default)
+    MENTION_STORE.get_or_init(Default::default)
+}
+
+pub(crate) fn has_entries() -> bool {
+    MENTION_STORE.get().is_some_and(|l| !l.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
+        || CREATED_STORE.get().is_some_and(|l| !l.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
+        || PATH_STORE.get().is_some_and(|l| !l.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
+}
+
+pub(crate) fn estimated_bytes() -> usize {
+    let mut total = 0usize;
+    if let Some(lock) = MENTION_STORE.get() {
+        let map = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        total = total.saturating_add(
+            map.capacity()
+                .saturating_mul(size_of::<String>() + size_of::<Arc<[UserMention]>>() + 1),
+        );
+        for (id, items) in map.iter() {
+            total = total
+                .saturating_add(id.capacity())
+                .saturating_add(items.len().saturating_mul(size_of::<UserMention>()));
+        }
+    }
+    if let Some(lock) = CREATED_STORE.get() {
+        let map = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        total = total.saturating_add(map.capacity().saturating_mul(size_of::<String>() + size_of::<i64>() + 1));
+        for id in map.keys() {
+            total = total.saturating_add(id.capacity());
+        }
+    }
+    if let Some(lock) = PATH_STORE.get() {
+        let map = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        total = total.saturating_add(
+            map.capacity()
+                .saturating_mul(size_of::<String>() + size_of::<Arc<[PathAttachment]>>() + 1),
+        );
+        for (id, items) in map.iter() {
+            total = total
+                .saturating_add(id.capacity())
+                .saturating_add(items.len().saturating_mul(size_of::<PathAttachment>()));
+            for pa in items.iter() {
+                total = total
+                    .saturating_add(pa.name.capacity())
+                    .saturating_add(pa.mime.capacity())
+                    .saturating_add(pa.path.capacity())
+                    .saturating_add(pa.mentions.capacity().saturating_mul(size_of::<crate::prompt::Mention>()));
+                for m in &pa.mentions {
+                    total = total.saturating_add(m.text.capacity());
+                }
+            }
+        }
+    }
+    total
 }
 
 /// Keeps only the user messages `keep` says are still held (`model::retain_user_messages`).
@@ -74,7 +130,11 @@ pub fn user_mentions(id: &str) -> Arc<[UserMention]> {
 
 /// Records the mentions on user message `id`, as a local echo of a sent prompt has them.
 pub fn set_user_mentions(id: &str, mut mentions: Vec<UserMention>) {
-    mentions.sort_by_key(|m| m.range.start);
+    if !mentions.is_sorted_by_key(|m| m.range.start) {
+        let mut indexed: Vec<(usize, UserMention)> = mentions.into_iter().enumerate().collect();
+        indexed.sort_unstable_by_key(|(seq, m)| (m.range.start, *seq));
+        mentions = indexed.into_iter().map(|(_, m)| m).collect();
+    }
     let mut last = 0;
     mentions.retain(|m| {
         let keep = m.range.start >= last && m.range.start < m.range.end;
@@ -161,8 +221,7 @@ pub fn parse(text: &str, m: &Value) -> Vec<UserMention> {
 }
 
 fn created_store() -> &'static Mutex<HashMap<String, i64>> {
-    static STORE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
-    STORE.get_or_init(Default::default)
+    CREATED_STORE.get_or_init(Default::default)
 }
 
 /// When user message `id` was created (`time.created`, in Unix milliseconds), if known.
@@ -178,8 +237,7 @@ pub fn set_user_created(id: &str, created: i64) {
 }
 
 fn path_store() -> &'static Mutex<HashMap<String, Arc<[PathAttachment]>>> {
-    static STORE: OnceLock<Mutex<HashMap<String, Arc<[PathAttachment]>>>> = OnceLock::new();
-    STORE.get_or_init(Default::default)
+    PATH_STORE.get_or_init(Default::default)
 }
 
 /// Path-referenced attachments (`metadata.attachments`) on user message `id`.
@@ -343,6 +401,35 @@ impl SessionRef {
     pub fn label<'a>(&'a self, id: &'a str) -> &'a str {
         if self.title.trim().is_empty() { short_session_id(id) } else { self.title.trim() }
     }
+
+    /// Shortened inline display label capped at [`SESSION_CHIP_MAX_TITLE`] characters.
+    pub fn short_label<'a>(&'a self, id: &'a str) -> Cow<'a, str> {
+        short_session_label(self.label(id))
+    }
+}
+
+/// Maximum Unicode scalar values shown inline for a session mention chip (matching mobile).
+pub const SESSION_CHIP_MAX_TITLE: usize = 40;
+
+/// Shortens a session title for inline chip display, returning a borrowed slice when it already fits.
+pub fn short_session_label(title: &str) -> Cow<'_, str> {
+    let trimmed = title.trim();
+    if trimmed.contains('\n') {
+        let flat: String = trimmed.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
+        return Cow::Owned(short_session_label(&flat).into_owned());
+    }
+    let mut chars = trimmed.char_indices();
+    let Some((cut, _)) = chars.nth(SESSION_CHIP_MAX_TITLE - 1) else {
+        return Cow::Borrowed(trimmed);
+    };
+    if chars.next().is_none() {
+        return Cow::Borrowed(trimmed);
+    }
+    let prefix = trimmed[..cut].trim_end();
+    let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
+    out.push_str(prefix);
+    out.push('…');
+    Cow::Owned(out)
 }
 
 /// How many letters follow `ses_` in a full session id: 26 from a server, fewer in fixtures.
@@ -480,33 +567,41 @@ pub struct BubbleMark {
     pub title: Option<String>,
 }
 
-type RawMark<'a> = (Range<usize>, MentionKind, Option<(&'a str, Option<String>)>);
+type RawMark<'a> = (usize, Range<usize>, MentionKind, Option<(&'a str, Option<String>)>);
 
 /// A bubble's text and badges: the message's [`recorded_mentions`], and each `@session:<id>`
 /// token as one badge reading the session's title, or its short id when `title` (which names a
 /// session by id) doesn't know it.
 pub fn bubble_marks(body: &str, mentions: &[UserMention], title: impl Fn(&str) -> Option<String>) -> (String, Vec<BubbleMark>) {
-    let mut marks: Vec<RawMark<'_>> =
-        recorded_mentions(body, mentions).map(|m| (m.range.clone(), m.kind, None)).collect();
+    let mut marks: Vec<RawMark<'_>> = Vec::new();
+    for m in recorded_mentions(body, mentions) {
+        let seq = marks.len();
+        marks.push((seq, m.range.clone(), m.kind, None));
+    }
     for (r, id) in session_tokens(body) {
-        marks.push((r, MentionKind::Session, Some((id, title(id).filter(|t| !t.trim().is_empty())))));
+        let seq = marks.len();
+        marks.push((seq, r, MentionKind::Session, Some((id, title(id).filter(|t| !t.trim().is_empty())))));
     }
     // A session id pasted as it is reads as its badge too, once its title is known.
     for (r, id) in plain_session_ids(body) {
         if let Some(t) = title(id).filter(|t| !t.trim().is_empty()) {
-            marks.push((r, MentionKind::Session, Some((id, Some(t)))));
+            let seq = marks.len();
+            marks.push((seq, r, MentionKind::Session, Some((id, Some(t)))));
         }
     }
-    marks.sort_by_key(|(r, _, _)| r.start);
+    marks.sort_unstable_by_key(|(seq, r, _, _)| (r.start, *seq));
     let (mut out, mut ranges, mut at) = (String::with_capacity(body.len()), Vec::new(), 0);
-    for (r, kind, session) in marks {
+    for (_, r, kind, session) in marks {
         if r.start < at {
             continue;
         }
         out.push_str(&body[at..r.start]);
         let start = out.len();
         match &session {
-            Some((id, t)) => out.push_str(t.as_deref().unwrap_or_else(|| short_session_id(id))),
+            Some((id, t)) => match t.as_deref() {
+                Some(title) => out.push_str(&short_session_label(title)),
+                None => out.push_str(short_session_id(id)),
+            },
             None => {
                 let raw = &body[r.clone()];
                 out.push_str(raw.strip_prefix('@').filter(|s| !s.is_empty()).unwrap_or(raw));
@@ -526,3 +621,107 @@ pub fn mention_bubble(body: &str, mentions: &[UserMention], title: impl Fn(&str)
     (text, marks.into_iter().map(|m| (m.range, m.kind)).collect())
 }
 
+/// Borrowed UTF-16 mention span used by the zero-DOM wire message decoder.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WireSpanRef<'a> {
+    pub(crate) start: Option<u64>,
+    pub(crate) end: Option<u64>,
+    pub(crate) text: Option<&'a str>,
+}
+
+/// Borrowed `files[]` mention view used by [`parse_from_wire`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WireFileMentionRef<'a> {
+    pub(crate) mime: Option<&'a str>,
+    pub(crate) uri: Option<&'a str>,
+    pub(crate) name: Option<&'a str>,
+    pub(crate) span: WireSpanRef<'a>,
+}
+
+/// Borrowed `metadata.attachments[]` view used by [`parse_from_wire`] and
+/// [`path_attachments_from_wire`].
+#[derive(Clone, Copy)]
+pub(crate) struct WireMetaAttachmentRef<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) mime: Option<&'a str>,
+    pub(crate) path: Option<&'a str>,
+    pub(crate) mentions: &'a [WireSpanRef<'a>],
+}
+
+/// Zero-DOM counterpart to [`path_attachments`] over streamed `metadata.attachments[]` entries.
+pub(crate) fn path_attachments_from_wire(items: &[WireMetaAttachmentRef<'_>]) -> Vec<PathAttachment> {
+    items
+        .iter()
+        .filter_map(|a| {
+            let path = a.path?.to_owned();
+            if path.is_empty() {
+                return None;
+            }
+            let mentions = a
+                .mentions
+                .iter()
+                .filter_map(|m| {
+                    Some(crate::prompt::Mention {
+                        start: m.start? as usize,
+                        end: m.end? as usize,
+                        text: m.text?.to_owned(),
+                    })
+                })
+                .collect();
+            Some(PathAttachment {
+                name: a.name.unwrap_or("").to_owned(),
+                mime: a.mime.unwrap_or("text/plain").to_owned(),
+                path,
+                mentions,
+            })
+        })
+        .collect()
+}
+
+/// Zero-DOM counterpart to [`parse`], resolving UTF-16 mention spans from streamed `agents`,
+/// `skills`, `files`, and `metadata.attachments` in the exact same order.
+pub(crate) fn parse_from_wire<'a>(
+    text: &str,
+    agents: impl IntoIterator<Item = WireSpanRef<'a>>,
+    skills: impl IntoIterator<Item = WireSpanRef<'a>>,
+    files: impl IntoIterator<Item = WireFileMentionRef<'a>>,
+    meta_attachments: &[WireMetaAttachmentRef<'a>],
+) -> Vec<UserMention> {
+    let mut out = Vec::new();
+    let mut push_span = |span: WireSpanRef<'_>, kind: MentionKind| {
+        let (Some(start), Some(end)) = (span.start, span.end) else { return };
+        let (Some(a), Some(b)) = (byte_at(text, start as usize), byte_at(text, end as usize)) else {
+            return;
+        };
+        if a >= b {
+            return;
+        }
+        let Some(slice) = text.get(a..b) else { return };
+        if span.text.is_some_and(|t| t != slice) {
+            return;
+        }
+        let kind = match kind {
+            MentionKind::File if slice.ends_with('/') || slice.ends_with('\\') => MentionKind::Directory,
+            MentionKind::File if has_image_ext(slice) => MentionKind::Image,
+            k => k,
+        };
+        out.push(UserMention { range: a..b, kind });
+    };
+    for at in agents {
+        push_span(at, MentionKind::Agent);
+    }
+    for at in skills {
+        push_span(at, MentionKind::Skill);
+    }
+    for item in files {
+        let kind = file_mention_kind(item.mime, item.uri, &[item.name, item.span.text]);
+        push_span(item.span, kind);
+    }
+    for item in meta_attachments {
+        for &at in item.mentions {
+            let kind = file_mention_kind(item.mime, None, &[item.name, item.path, at.text]);
+            push_span(at, kind);
+        }
+    }
+    out
+}

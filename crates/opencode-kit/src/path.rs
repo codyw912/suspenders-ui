@@ -20,6 +20,17 @@ pub fn basename(path: &str) -> &str {
     path[root..].rsplit(SEPARATORS).next().unwrap_or(path)
 }
 
+/// Draft tabs persist only their directory. Recognize the managed scratch layout on
+/// either server OS, including on restore before the session and project lists load.
+pub fn is_scratch(path: &str) -> bool {
+    let name = basename(path);
+    name.len() == 36 && name.bytes().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        14 => b == b'4',
+        _ => b.is_ascii_hexdigit(),
+    }) && basename(parent(path)) == "scratch" && basename(parent(parent(path))) == "opencode"
+}
+
 /// Movie types the desktop file viewer and chat recognize (util/src/artifact.ts).
 const VIDEO_EXTENSIONS: [&str; 6] = ["mp4", "m4v", "webm", "mov", "ogv", "mkv"];
 
@@ -94,15 +105,23 @@ pub fn tilde(path: &str, home: &str) -> String {
 /// `global-sync/bootstrap.ts:76-83`): `/Users/<you>`, `/home/<you>`, `/root` or
 /// `C:\Users\<you>`, in `dir`'s own separators; empty when it's in none.
 pub fn infer_home(dir: &str) -> String {
-    let path = dir.replace('\\', "/");
-    let parts: Vec<&str> = path.split('/').collect();
-    let home = match parts.as_slice() {
-        ["", "root", ..] => "/root".to_owned(),
-        ["", top @ ("Users" | "home"), you, ..] if !you.is_empty() => format!("/{top}/{you}"),
-        [drive, "Users", you, ..] if drive.len() == 2 && drive.ends_with(':') && drive.as_bytes()[0].is_ascii_alphabetic() && !you.is_empty() => format!("{drive}/Users/{you}"),
-        _ => return String::new(),
-    };
-    if dir.contains('\\') { home.replace('/', "\\") } else { home }
+    let mut parts = dir.split(SEPARATORS);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(""), Some("root"), _) => {
+            if dir.as_bytes().contains(&b'\\') { "\\root".to_owned() } else { "/root".to_owned() }
+        }
+        (Some(""), Some(top @ ("Users" | "home")), Some(you)) if !you.is_empty() => {
+            let sep = if dir.as_bytes().contains(&b'\\') { '\\' } else { '/' };
+            format!("{sep}{top}{sep}{you}")
+        }
+        (Some(drive), Some("Users"), Some(you))
+            if drive.len() == 2 && drive.as_bytes()[1] == b':' && drive.as_bytes()[0].is_ascii_alphabetic() && !you.is_empty() =>
+        {
+            let sep = if dir.as_bytes().contains(&b'\\') { '\\' } else { '/' };
+            format!("{drive}{sep}Users{sep}{you}")
+        }
+        _ => String::new(),
+    }
 }
 
 /// Whether `path` starts at a root: `/`, `C:` or a UNC share.
@@ -141,18 +160,67 @@ pub fn absolute(directory: &str, path: &str) -> String {
     format!("{}/{path}", directory.trim_end_matches(SEPARATORS))
 }
 
+/// Joins `path` under `directory` using `directory`'s own separator (`\` for backslash-formatted
+/// Windows paths or bare drive roots, otherwise `/`). When `\` is chosen, `/` inside `path` is
+/// converted to `\`; on POSIX directories, `path` is kept verbatim so literal backslashes stay
+/// intact. Returns `path` unchanged when already absolute or `directory` is empty, and `directory`
+/// (with trailing non-root separators trimmed) when `path` is empty.
+pub fn join(directory: &str, path: &str) -> String {
+    if is_absolute(path) || directory.is_empty() {
+        return path.to_owned();
+    }
+    let use_backslash = !directory.starts_with('/')
+        && (directory.as_bytes().contains(&b'\\') || (windows(directory) && !directory.as_bytes().contains(&b'/')));
+    let trimmed = if use_backslash {
+        trim(directory)
+    } else {
+        let t = directory.trim_end_matches('/');
+        let root = root_len(directory);
+        if t.len() < root { &directory[..root] } else { t }
+    };
+    if path.is_empty() {
+        return trimmed.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 1 + path.len());
+    out.push_str(trimmed);
+    let has_sep = if use_backslash { trimmed.ends_with(SEPARATORS) } else { trimmed.ends_with('/') };
+    if !has_sep {
+        out.push(if use_backslash { '\\' } else { '/' });
+    }
+    if use_backslash {
+        for (i, seg) in path.split('/').enumerate() {
+            if i > 0 {
+                out.push('\\');
+            }
+            out.push_str(seg);
+        }
+    } else {
+        out.push_str(path);
+    }
+    out
+}
+
 /// `encodeFilePath`: each segment percent-encoded as `encodeURIComponent` does, `/` kept, and
 /// a Windows drive rooted (`/C:/…`), for a `file://` URI.
 pub fn encode_path(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    let drive = |s: &str| s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
-    let rooted = if normalized.get(..2).is_some_and(drive) { format!("/{normalized}") } else { normalized };
-    rooted
-        .split('/')
-        .enumerate()
-        .map(|(i, seg)| if i == 1 && drive(seg) { seg.to_owned() } else { crate::client::encode_component(seg) })
-        .collect::<Vec<String>>()
-        .join("/")
+    let is_drive = |s: &str| s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
+    let prepend_slash = path.get(..2).is_some_and(is_drive);
+    let mut out = String::with_capacity(path.len() + usize::from(prepend_slash));
+    if prepend_slash {
+        out.push('/');
+    }
+    let drive_idx = usize::from(!prepend_slash);
+    for (i, seg) in path.split(SEPARATORS).enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        if i == drive_idx && is_drive(seg) {
+            out.push_str(seg);
+        } else {
+            out.push_str(&crate::client::encode_component(seg));
+        }
+    }
+    out
 }
 
 /// A Windows path: a drive (`C:`) or a UNC share (`\\server`).

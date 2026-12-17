@@ -104,6 +104,21 @@ pub fn clear() {
     VERSION.set(VERSION.get() + 1);
 }
 
+/// Approximate heap bytes retained by the thread-local Studio console ring (`LINES`).
+pub fn estimated_bytes() -> usize {
+    LINES.with(|cell| {
+        let Ok(lines) = cell.try_borrow() else {
+            return 0;
+        };
+        let base = lines.capacity().saturating_mul(std::mem::size_of::<Line>());
+        lines.iter().fold(base, |acc, line| {
+            acc.saturating_add(line.plugin.capacity())
+                .saturating_add(line.message.capacity())
+                .saturating_add(line.at.as_ref().map_or(0, |(file, _)| file.capacity()))
+        })
+    })
+}
+
 /// Returns all buffered lines emitted by `plugin`, oldest first.
 pub fn lines_for(plugin: &str) -> Vec<Line> {
     LINES.with_borrow(|lines| {
@@ -137,11 +152,10 @@ fn location(message: &str) -> Option<(String, u32)> {
         .char_indices()
         .rfind(|&(_, c)| c.is_whitespace() || matches!(c, '[' | '"' | '@' | '('))
         .map_or(0, |(i, c)| i + c.len_utf8());
-    let digits: String = message[at + suffix_len..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    Some((message[start..at + suffix_len - 1].to_owned(), digits.parse().ok()?))
+    // Parse the line number from a borrowed slice of the message, not a collected `String`.
+    let tail = &message[at + suffix_len..];
+    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+    Some((message[start..at + suffix_len - 1].to_owned(), tail[..digits].parse().ok()?))
 }
 
 /// Every line as `ConsoleLine` records, oldest first. `resolve_dir` returns a plugin's folder on
@@ -256,6 +270,13 @@ pub fn eval_here(ctx: &mut HostCtx<'_>, source: &str) -> Result<String, String> 
 
 /// Compiles `source` as an expression (`return (<source>);`) first, else as statements.
 pub fn compile(ctx: &mut HostCtx<'_>, source: &str) -> Result<JsFn, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (ctx, source);
+        return Err("console evaluation is disabled in web builds (no runtime JS compiler)".to_owned());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let expr = format!("return (function(require) {{ return (function() {{ return ({source}); }}); }});");
     let block = format!("return (function(require) {{ return (function() {{\n{source}\n}}); }});");
     let factory = ctx
@@ -266,6 +287,42 @@ pub fn compile(ctx: &mut HostCtx<'_>, source: &str) -> Result<JsFn, String> {
     let val = crate::js::call_fn_val(ctx, factory, Val::UNDEFINED, &[req])
         .map_err(|e| e.message)?;
     JsFn::pin(ctx, val).ok_or_else(|| "console: compiled snippet was not callable".to_owned())
+    }
+}
+
+/// Borrows a [`Data`] tree and implements [`serde::Serialize`] directly with the exact same JSON
+/// projection as [`Data::to_json`], avoiding an intermediate `serde_json::Value` DOM allocation.
+struct DataJson<'a>(&'a Data);
+
+impl serde::Serialize for DataJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap as _, SerializeSeq as _};
+        match self.0 {
+            Data::Nil => serializer.serialize_unit(),
+            Data::Bool(b) => serializer.serialize_bool(*b),
+            Data::Integer(i) => serializer.serialize_i64(*i),
+            Data::Number(n) => match serde_json::Number::from_f64(*n) {
+                Some(num) => serde::Serialize::serialize(&num, serializer),
+                None => serializer.serialize_unit(),
+            },
+            Data::String(s) => serializer.serialize_str(s),
+            Data::Bytes(b) => serializer.collect_seq(b.iter().copied()),
+            Data::List(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&DataJson(item))?;
+                }
+                seq.end()
+            }
+            Data::Map(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (k, v) in fields {
+                    map.serialize_entry(k, &DataJson(v))?;
+                }
+                map.end()
+            }
+        }
+    }
 }
 
 /// Formats a JS value as the console shows it: plain objects/arrays as JSON, strings quoted.
@@ -284,7 +341,7 @@ pub fn show(ctx: &mut HostCtx<'_>, val: Val) -> String {
     }
     if ctx.is_object(val) || ctx.is_array(val) {
         let d = Data::from_val(ctx, val);
-        return serde_json::to_string_pretty(&d.to_json())
+        return serde_json::to_string_pretty(&DataJson(&d))
             .unwrap_or_else(|_| ctx.format_val(val));
     }
     ctx.format_val(val)

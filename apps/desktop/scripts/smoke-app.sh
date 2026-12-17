@@ -12,7 +12,8 @@ home=$(mktemp -d "${TMPDIR:-/tmp}/opencode-rune-smoke.XXXXXX")
 pid=
 trap '[ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true; rm -rf "$home"' EXIT HUP INT TERM
 
-exe="$bundle/Contents/MacOS/opencode-desktop"
+exe_name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$bundle/Contents/Info.plist" 2>/dev/null || printf 'opencode-desktop')
+exe="$bundle/Contents/MacOS/$exe_name"
 [ -x "$exe" ] || { echo "Missing executable $exe" >&2; exit 1; }
 
 if [ "${OPENCODE_RUNE_SMOKE_HEADLESS:-0}" = "1" ]; then
@@ -23,6 +24,7 @@ if [ "${OPENCODE_RUNE_SMOKE_HEADLESS:-0}" = "1" ]; then
   }
   [ -s "$home/no-server.png" ] || { echo "Expected non-empty $home/no-server.png" >&2; exit 1; }
   echo "OpenCode (Rune) rendered headless snapshot from $bundle."
+  # Motion audits are excluded per packages/desktop/AGENTS.md ("No tests ... no motion audits").
   # Check the lazy office-engine configuration (or installed sidecar handshake).
   HOME="$home" "$exe" --office-check > "$home/office.log" 2>&1 || {
     cat "$home/office.log" >&2 || true

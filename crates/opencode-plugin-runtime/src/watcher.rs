@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::sync::{OnceLock, atomic::AtomicUsize};
 
 use rune_psychoscript::bridge::{HostCtx, Val};
 use rune_psychoscript::{Data, JsError, JsFn, JsResult, JsVal};
@@ -65,12 +67,16 @@ pub fn step(phase: &mut WatchPhase, event: WatchEvent) -> Option<WatchEffect> {
     }
 }
 
-/// Rejects UNC/device prefixes, drive-relative or root-relative escapes, NTFS ADS (`:`),
-/// Windows reserved device names, and trailing separators on write BEFORE any OS syscall.
+/// Rejects UNC/device prefixes, `file:` URIs, control characters, trailing separators on write,
+/// and (on Windows) drive-relative/root-relative paths, NTFS ADS (`:`), and reserved device names
+/// BEFORE any OS syscall.
 #[cfg(not(target_arch = "wasm32"))]
-fn validate_raw_path(raw: &str, for_write: bool) -> Result<(), String> {
+pub fn validate_raw_path(raw: &str, for_write: bool) -> Result<(), String> {
     if raw.chars().any(|c| c == '\0' || c.is_control()) {
         return Err("path contains control characters".into());
+    }
+    if raw.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return Err("file: URIs are not permitted".into());
     }
     let norm = raw.replace('\\', "/");
     if norm.starts_with("//") || norm.starts_with("/??/") {
@@ -79,40 +85,41 @@ fn validate_raw_path(raw: &str, for_write: bool) -> Result<(), String> {
     if for_write && (norm.ends_with('/') || norm.is_empty() || norm == ".") {
         return Err("write target must be a file path".into());
     }
-    let bytes = norm.as_bytes();
-    // Reject Windows drive-relative (`C:foo`) paths on every platform.
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes.get(2) != Some(&b'/') {
-        return Err("drive-relative paths are not permitted".into());
-    }
-    // On Windows, reject root-relative paths like `\Windows` or `/Windows` without a drive prefix.
     #[cfg(windows)]
-    if norm.starts_with('/') {
-        return Err("root-relative paths are not permitted".into());
-    }
-    let body = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
-        &norm[3..]
-    } else {
-        norm.as_str()
-    };
-    for seg in body.split('/') {
-        if seg.is_empty() {
-            continue;
+    {
+        let bytes = norm.as_bytes();
+        // Reject Windows drive-relative (`C:foo`) paths.
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes.get(2) != Some(&b'/') {
+            return Err("drive-relative paths are not permitted".into());
         }
-        if seg.contains(':') {
-            return Err("alternate data streams and colon characters are not permitted".into());
+        // Reject root-relative paths like `\Windows` or `/Windows` without a drive prefix.
+        if norm.starts_with('/') {
+            return Err("root-relative paths are not permitted".into());
         }
-        #[cfg(windows)]
-        if for_write && (seg.ends_with(' ') || seg.ends_with('.')) && seg != "." && seg != ".." {
-            return Err("trailing spaces or dots are not permitted on Windows".into());
-        }
-        if is_windows_reserved_name(seg) {
-            return Err(format!("reserved device name {seg:?} is not permitted"));
+        let body = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+            &norm[3..]
+        } else {
+            norm.as_str()
+        };
+        for seg in body.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg.contains(':') {
+                return Err("alternate data streams and colon characters are not permitted".into());
+            }
+            if for_write && (seg.ends_with(' ') || seg.ends_with('.')) && seg != "." && seg != ".." {
+                return Err("trailing spaces or dots are not permitted on Windows".into());
+            }
+            if is_windows_reserved_name(seg) {
+                return Err(format!("reserved device name {seg:?} is not permitted"));
+            }
         }
     }
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(windows)]
 fn is_windows_reserved_name(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
     matches!(
@@ -296,7 +303,7 @@ pub fn relative_slash(canon_root: &Path, path: &Path) -> Option<String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn normalize_lexical(path: &Path) -> Result<PathBuf, String> {
+pub fn normalize_lexical(path: &Path) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -323,10 +330,10 @@ struct WatchInbox {
 impl WatchInbox {
     #[cfg(not(target_arch = "wasm32"))]
     fn push_dedup(&mut self, id: u64, rel: String) -> bool {
-        if self.set.contains(&(id, rel.clone())) {
-            return false;
-        }
         if self.queue.len() >= MAX_PENDING {
+            if self.set.contains(&(id, rel)) {
+                return false;
+            }
             // Emit a single root/rescan marker ("") instead of silently dropping events.
             let marker = (id, String::new());
             if self.set.insert(marker.clone()) {
@@ -335,7 +342,9 @@ impl WatchInbox {
             }
             return false;
         }
-        self.set.insert((id, rel.clone()));
+        if !self.set.insert((id, rel.clone())) {
+            return false;
+        }
         self.queue.push_back((id, rel));
         true
     }
@@ -346,19 +355,17 @@ struct WatchEntry {
     phase: Arc<Mutex<WatchPhase>>,
     changed: JsVal,
     #[cfg(not(target_arch = "wasm32"))]
-    watcher: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
+    watcher: Arc<Mutex<Option<InstalledWatcher>>>,
 }
 
 impl WatchEntry {
     fn close(&self) {
-        let effect = match self.phase.lock() {
-            Ok(mut p) => step(&mut p, WatchEvent::CloseRequested),
-            Err(_) => None,
-        };
+        let effect = self.phase.lock().ok().and_then(|mut p| step(&mut p, WatchEvent::CloseRequested));
         if effect == Some(WatchEffect::StopWatcher) {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(mut w) = self.watcher.lock() {
-                w.take();
+            {
+                let stopped = self.watcher.lock().ok().and_then(|mut w| w.take());
+                drop(stopped);
             }
         }
     }
@@ -396,39 +403,40 @@ impl Watchers {
             return (Vec::new(), false);
         }
         let mut popped = Vec::new();
-        let has_more = match self.inbox.lock() {
-            Ok(mut q) => {
-                if q.queue.is_empty() {
-                    self.has_pending.store(false, Ordering::Release);
-                    return (Vec::new(), false);
-                }
-                let entries = self.entries.borrow();
-                let mut kept = VecDeque::new();
-                let mut remaining_for_vm = false;
-                while let Some((id, rel)) = q.queue.pop_front() {
-                    let belongs = entries.get(&id).is_some_and(|e| e.vm == vm);
-                    if !belongs {
-                        if entries.contains_key(&id) {
-                            kept.push_back((id, rel));
-                        } else {
-                            q.set.remove(&(id, rel));
-                        }
-                        continue;
-                    }
-                    if popped.len() < MAX_DRAIN_PER_POLL {
-                        q.set.remove(&(id, rel.clone()));
-                        popped.push((id, rel));
-                    } else {
-                        remaining_for_vm = true;
-                        kept.push_back((id, rel));
-                    }
-                }
-                q.queue = kept;
-                self.has_pending.store(!q.queue.is_empty(), Ordering::Release);
-                remaining_for_vm
+        let (has_more, retired_queue) = {
+            let Ok(mut q) = self.inbox.lock() else {
+                return (Vec::new(), false);
+            };
+            if q.queue.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+                return (Vec::new(), false);
             }
-            Err(_) => return (Vec::new(), false),
+            let entries = self.entries.borrow();
+            let mut kept = VecDeque::new();
+            let mut remaining_for_vm = false;
+            while let Some((id, rel)) = q.queue.pop_front() {
+                let belongs = entries.get(&id).is_some_and(|e| e.vm == vm);
+                if !belongs {
+                    if entries.contains_key(&id) {
+                        kept.push_back((id, rel));
+                    } else {
+                        q.set.remove(&(id, rel));
+                    }
+                    continue;
+                }
+                if popped.len() < MAX_DRAIN_PER_POLL {
+                    q.set.remove(&(id, rel.clone()));
+                    popped.push((id, rel));
+                } else {
+                    remaining_for_vm = true;
+                    kept.push_back((id, rel));
+                }
+            }
+            let old_queue = std::mem::replace(&mut q.queue, kept);
+            self.has_pending.store(!q.queue.is_empty(), Ordering::Release);
+            (remaining_for_vm, old_queue)
         };
+        drop(retired_queue);
         let entries = self.entries.borrow();
         let mut out = Vec::with_capacity(popped.len());
         for (id, rel) in popped {
@@ -451,17 +459,21 @@ impl Watchers {
             }
             keep
         });
-        if !removed.is_empty() && let Ok(mut q) = self.inbox.lock() {
-            let mut kept = VecDeque::with_capacity(q.queue.len());
-            while let Some((id, rel)) = q.queue.pop_front() {
-                if removed.contains(&id) {
-                    q.set.remove(&(id, rel));
-                } else {
-                    kept.push_back((id, rel));
+        if !removed.is_empty() {
+            let retired_queue = self.inbox.lock().ok().map(|mut q| {
+                let mut kept = VecDeque::with_capacity(q.queue.len());
+                while let Some((id, rel)) = q.queue.pop_front() {
+                    if removed.contains(&id) {
+                        q.set.remove(&(id, rel));
+                    } else {
+                        kept.push_back((id, rel));
+                    }
                 }
-            }
-            q.queue = kept;
-            self.has_pending.store(!q.queue.is_empty(), Ordering::Release);
+                let old_queue = std::mem::replace(&mut q.queue, kept);
+                self.has_pending.store(!q.queue.is_empty(), Ordering::Release);
+                old_queue
+            });
+            drop(retired_queue);
         }
     }
 
@@ -500,7 +512,7 @@ impl Watchers {
 
             let id = NEXT_WATCH.fetch_add(1, Ordering::Relaxed);
             let phase = Arc::new(Mutex::new(WatchPhase::Watching));
-            let watcher_slot: Arc<Mutex<Option<notify::RecommendedWatcher>>> = Arc::new(Mutex::new(None));
+            let watcher_slot: Arc<Mutex<Option<InstalledWatcher>>> = Arc::new(Mutex::new(None));
             let sig_fn = script_signal.val(ctx);
             let changed_val = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
             let changed = JsVal::pin(ctx, changed_val)
@@ -543,6 +555,56 @@ impl Watchers {
 #[cfg(not(target_arch = "wasm32"))]
 static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
 
+/// Half of `fs.inotify.max_user_watches`, clamped to a safe range shared by every watch root.
+#[cfg(target_os = "linux")]
+fn linux_inotify_budget() -> usize {
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").ok();
+        let limit = raw.and_then(|s| s.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(8192);
+        (limit / 2).clamp(512, 8192)
+    })
+}
+#[cfg(target_os = "linux")]
+static LINUX_WATCH_SLOTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+fn try_reserve_linux_slot(budget: usize) -> bool {
+    let mut current = LINUX_WATCH_SLOTS.load(Ordering::Acquire);
+    while current < budget {
+        let next = current + 1;
+        match LINUX_WATCH_SLOTS.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+    false
+}
+#[cfg(target_os = "linux")]
+fn release_linux_slots(count: usize) {
+    if count > 0 { LINUX_WATCH_SLOTS.fetch_sub(count, Ordering::AcqRel); }
+}
+/// RAII inotify reservation: dropping the watcher frees its slots for other roots.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxSlots {
+    count: usize,
+}
+#[cfg(target_os = "linux")]
+impl LinuxSlots {
+    fn mark_watched(&mut self) { self.count += 1; }
+}
+#[cfg(target_os = "linux")]
+impl Drop for LinuxSlots {
+    fn drop(&mut self) { release_linux_slots(self.count); }
+}
+/// A live watcher plus the inotify slots it holds; both die together when it is replaced.
+#[cfg(not(target_arch = "wasm32"))]
+struct InstalledWatcher {
+    _watcher: notify::RecommendedWatcher,
+    #[cfg(target_os = "linux")]
+    _slots: LinuxSlots,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn has_ignored_component(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).ok().is_some_and(|rel| {
@@ -579,7 +641,7 @@ fn install_watcher(
     skip_ignored: bool,
     target_file: Option<PathBuf>,
     phase: Arc<Mutex<WatchPhase>>,
-    watcher_slot: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
+    watcher_slot: Arc<Mutex<Option<InstalledWatcher>>>,
     inbox: Arc<Mutex<WatchInbox>>,
     has_pending: Arc<AtomicBool>,
     waker: Option<rune::Waker>,
@@ -587,6 +649,8 @@ fn install_watcher(
     if phase.lock().is_ok_and(|p| *p == WatchPhase::Closed) {
         return;
     }
+    #[cfg(target_os = "linux")]
+    let mut slots = LinuxSlots::default();
     let phase_cb = phase.clone();
     let root_cb = canon_root.clone();
     let Ok(mut rec) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -606,16 +670,15 @@ fn install_watcher(
                 continue;
             }
             let Some(rel) = relative_slash(&root_cb, &resolved) else { continue };
-            let effect = match phase_cb.lock() {
-                Ok(mut ph) => step(&mut ph, WatchEvent::FsChanged(rel)),
-                Err(_) => None,
-            };
-            if let Some(WatchEffect::EmitChanged(rel)) = effect
-                && let Ok(mut q) = inbox.lock()
-                && q.push_dedup(id, rel)
-            {
-                has_pending.store(true, Ordering::Release);
-                pushed = true;
+            let effect = phase_cb.lock().ok().and_then(|mut ph| step(&mut ph, WatchEvent::FsChanged(rel)));
+            if let Some(WatchEffect::EmitChanged(rel)) = effect {
+                let lock = inbox.lock();
+                if let Ok(mut q) = lock
+                    && q.push_dedup(id, rel)
+                {
+                    has_pending.store(true, Ordering::Release);
+                    pushed = true;
+                }
             }
         }
         if pushed && let Some(w) = &waker {
@@ -626,22 +689,65 @@ fn install_watcher(
     };
     use notify::Watcher as _;
     if !is_dir {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write as _;
+            let budget = linux_inotify_budget();
+            if !try_reserve_linux_slot(budget) {
+                writeln!(std::io::stderr(), "WatchPath: inotify budget {budget} exhausted at {}", watch_dir.display()).ok();
+                return;
+            }
+            if let Err(err) = rec.watch(&watch_dir, notify::RecursiveMode::NonRecursive) {
+                release_linux_slots(1);
+                writeln!(std::io::stderr(), "WatchPath: cannot watch {}: {err}", watch_dir.display()).ok();
+                return;
+            }
+            slots.mark_watched();
+        }
+        #[cfg(not(target_os = "linux"))]
         if rec.watch(&watch_dir, notify::RecursiveMode::NonRecursive).is_err() {
             return;
         }
     } else {
         #[cfg(target_os = "linux")]
         {
-            // Walk non-ignored directories on Linux so inotify does not burn handles on `.git`/`node_modules`.
+            use std::io::Write as _;
+            // Walk non-ignored dirs so inotify does not burn handles on `.git`/`node_modules`.
             const MAX_LINUX_DIRS: usize = 4096;
+            let budget = linux_inotify_budget();
             let mut stack = vec![watch_dir];
             let mut count = 0usize;
+            let mut reported_error = false;
             while let Some(dir) = stack.pop() {
-                if count >= MAX_LINUX_DIRS || phase.lock().is_ok_and(|p| *p == WatchPhase::Closed) {
+                if phase.lock().is_ok_and(|p| *p == WatchPhase::Closed) {
                     break;
                 }
-                if rec.watch(&dir, notify::RecursiveMode::NonRecursive).is_ok() {
-                    count += 1;
+                if count >= MAX_LINUX_DIRS {
+                    writeln!(std::io::stderr(), "WatchPath: inotify dir cap {MAX_LINUX_DIRS} at {}", dir.display()).ok();
+                    break;
+                }
+                if !try_reserve_linux_slot(budget) {
+                    writeln!(std::io::stderr(), "WatchPath: inotify budget {budget} exhausted at {}", dir.display()).ok();
+                    break;
+                }
+                match rec.watch(&dir, notify::RecursiveMode::NonRecursive) {
+                    Ok(()) => {
+                        slots.mark_watched();
+                        count += 1;
+                    }
+                    Err(err) => {
+                        release_linux_slots(1);
+                        let limit = matches!(&err.kind, notify::ErrorKind::MaxFilesWatch)
+                            || matches!(&err.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28));
+                        if limit {
+                            writeln!(std::io::stderr(), "WatchPath: inotify watch limit reached at {}", dir.display()).ok();
+                            break;
+                        }
+                        if !reported_error {
+                            writeln!(std::io::stderr(), "WatchPath: cannot watch {}: {err}", dir.display()).ok();
+                            reported_error = true;
+                        }
+                    }
                 }
                 let Ok(entries) = std::fs::read_dir(&dir) else { continue };
                 for entry in entries.flatten() {
@@ -663,7 +769,12 @@ fn install_watcher(
     }
     // Re-check Close() race before installing the watcher.
     let still_open = phase.lock().is_ok_and(|p| *p == WatchPhase::Watching);
-    if still_open && let Ok(mut slot) = watcher_slot.lock() {
-        *slot = Some(rec);
+    if still_open {
+        #[cfg(target_os = "linux")]
+        let installed = InstalledWatcher { _watcher: rec, _slots: slots };
+        #[cfg(not(target_os = "linux"))]
+        let installed = InstalledWatcher { _watcher: rec };
+        let prev = watcher_slot.lock().ok().and_then(|mut slot| slot.replace(installed));
+        drop(prev);
     }
 }

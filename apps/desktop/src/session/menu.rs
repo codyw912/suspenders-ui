@@ -1,10 +1,14 @@
 //! Desktop host adapter for `opencode-feature-session-menu` (`features/session-menu`).
 
+mod delete_tabs;
+
 pub use opencode_feature_session_menu::*;
+pub(crate) use delete_tabs::{DeletedEntry, DeletedTab, tabs_with_pending_deletes};
+use delete_tabs::DELETED_TABS;
 
 use opencode_kernel::{CommandEntry, Feature, KernelBuilder, OverlayRegistration, Slot};
-use opencode_kit::client::{Server, Write};
-use opencode_kit::model::{SessionInfo, Transcript};
+use opencode_kit::client::Write;
+use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::WireError;
 use opencode_ui::popup::{Menu, PopupAnchor};
@@ -13,7 +17,7 @@ use serde_json::Value;
 use session_view::palette::Pal;
 
 use crate::keymap::Bind;
-use crate::{App, Route, Source};
+use crate::App;
 
 /// A right-click on `e` opens `t`'s menu (specialized to [`App`]).
 pub fn on(e: El, t: Target) -> El {
@@ -25,41 +29,36 @@ pub fn on_home(e: El, t: Target) -> El {
     opencode_feature_session_menu::on_home::<App>(e, t)
 }
 
-/// [`on`] for a project sidebar's session row where Rename opens the Rename dialog.
-pub fn on_dialog(e: El, t: Target) -> El {
-    opencode_feature_session_menu::on_dialog::<App>(e, t)
-}
-
 pub(crate) static MENUS: Slot<Menus> = Slot::new();
 
 impl SessionMenuHost for App {
-    fn menus(&self) -> &Menus {
-        self.kernel.slots.get(&MENUS)
-    }
-
-    fn menus_mut(&mut self) -> &mut Menus {
-        self.kernel.slots.get_mut(&MENUS)
-    }
-
-    fn sessions(&self) -> &[SessionInfo] {
-        &self.sessions
-    }
-
-    fn sessions_mut(&mut self) -> Option<&mut Vec<SessionInfo>> {
-        Some(&mut self.sessions)
+    crate::kernel::impl_app_slot_methods!(MENUS => get: menus, mut: menus_mut -> Menus);
+    crate::kernel::delegate_app_host_methods!(
+        sessions, sessions_mut_opt, transcript,
+        stage_active, active_server, live_server_ref, write_server,
+        format_wire_error_said, toast_fail, toast_say, toast_succeed,
+        storage_read_write_json,
+    );
+    crate::kernel::forward_app_methods! {
+        fn save_tabs(&mut self);
     }
 
     fn session(&self, id: &str) -> Option<&SessionInfo> {
         App::session(self, id)
+            .or_else(|| self.inbox_archived().iter().find(|a| a.id == id))
             .or_else(|| self.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.session(id))
-    }
-
-    fn transcript(&self, id: &str) -> Option<&Transcript> {
-        self.transcripts.get(id)
     }
 
     fn root_of<'a>(&'a self, id: &'a str) -> &'a str {
         App::root_of(self, id)
+    }
+
+    fn browser_audio(&self, server: &ServerKey, id: &str) -> Option<bool> {
+        self.session_browser_audio(server, id)
+    }
+
+    fn set_browser_muted(&mut self, server: &ServerKey, id: &str, muted: bool) {
+        self.set_session_browser_muted(server, id, muted);
     }
 
     fn session_marks(&self, root_id: &str) -> SessionMarks {
@@ -71,53 +70,25 @@ impl SessionMenuHost for App {
         self.tab_summaries()
     }
 
-    /// Consolidated's strip leaves out the tabs its pinned area holds (`tab-strip.tsx:715-719`),
-    /// and under Settings › Group tabs shows each group's tabs in the groups' order, a collapsed
-    /// group's hidden tabs not among them (`auto-tab-groups.ts:72`). A narrow window's drawer
-    /// shows every tab (`titlebar.tsx:840-855`).
+    /// Tabs' strip leaves out the tabs its pinned area holds (`tab-strip.tsx:715-719`). A narrow
+    /// window's drawer shows every tab (`titlebar.tsx:840-855`).
     fn strip_tabs(&self) -> Vec<TabSummary> {
         if self.narrow() {
             return self.tab_summaries();
         }
-        match crate::tabs::auto_groups::groups(self) {
-            Some(groups) => groups.iter().flat_map(|g| g.tabs.iter()).map(|&i| self.tabs[i].summary()).collect(),
-            None => self.tabs.iter().filter(|t| !crate::tabs::pins::holds(self, t)).map(crate::tabs::Tab::summary).collect(),
-        }
+        self.tabs.iter().filter(|t| !crate::tabs::pins::holds(self, t)).map(crate::tabs::Tab::summary).collect()
     }
 
     fn layout_has_sidebar(&self) -> bool {
         self.tab_layout().has_sidebar()
     }
 
-    fn project_navigation(&self) -> bool {
-        App::project_navigation(self)
-    }
-
-    fn navigation_prototype(&self) -> bool {
-        self.settings.navigation_prototype()
-    }
-
     fn side_focused(&self) -> bool {
         self.kernel.slots.get(&crate::panels::SIDE).focus.is_focused()
     }
 
-    fn stage_active(&self) -> bool {
-        self.fixture_run.stage.is_some()
-    }
-
-    fn active_server(&self) -> ServerKey {
-        crate::servers::runtime::active(self).clone()
-    }
-
     fn storage_boot_readable(&self) -> bool {
         crate::storage::is_ready() || crate::storage::boot_packet().is_some()
-    }
-
-    fn live_server(&self) -> Option<&Server> {
-        match &*self.source {
-            Source::Live { server, .. } => Some(server),
-            Source::Fixture => None,
-        }
     }
 
     fn checkout_known(&self, server: &ServerKey, id: &str) -> bool {
@@ -149,10 +120,6 @@ impl SessionMenuHost for App {
         crate::servers::runtime::with_server(self, server, |s| f(s)).is_some()
     }
 
-    fn write_server(&mut self, write: Write) -> bool {
-        App::write(self, write)
-    }
-
     fn write_server_quiet(&mut self, write: Write) -> Offered {
         use crate::session::inbox::send::Unsent;
         match App::write_quiet(self, write) {
@@ -170,28 +137,12 @@ impl SessionMenuHost for App {
         crate::servers::runtime::label(server)
     }
 
-    fn format_wire_error(&self, what: &str, error: &WireError) -> String {
-        crate::errors::said(self, what, error)
-    }
-
     fn open_popup(&mut self, menu: Menu, anchor: PopupAnchor, tx: &mut Tx, on_pick: MenuPick) {
         crate::popup::open(self, menu, anchor, tx, move |s: &mut App, picked, tx| on_pick(s, picked, tx));
     }
 
     fn popup_surface(&self, p: &Pal, menu: &Menu, active: Option<usize>) -> El {
         crate::popup::surface(p, menu, active)
-    }
-
-    fn toast_fail(&mut self, title: &str, description: &str) {
-        crate::status_toast::fail(self, title, description);
-    }
-
-    fn toast_say(&mut self, title: &str, description: &str) {
-        crate::status_toast::say(self, title, description);
-    }
-
-    fn toast_succeed(&mut self, title: &str, description: &str) {
-        crate::status_toast::succeed(self, title, description);
     }
 
     fn toast_wire_error(&mut self, error: WireError) {
@@ -203,19 +154,12 @@ impl SessionMenuHost for App {
     }
 
     fn offer_delete_undo(&mut self, title: &str, server: ServerKey, session: String, hidden: Vec<SessionInfo>) {
-        crate::undo::offer(self, title, crate::undo::Undoable::Deleted { server, session, hidden });
+        let tabs = std::mem::take(&mut self.kernel.slots.get_mut(&DELETED_TABS).staged);
+        crate::undo::offer(self, title, crate::undo::Undoable::Deleted { server, session, hidden, tabs });
     }
 
     fn storage_ready(&self) -> bool {
         crate::storage::is_ready()
-    }
-
-    fn storage_read_json(&self, namespace: &str, key: &str) -> Option<Value> {
-        crate::storage::json(namespace, key)
-    }
-
-    fn storage_write_json(&mut self, namespace: &str, key: &str, value: &Value) {
-        crate::storage::set_json(namespace, key, value);
     }
 
     fn touch_peers(&mut self) {
@@ -225,10 +169,6 @@ impl SessionMenuHost for App {
     fn on_rename_focus_taken(&mut self) {
         self.composer.focused = false;
         self.search.focused = false;
-    }
-
-    fn save_tabs(&mut self) {
-        App::save_tabs(self);
     }
 
     fn refresh_session(&mut self, id: &str) {
@@ -246,30 +186,21 @@ impl SessionMenuHost for App {
         crate::servers::runtime::with_server(self, server, |s| s.open_in_background(id));
     }
 
-    fn pin_menu_extra(&self, server: &ServerKey, id: &str) -> Vec<crate::session_menu::Line> {
-        crate::tabs::pins::menu_lines(self, server, id)
-    }
-
-    fn run_pin_menu_extra(&mut self, server: &ServerKey, id: &str, menu_id: &str, _tx: &mut Tx) -> bool {
-        crate::tabs::pins::run_menu(self, server, id, menu_id)
+    fn run_pin_menu_extra(&mut self, server: &ServerKey, id: &str, menu_id: &str, tx: &mut Tx) -> bool {
+        crate::tabs::pins::run_menu(self, server, id, menu_id, tx)
     }
 
     fn tab_menu_extra(&self, uid: &str) -> Vec<crate::session_menu::Line> {
         // Experimental › Snooze tabs adds its submenu after the others.
         let snooze = crate::tabs::snooze::menu_lines(self, uid);
-        if self.settings.new_navigation_enabled() {
-            let mut out = crate::shell::navigation::groups::tab_menu_lines(self, uid);
-            if let Some(t) = self.tab(uid)
-                && !t.is_draft()
-            {
-                let mut lead = crate::tabs::pins::menu_lines(self, &t.server, &t.id);
-                lead.extend(out);
-                out = lead;
-            }
-            out.extend(snooze);
-            return out;
+        let mut out = crate::shell::navigation::groups::tab_menu_lines(self, uid);
+        if let Some(t) = self.tab(uid)
+            && !t.is_draft()
+        {
+            let mut lead = crate::tabs::pins::menu_lines(self, &t.server, &t.id);
+            lead.extend(out);
+            out = lead;
         }
-        let mut out = crate::tabs::groups::tab_menu(self, uid);
         out.extend(snooze);
         out
     }
@@ -278,20 +209,17 @@ impl SessionMenuHost for App {
         if crate::tabs::snooze::run_menu(self, uid, menu_id, tx) {
             return true;
         }
-        if self.settings.new_navigation_enabled() {
-            if let Some(t) = self.tab(uid)
-                && !t.is_draft()
-                && crate::tabs::pins::run_menu(self, &t.server.clone(), &t.id.clone(), menu_id)
-            {
-                return true;
-            }
-            return crate::shell::navigation::groups::run_tab_menu(self, uid, menu_id);
+        if let Some(t) = self.tab(uid)
+            && !t.is_draft()
+            && crate::tabs::pins::run_menu(self, &t.server.clone(), &t.id.clone(), menu_id, tx)
+        {
+            return true;
         }
-        crate::tabs::groups::run_tab_menu(self, uid, menu_id)
+        crate::shell::navigation::groups::run_tab_menu(self, uid, menu_id, tx)
     }
 
     fn close_tab(&mut self, uid: &str, tx: &mut Tx) {
-        App::close_tab(self, uid, tx);
+        App::close_tab_animated(self, uid, tx);
     }
 
     fn shown_tab(&self) -> Option<String> {
@@ -302,21 +230,6 @@ impl SessionMenuHost for App {
         App::select_tab(self, uid, tx);
     }
 
-    fn is_session_pinned(&self, server: &ServerKey, id: &str) -> bool {
-        let key = crate::view::sidebar::state::key(server.as_str(), id);
-        self.project_state.recent.pins.contains(&key)
-    }
-
-    fn toggle_session_pin(&mut self, server: &ServerKey, id: &str) {
-        let key = crate::view::sidebar::state::key(server.as_str(), id);
-        let recent = &mut self.project_state.recent;
-        if recent.pins.contains(&key) {
-            recent.unpin(&key);
-        } else {
-            recent.pin(key);
-        }
-    }
-
     fn archive_session(&mut self, server: &ServerKey, id: &str, tx: &mut Tx) {
         crate::servers::runtime::with_server(self, server, |s| App::archive_session(s, id, tx));
     }
@@ -325,18 +238,12 @@ impl SessionMenuHost for App {
         crate::servers::runtime::with_server(self, server, |s| App::unarchive_session(s, id));
     }
 
-    fn record_inbox_shown(&mut self) {
-        App::record_inbox_shown(self);
+    fn on_sessions_hidden(&mut self, server: &ServerKey, ids: &[String], tx: &mut Tx) {
+        self.on_sessions_hidden_impl(server, ids, tx);
     }
 
-    fn on_sessions_hidden(&mut self, server: &ServerKey, ids: &[String]) {
-        self.hide_home_project_sessions(server, ids);
-        self.session_search.invalidate();
-    }
-
-    fn on_sessions_unhidden(&mut self, server: &ServerKey) {
-        self.invalidate_home_project_sessions(server);
-        self.session_search.invalidate();
+    fn on_sessions_unhidden(&mut self, server: &ServerKey, session: &str, restored: &[SessionInfo], restore_focus: bool, tx: &mut Tx) {
+        self.on_sessions_unhidden_impl(server, session, restored, restore_focus, tx);
     }
 
     fn on_session_renamed(&mut self, server: &ServerKey, id: &str, title: &str) {
@@ -345,25 +252,7 @@ impl SessionMenuHost for App {
     }
 
     fn on_sessions_removed(&mut self, server: &ServerKey, gone: &[String], tx: &mut Tx) {
-        self.hide_home_project_sessions(server, gone);
-        self.invalidate_home_project_sessions(server);
-        self.session_search.invalidate();
-        for sid in gone {
-            self.close_browser_tabs_for_session(sid);
-        }
-        self.forget_history(|_, x| gone.iter().any(|g| g == x));
-        let open_gone = matches!(&*self.route, Route::Session { id: open, server: on } if on == server && (gone.contains(open) || gone.iter().any(|g| g == self.root_of(open))));
-        self.tabs.retain(|t| t.is_draft() || t.server != *server || !gone.contains(&t.id));
-        self.gestures.closed.remove(|id| gone.iter().any(|g| g == id));
-        crate::tabs::snooze::forget(self, server, gone);
-        if open_gone {
-            if let Some(next) = self.pick_inbox_successor(server, gone) {
-                self.open_inbox_session(&next, tx);
-            } else {
-                self.go_home(tx);
-            }
-        }
-        App::save_tabs(self);
+        self.on_sessions_removed_impl(server, gone, tx);
     }
 
     fn on_archive_replied(&mut self, session: String, ok: bool, tx: &mut Tx) {
@@ -410,25 +299,15 @@ impl App {
     }
 
     pub fn ask_delete(&mut self, id: &str) {
-        self.record_inbox_shown();
         ask_delete(self, id);
     }
 
     pub fn ask_delete_on(&mut self, server: &ServerKey, id: &str) {
-        self.record_inbox_shown();
         ask_delete_on(self, server, id);
     }
 
     pub fn cancel_delete(&mut self, tx: &mut Tx) {
         cancel_delete(self, tx);
-    }
-
-    pub(crate) fn send_delete(&mut self, server: ServerKey, session: String, hidden: Vec<SessionInfo>, tx: &mut Tx) {
-        send_delete(self, server, session, hidden, tx);
-    }
-
-    pub(crate) fn undelete(&mut self, server: &ServerKey, hidden: Vec<SessionInfo>) {
-        undelete(self, server, hidden);
     }
 
     pub(crate) fn exporting(&self, server: &ServerKey, id: &str) -> bool {
@@ -470,6 +349,7 @@ impl Feature<App> for SessionMenuFeature {
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
         builder.register_slot(&MENUS);
+        builder.register_slot(&DELETED_TABS);
         builder.add_command(
             CommandEntry::<App>::from_key(
                 "rename",

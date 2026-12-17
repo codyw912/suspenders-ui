@@ -85,9 +85,17 @@ pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
         let _ = (project, dir);
         false
     }
-    /// Requests the worktree inventory for `project_id` on the currently checked-out server.
-    fn list_worktrees(&mut self, project_id: &str) {
+    /// Whether the worktree inventory for `project_id` has been loaded on the currently
+    /// checked-out server.
+    fn has_listed_worktrees(&self, project_id: &str) -> bool {
         let _ = project_id;
+        true
+    }
+    /// Requests the worktree inventory for `project_id` on the currently checked-out server,
+    /// returning `true` when an async request was queued.
+    fn list_worktrees(&mut self, project_id: &str) -> bool {
+        let _ = project_id;
+        false
     }
     /// Re-sorts the host's projects list after project/session mutations.
     fn sort_projects(&mut self) {}
@@ -125,10 +133,6 @@ pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
     fn current_tab(&self) -> Option<TabSummary> {
         None
     }
-    /// Tab UID to restore when arriving on Home with project navigation enabled.
-    fn restore_project_tab_uid(&self) -> Option<String> {
-        None
-    }
     /// Selects open window tab `uid`.
     fn select_tab(&mut self, uid: &str, tx: &mut Tx) {
         let _ = (uid, tx);
@@ -143,6 +147,10 @@ pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
     /// Default directory where new drafts start.
     fn default_dir(&self) -> &str {
         ""
+    }
+    /// Active draft's directory (or default directory off a draft).
+    fn draft_dir(&self) -> &str {
+        self.default_dir()
     }
     /// Updates the default directory for subsequent drafts.
     fn set_default_dir(&mut self, dir: String) {
@@ -166,9 +174,9 @@ pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
     }
     /// Closes Settings if open.
     fn close_settings(&mut self) {}
-    /// Whether project-centric vertical sidebar navigation is active (`project_navigation`).
-    fn project_navigation(&self) -> bool {
-        false
+    /// Navigates Settings (keeping it open) to the project's General page for `dir`.
+    fn open_settings_project(&mut self, dir: &str, tx: &mut Tx) {
+        let _ = (dir, tx);
     }
 
     // --- Multi-server runtime & health ---
@@ -201,7 +209,7 @@ pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
     }
     /// Display label for server connection `conn` (`servers::registry::label`).
     fn server_label(&self, conn: &ServerConn) -> String {
-        opencode_servers::registry::server_label(conn, conn.builtin(), None, opencode_i18n::t!("server.thisComputer"))
+        opencode_servers::registry::server_label(conn, conn.is_local_builtin(), None, opencode_i18n::t!("server.thisComputer"))
     }
     /// Display label for server `key` (`servers::registry::label_of`).
     fn server_label_of(&self, key: &ServerKey) -> String {
@@ -213,11 +221,7 @@ pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
     /// HTTP client handle for `conn`, or `None` if `conn` has no reachable endpoint yet.
     fn server_client(&self, conn: &ServerConn) -> Option<Server> {
         let http = conn.http()?;
-        let server = Server::new(&http.url);
-        Some(match &http.password {
-            Some(p) => server.with_password(p),
-            None => server,
-        })
+        Some(http.apply_auth(Server::new(&http.url)))
     }
     /// Whether `key`'s first reads have landed (`launch::Phase::Connected`).
     fn is_server_connected(&self, key: &ServerKey) -> bool {
@@ -376,6 +380,12 @@ pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {
     }
 
     // --- Jobs ---
+
+    /// Weak token alive while the currently checked-out server half's job queue can still deliver
+    /// replies, or `None` when the host does not separate per-half queue lifetimes from jobs.
+    fn server_jobs_token(&self) -> Option<std::sync::Weak<()>> {
+        None
+    }
 
     /// Schedules an off-thread server request (session import upload or remote directory listing).
     fn spawn_job(&mut self, job: ProjectsJob) {

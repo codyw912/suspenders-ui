@@ -39,6 +39,14 @@ impl ProjectSwitcherHost for App {
         App::project_worktrees(self, id, root)
     }
 
+    fn offers_scratch(&self) -> bool {
+        self.is_draft_route() && crate::start_location::no_project(self)
+    }
+
+    fn choose_scratch(&mut self, tx: &mut Tx) {
+        self.start_scratch(crate::start_location::Scratch::Pick, tx);
+    }
+
     fn is_draft_route(&self) -> bool {
         matches!(*self.route, Route::Draft(_))
     }
@@ -47,8 +55,8 @@ impl ProjectSwitcherHost for App {
         self.fixture_run.stage.is_some()
     }
 
-    fn open_draft_tab(&mut self) {
-        App::open_draft_tab(self);
+    fn open_draft_tab(&mut self, tx: &mut Tx) {
+        self.new_draft_tab(tx);
     }
 
     fn set_composer_focused(&mut self, focused: bool) {
@@ -56,7 +64,10 @@ impl ProjectSwitcherHost for App {
     }
 
     fn auto_focus_composer(&mut self, tx: &mut Tx) {
-        if self.fixture_run.stage.is_none() && crate::auto_focus_composer(tx) {
+        if self.fixture_run.stage.is_none()
+            && !crate::location_missing::replaces_composer(self)
+            && crate::auto_focus_composer(tx)
+        {
             self.composer.focused = true;
         }
     }
@@ -151,16 +162,16 @@ impl ProjectSwitcherHost for App {
             return Vec::new();
         }
         let drilled = drilled_project.map(str::to_owned);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(all.len());
         for e in all.into_iter().filter(|e| e.conn.http().is_some()) {
             let key = e.key();
             if opencode_servers::health::is_failed(crate::servers::health::get(&key).as_ref()) {
                 continue;
             }
             let kind = match &e.conn {
-                ServerConn::Sidecar { .. } => ServerKind::Current,
+                conn if conn.is_local_builtin() => ServerKind::Current,
                 ServerConn::Plugin { .. } => ServerKind::Plugin,
-                ServerConn::Http { .. } => ServerKind::Remote,
+                ServerConn::Sidecar { .. } | ServerConn::Http { .. } => ServerKind::Remote,
             };
             let drilled = drilled.clone();
             let read = move |s: &mut App| {
@@ -209,10 +220,12 @@ impl ProjectSwitcherHost for App {
         if let Route::Draft(id) = &*self.route
             && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *id)
         {
-            tab.server = server.clone();
+            let draft_id = tab.id.clone();
+            tab.set_server(server.clone());
             crate::servers::runtime::switch(self, server);
-            self.set_draft_dir(directory);
+            App::set_draft_dir(self, directory);
             self.save_tabs();
+            crate::shell::navigation::list::reveal_draft(self, &draft_id, tx);
             return;
         }
         crate::servers::runtime::switch(self, server);
@@ -250,7 +263,11 @@ impl ProjectSwitcherHost for App {
     }
 
     fn after_project_switcher_close(&mut self, restore_composer: bool) {
-        if restore_composer && self.fixture_run.stage.is_none() {
+        if restore_composer
+            && self.has_composer()
+            && !crate::location_missing::replaces_composer(self)
+            && self.fixture_run.stage.is_none()
+        {
             self.composer.focused = true;
         }
     }
@@ -269,14 +286,6 @@ impl ProjectSwitcherHost for App {
 }
 
 impl App {
-    pub fn project_switcher_rows(&self) -> Vec<SwitcherRow> {
-        rows(self)
-    }
-
-    pub fn project_switcher_active(&self, list: &[SwitcherRow]) -> Option<String> {
-        active(self, list)
-    }
-
     pub fn toggle_project_switcher(&mut self, tx: &mut Tx) {
         toggle(self, tx);
     }
@@ -295,14 +304,6 @@ impl App {
 
     pub fn drill_project_worktrees(&mut self, project_id: &str, tx: &mut Tx) {
         drill_worktrees(self, project_id, tx);
-    }
-
-    pub fn project_switcher_back(&mut self, tx: &mut Tx) {
-        back(self, tx);
-    }
-
-    pub fn project_switcher_choose(&mut self, key: &str, tx: &mut Tx) {
-        choose(self, key, tx);
     }
 
     pub fn project_switcher_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {

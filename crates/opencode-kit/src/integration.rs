@@ -18,6 +18,9 @@ pub struct Integration {
     pub connections: Vec<Connection>,
     /// `metadata.source`: `"mcp"` for an MCP server's sign-in.
     pub source: Option<String>,
+    /// Experimental (`experimental.status`): a sign-in the integration needs while it has no
+    /// connection to carry the status, such as a company identity nobody has signed in to yet.
+    pub status: Option<Box<ConnectionStatus>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +119,8 @@ pub struct Authorization {
     pub code: bool,
     /// The sign-in also takes the redirect URL pasted from the browser.
     pub paste: bool,
+    /// A note the provider wants shown while the user signs in, such as terms that apply.
+    pub notice: Option<String>,
     pub created: i64,
     pub expires: i64,
 }
@@ -163,8 +168,15 @@ impl Integration {
     /// The methods the dialog offers, as the TUI orders them: sign-ins first, API keys last
     /// (`connectMethods`). Environment variables connect nothing from here.
     pub fn connect_methods(&self) -> Vec<Method> {
-        let mut out: Vec<Method> = self.methods.iter().filter(|m| m.kind != MethodKind::Env).cloned().collect();
-        out.sort_by_key(|m| m.kind == MethodKind::Key);
+        let count = self.methods.iter().filter(|m| m.kind != MethodKind::Env).count();
+        let mut out = Vec::with_capacity(count);
+        out.extend(
+            self.methods
+                .iter()
+                .filter(|m| !matches!(m.kind, MethodKind::Env | MethodKind::Key))
+                .cloned(),
+        );
+        out.extend(self.methods.iter().filter(|m| m.kind == MethodKind::Key).cloned());
         out
     }
 
@@ -192,8 +204,8 @@ fn s(v: &Value, key: &str) -> Option<String> {
     v[key].as_str().map(str::to_owned)
 }
 
-fn list(v: &Value) -> Vec<Value> {
-    v["data"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default()
+fn list(v: &Value) -> &[Value] {
+    v["data"].as_array().or_else(|| v.as_array()).map_or(&[], Vec::as_slice)
 }
 
 pub fn parse_integration(v: &Value) -> Integration {
@@ -203,6 +215,7 @@ pub fn parse_integration(v: &Value) -> Integration {
         methods: v["methods"].as_array().into_iter().flatten().filter_map(parse_method).collect(),
         connections: v["connections"].as_array().into_iter().flatten().map(parse_connection).collect(),
         source: s(&v["metadata"], "source"),
+        status: connection_status(&v["experimental"]["status"]).map(Box::new),
     }
 }
 
@@ -248,7 +261,7 @@ fn parse_field(v: &Value) -> Option<Field> {
         hidden: v["hidden"].as_bool().unwrap_or(false),
         custom: v["custom"].as_bool().unwrap_or(false),
         placeholder: s(v, "placeholder"),
-        default: Some(v["default"].clone()).filter(|d| !d.is_null()),
+        default: v.get("default").filter(|d| !d.is_null()).cloned(),
         options,
         when,
         min_items: v["minItems"].as_u64().map(|n| n as usize),
@@ -258,13 +271,17 @@ fn parse_field(v: &Value) -> Option<Field> {
 
 fn parse_connection(v: &Value) -> Connection {
     let credential = v["type"].as_str() == Some("credential");
-    let status = v["status"].is_object().then(|| ConnectionStatus { message: s(&v["status"], "message").unwrap_or_default(), url: s(&v["status"], "url") });
+    let status = connection_status(&v["status"]);
     if credential {
         let identity = s(&v["experimental"], "identity").filter(|id| !id.is_empty());
         return Connection { credential, id: s(v, "id").unwrap_or_default(), label: s(v, "label").unwrap_or_default(), method: s(v, "method").unwrap_or_default(), status, identity };
     }
     let name = s(v, "name").unwrap_or_default();
     Connection { credential, label: format!("${name}"), id: name, method: String::new(), status, identity: None }
+}
+
+fn connection_status(v: &Value) -> Option<ConnectionStatus> {
+    v.is_object().then(|| ConnectionStatus { message: s(v, "message").unwrap_or_default(), url: s(v, "url") })
 }
 
 pub fn parse_authorization(v: &Value) -> Authorization {
@@ -275,6 +292,7 @@ pub fn parse_authorization(v: &Value) -> Authorization {
         instructions: s(d, "instructions").unwrap_or_default(),
         code: d["mode"].as_str() == Some("code"),
         paste: d["paste"].as_bool().unwrap_or(false),
+        notice: s(d, "notice").filter(|n| !n.is_empty()),
         created: d["time"]["created"].as_i64().unwrap_or(0),
         expires: d["time"]["expires"].as_i64().unwrap_or(0),
     }
@@ -353,8 +371,12 @@ impl Server {
         timeout: Option<Duration>,
     ) -> Result<(u16, Option<Value>, String), String> {
         let path = with_location_query(path, directory);
-        let mut extra: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 1);
-        if let Some(dir) = directory.filter(|d| !d.is_empty() && d.is_ascii() && !d.bytes().any(|b| b < 0x20 || b == 0x7f)) {
+        // Match `session_ops.rs` (`write_form`), `packages/client/src/solid/data.ts:201`, and
+        // `packages/server/src/location.ts:94`: percent-encode `x-opencode-directory` so Unicode
+        // and `%`-containing project paths survive HTTP header transport on both Web and native.
+        let encoded_dir = directory.filter(|d| !d.is_empty()).map(encode_component);
+        let mut extra: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + usize::from(encoded_dir.is_some()));
+        if let Some(dir) = encoded_dir.as_deref() {
             extra.push(("x-opencode-directory", dir));
         }
         for (k, v) in headers {
@@ -485,6 +507,20 @@ impl Server {
 
     pub fn credential_rename(&self, credential: &str, label: &str) -> Result<(), String> {
         self.call("PATCH", &format!("/api/credential/{}", encode_component(credential)), Some(json!({ "label": label }))).map(|_| ())
+    }
+
+    pub fn mcp_app_resource(&self, server: &str, dir: Option<&str>, session_id: &str, uri: &str) -> Result<Value, String> {
+        let path = format!("/api/experimental/mcp/{}/app/resource{}", encode_component(server), location_query(dir));
+        let body = json!({"sessionID": session_id, "uri": uri});
+        // Only the app's own document bypasses interactive resource permissions.
+        let timeout = if uri.starts_with("ui://") { 30 } else { 1800 };
+        self.call_within("POST", &path, Some(body), Duration::from_secs(timeout)).map(|mut v| v["data"].take())
+    }
+
+    pub fn mcp_app_call(&self, server: &str, dir: Option<&str>, session_id: &str, name: &str, arguments: Value) -> Result<Value, String> {
+        let path = format!("/api/experimental/mcp/{}/app/call{}", encode_component(server), location_query(dir));
+        let body = json!({"sessionID": session_id, "name": name, "arguments": arguments});
+        self.call_within("POST", &path, Some(body), Duration::from_secs(1800)).map(|mut v| v["data"].take())
     }
 
     pub fn mcp_servers(&self, dir: Option<&str>) -> Result<Vec<McpServer>, String> {

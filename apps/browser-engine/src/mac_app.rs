@@ -1,13 +1,20 @@
 //! NSApplication subclass implementing CEF's `CrAppProtocol` / `CefAppProtocol` on macOS.
 
 use std::cell::Cell;
-use std::ffi::c_void;
+use std::ffi::{c_short, c_void};
 
 use cef::application_mac::{CefAppProtocol, CrAppControlProtocol, CrAppProtocol};
-use objc2::rc::Retained;
-use objc2::runtime::{Bool, NSObjectProtocol};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, define_class, extern_methods, msg_send};
-use objc2_app_kit::{NSApp, NSApplication, NSEvent};
+use objc2_app_kit::{NSApp, NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_foundation::{NSInteger, NSPoint, NSProcessInfo};
+
+thread_local! {
+    /// Nesting depth of active host IPC `send_*_event` calls on the main thread that permit
+    /// synthesizing a fresh `NSEvent` from `-[OpenCodeCefApplication currentEvent]`.
+    static SYNTHESIZE_CURRENT_EVENT_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
 
 #[derive(Default)]
 pub struct AppIvars {
@@ -27,6 +34,20 @@ define_class!(
             self.ivars().handling_send_event.set(Bool::YES);
             let _: () = unsafe { msg_send![super(self), sendEvent: event] };
             self.ivars().handling_send_event.set(prev);
+        }
+
+        #[unsafe(method(currentEvent))]
+        unsafe fn current_event(&self) -> *mut NSEvent {
+            if self.ivars().handling_send_event.get() == Bool::NO
+                && SYNTHESIZE_CURRENT_EVENT_DEPTH.with(|depth| depth.get() > 0)
+            {
+                synthetic_current_event()
+            } else {
+                // SAFETY: Delegates directly to `NSApplication::currentEvent` while a real AppKit
+                // `sendEvent:` is in flight or outside a `with_synthetic_current_event` scope; the
+                // returned pointer is non-owning and may be null.
+                unsafe { msg_send![super(self), currentEvent] }
+            }
         }
     }
 
@@ -51,6 +72,75 @@ impl OpenCodeCefApplication {
     extern_methods! {
         #[unsafe(method(sharedApplication))]
         pub fn shared_application() -> Retained<Self>;
+    }
+}
+
+/// Awake-only system uptime in seconds (`mach_absolute_time` domain), matching `NSEvent.timestamp`
+/// and Chromium's `base::TimeTicks::Now()` on macOS (unlike `mach_continuous_time`, which keeps
+/// advancing across system sleep).
+fn mach_uptime_seconds() -> f64 {
+    NSProcessInfo::processInfo().systemUptime()
+}
+
+/// Runs `f` on the main thread with synthetic `-[OpenCodeCefApplication currentEvent]` enabled
+/// (only while no genuine AppKit `sendEvent:` is in flight) inside an autorelease pool so any
+/// synthesized `NSEvent` drains immediately on return.
+///
+/// Scopes synthesis strictly to host IPC `send_*_event` calls so AppKit and Chromium callers
+/// outside those calls (such as native file-picker or print loops) keep receiving the real
+/// `[super currentEvent]` (or `nil`) instead of an `ApplicationDefined` event. A `Drop` guard
+/// restores the previous depth on unwind; off-main-thread callers run `f` unchanged.
+pub(crate) fn with_synthetic_current_event<R>(f: impl FnOnce() -> R) -> R {
+    if MainThreadMarker::new().is_none() {
+        return f();
+    }
+    struct DepthGuard(u32);
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            SYNTHESIZE_CURRENT_EVENT_DEPTH.with(|depth| depth.set(self.0));
+        }
+    }
+    autoreleasepool(|_| {
+        let prev = SYNTHESIZE_CURRENT_EVENT_DEPTH.with(|depth| {
+            let current = depth.get();
+            let next = current
+                .checked_add(1)
+                .expect("synthetic currentEvent nesting overflow");
+            depth.set(next);
+            current
+        });
+        let _guard = DepthGuard(prev);
+        f()
+    })
+}
+
+/// Synthesizes a fresh `NSEventTypeApplicationDefined` event stamped with `mach_absolute_time`
+/// uptime for CEF OSR input translation inside `with_synthetic_current_event` outside AppKit's
+/// `sendEvent:`, preventing `nil` or stale `[NSApp currentEvent]` timestamps.
+///
+/// `+[NSEvent otherEventWithType:...]` follows Objective-C's non-owning (+0) convention and
+/// places the returned event into the autorelease pool established by
+/// `with_synthetic_current_event`, matching `-[NSApplication currentEvent]` without evicting
+/// earlier callers' pointers.
+fn synthetic_current_event() -> *mut NSEvent {
+    let timestamp = mach_uptime_seconds();
+    // SAFETY: `+[NSEvent otherEventWithType:...]` runs on the main thread after
+    // `ensure_ns_application()`; `context` is unused and accepts `nil` per AppKit headers, all
+    // nine argument types match AppKit's Objective-C signature, and the returned pointer is
+    // nullable and autoreleased (+0) in the enclosing autorelease pool.
+    unsafe {
+        msg_send![
+            NSEvent::class(),
+            otherEventWithType: NSEventType::ApplicationDefined,
+            location: NSPoint::ZERO,
+            modifierFlags: NSEventModifierFlags::empty(),
+            timestamp: timestamp,
+            windowNumber: 0 as NSInteger,
+            context: std::ptr::null_mut::<AnyObject>(),
+            subtype: 0 as c_short,
+            data1: 0 as NSInteger,
+            data2: 0 as NSInteger,
+        ]
     }
 }
 
@@ -214,8 +304,33 @@ pub fn is_developer_id_signed() -> bool {
     }
 }
 
-pub fn pump_run_loop(seconds: f64) {
-    unsafe {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 1);
+/// `CFRunLoopRunResult` values (`CoreFoundation/CFRunLoop.h`).
+const K_CF_RUN_LOOP_RUN_TIMED_OUT: i32 = 3;
+const K_CF_RUN_LOOP_RUN_HANDLED_SOURCE: i32 = 4;
+
+/// Drains currently ready macOS `CFRunLoop` sources and timers in `kCFRunLoopDefaultMode`
+/// without blocking (`seconds = 0.0`), bounded to `max_drain` iterations so a hot run-loop
+/// source cannot starve `cef::do_message_loop_work()` or incoming host IPC.
+///
+/// Because `CFRunLoopRunInMode(..., 0.0, 1)` returns `kCFRunLoopRunTimedOut` after firing ready
+/// `CFRunLoopTimer` callbacks without re-entering `source0` dispatch on the same pass, this
+/// performs one follow-up non-blocking pass after a `TimedOut` result to catch any `source0`
+/// signaled by a timer callback.
+///
+/// Returns `true` if draining hit `max_drain` before the run loop went quiet.
+pub(crate) fn drain_run_loop(max_drain: usize) -> bool {
+    let mut checked_timer_chain = false;
+    for _ in 0..max_drain {
+        // SAFETY: `kCFRunLoopDefaultMode` is a valid CoreFoundation mode constant and this runs
+        // on the main thread after `ensure_ns_application()`.
+        let result = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 1) };
+        if result == K_CF_RUN_LOOP_RUN_HANDLED_SOURCE {
+            checked_timer_chain = false;
+        } else if result == K_CF_RUN_LOOP_RUN_TIMED_OUT && !checked_timer_chain {
+            checked_timer_chain = true;
+        } else {
+            return false;
+        }
     }
+    true
 }

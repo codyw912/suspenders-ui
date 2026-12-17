@@ -122,39 +122,88 @@ pub type BubbleBadges = (
     Vec<Range<usize>>,
 );
 
+/// Single-pass ASCII pre-scan of `body` for the exact byte triggers that can produce a mention
+/// badge (`@`, `ses_`) or a plain URL link (`http://`, `https://`).
+///
+/// Every recorded mention in `opencode_kit::mention::recorded_mentions` requires its slice to
+/// start with `'@'`, `@session:ses_` and `plain_session_ids` require `"ses_"`, and
+/// `crate::tools::plain::urls` requires `"http://"` or `"https://"`. Because all trigger bytes
+/// are ASCII (`< 0x80`), they never appear inside multi-byte UTF-8 sequences.
+fn scan_body_triggers(body: &str) -> (bool, bool, bool) {
+    let b = body.as_bytes();
+    let (mut has_at, mut has_ses, mut has_url) = (false, false, false);
+    for (i, &byte) in b.iter().enumerate() {
+        match byte {
+            b'@' => has_at = true,
+            b'_' if !has_ses && i >= 3 && &b[i - 3..i] == b"ses" => has_ses = true,
+            b':' if !has_url
+                && b.get(i + 1..i + 3) == Some(b"//")
+                && ((i >= 4 && &b[i - 4..i] == b"http") || (i >= 5 && &b[i - 5..i] == b"https")) =>
+            {
+                has_url = true;
+            }
+            _ => {}
+        }
+        if has_at && has_ses && has_url {
+            break;
+        }
+    }
+    (has_at, has_ses, has_url)
+}
+
 /// Message `id`'s bubble text, mention badges, and linkified plain URLs: pills styled by kind (a
 /// session's with its icon), 40%-opacity underline spans for plain http(s) URLs outside mention
 /// badges, pressable links in text order (session badges when the host can open them, plus plain
 /// URLs matching `packages/session-ui/src/message/message-content.tsx` `CurrentHighlightedText`
 /// and `packages/session-ui/src/components/message-part.css:195-213`), and LTR path ranges.
 pub fn bubble_badges<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str, ink: Color) -> BubbleBadges {
-    let title = |sid: &str| s.session_ref(sid).map(|r| r.title).filter(|t| !t.trim().is_empty()).or_else(|| s.session_title(sid));
-    let (text, marks) = bubble_marks(body, &mention::user_mentions(id), title);
+    let (has_at, has_ses, has_url) = scan_body_triggers(body);
+    if !has_at && !has_ses && !has_url {
+        return (body.to_owned(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+    let mentions = if has_at { Some(mention::user_mentions(id)) } else { None };
+    let mentions_slice = mentions.as_deref().unwrap_or(&[]);
+    let (text, marks) = if !mentions_slice.is_empty() || has_ses {
+        let title = |sid: &str| s.session_ref(sid).map(|r| r.title).filter(|t| !t.trim().is_empty()).or_else(|| s.session_title(sid));
+        bubble_marks(body, mentions_slice, title)
+    } else {
+        (body.to_owned(), Vec::new())
+    };
+    if marks.is_empty() && !has_url {
+        return (text, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
     let mut links: Vec<(usize, rune::Link)> = marks
         .iter()
         .filter(|_| s.can_open_session())
         .filter_map(|m| {
             let sid = m.session.as_deref()?;
-            let link = rune::Link::new(m.range.clone(), session_link(sid)).role("button").help(session_tip(sid, m.title.as_deref()));
+            let mut link = rune::Link::new(m.range.clone(), session_link(sid)).role("button");
+            if !S::HAS_CHIP_PREVIEW {
+                link = link.help(session_tip(sid, m.title.as_deref()));
+            }
             Some((m.range.start, link))
         })
         .collect();
     let mut spans = Vec::new();
-    for r in crate::tools::plain::urls(&text) {
-        if marks.iter().any(|m| m.range.start < r.end && r.start < m.range.end) {
-            continue;
+    if has_url {
+        for r in crate::tools::plain::urls(&text) {
+            if marks.iter().any(|m| m.range.start < r.end && r.start < m.range.end) {
+                continue;
+            }
+            let url = &text[r.clone()];
+            let tip = S::reply_link_help(url).unwrap_or_else(|| url.to_owned());
+            spans.push(Span::new(r.start, r.end).underline(ink.alpha(0.4)));
+            links.push((
+                r.start,
+                rune::Link::new(r.clone(), url)
+                    .hover(LinkPaint::new().underline(ink))
+                    .help(tip),
+            ));
         }
-        let url = &text[r.clone()];
-        let tip = S::reply_link_help(url).unwrap_or_else(|| url.to_owned());
-        spans.push(Span::new(r.start, r.end).underline(ink.alpha(0.4)));
-        links.push((
-            r.start,
-            rune::Link::new(r.clone(), url)
-                .hover(LinkPaint::new().underline(ink))
-                .help(tip),
-        ));
     }
-    links.sort_by_key(|(start, _)| *start);
+    if links.len() > 1 {
+        links.sort_by_key(|(start, _)| *start);
+    }
     let links = links.into_iter().map(|(_, link)| link).collect();
     let paths = marks
         .iter()
@@ -225,6 +274,15 @@ fn note_card(p: &Pal, n: &opencode_kit::model::NoteComment, active: bool, wide: 
         .min_w(0.0)
         .child(icon(glyph, 12.0).color(p.muted))
         .child(text(detail.to_owned()).font(CARD_SUBTITLE).color(p.muted).dir(rune::Direction::Ltr).truncate());
+    let tip = if !detail.is_empty() && detail != heading_raw {
+        format!("{heading_raw}\n{detail}")
+    } else {
+        heading_raw.to_owned()
+    };
+    comment_card_frame(p, active, wide, title, subtitle).help(tip).help_above()
+}
+
+fn comment_card_frame(p: &Pal, active: bool, wide: bool, title: El, subtitle: El) -> El {
     let c = col()
         .key("card")
         .padding(8.0)
@@ -234,13 +292,7 @@ fn note_card(p: &Pal, n: &opencode_kit::model::NoteComment, active: bool, wide: 
         .box_shadow(Pal::ring_in(if active { p.q.border_strong } else { p.border }))
         .child(title)
         .child(subtitle);
-    let c = if wide { c.w_full() } else { c.w(160.0) };
-    let tip = if !detail.is_empty() && detail != heading_raw {
-        format!("{heading_raw}\n{detail}")
-    } else {
-        heading_raw.to_owned()
-    };
-    c.help(tip).help_above()
+    if wide { c.w_full() } else { c.w(160.0) }
 }
 
 /// `getFilenameTruncated`: a name over `max` characters keeps its extension after an ellipsis.
@@ -270,26 +322,17 @@ fn file_card(p: &Pal, f: &FileComment, active: bool, wide: bool) -> El {
         .center_y()
         .min_w(0.0)
         .child(icon(rune_theme_opencode::file_icons::file(&f.path), 12.0))
-        .child(text(format!("{}{}", filename_truncated(&f.path, 14), f.lines_label())).font(CARD_SUBTITLE).color(p.muted).truncate());
-    let c = col()
-        .key("card")
-        .padding(8.0)
-        .gap(6.0)
-        .radius(6.0)
-        .fill(if p.dark { p.hover } else { p.bg_base })
-        .box_shadow(Pal::ring_in(if active { p.q.border_strong } else { p.border }))
-        .child(title)
-        .child(subtitle);
-    let c = if wide { c.w_full() } else { c.w(160.0) };
-    c.help(f.comment.clone()).help_above()
+        .child(rune::el::text_fmt(format_args!("{}{}", filename_truncated(&f.path, 14), f.lines_label())).font(CARD_SUBTITLE).color(p.muted).truncate());
+    comment_card_frame(p, active, wide, title, subtitle).help(f.comment.clone()).help_above()
 }
 
 /// The icon of the source a quote came from (`source.icon`, an icon name of Desktop's). Ours
-/// knows the terminal's by name; a quote from the conversation, or from a source whose icon
-/// ours doesn't have, has none.
+/// knows the terminal's and file's by name; a quote from the conversation, or from a source whose
+/// icon ours doesn't have, has none.
 pub fn source_glyph(q: &Quote) -> Option<&'static Icon> {
     match q.source_icon() {
         Some("terminal") => Some(&rune_theme_opencode::icons::TERMINAL),
+        Some("file") => Some(&rune_theme_opencode::icons::FILE_DOCUMENT),
         _ => None,
     }
 }
@@ -329,16 +372,7 @@ pub fn quote_card(p: &Pal, q: &Quote, hint: bool, active: bool, wide: bool) -> E
     } else {
         subtitle = subtitle.child(line("quote-line", glyph, label, p.muted));
     }
-    let mut c = col()
-        .key("card")
-        .padding(8.0)
-        .gap(6.0)
-        .radius(6.0)
-        .fill(if p.dark { p.hover } else { p.bg_base })
-        .box_shadow(Pal::ring_in(if active { p.q.border_strong } else { p.border }))
-        .child(title)
-        .child(subtitle);
-    c = if wide { c.w_full() } else { c.w(160.0) };
+    let c = comment_card_frame(p, active, wide, title, subtitle);
     if comment.is_some() && !active { c.help(tip) } else { c }
 }
 

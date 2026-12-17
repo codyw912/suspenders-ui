@@ -9,6 +9,49 @@ const kinds = require("./kinds");
 
 const panel = {};
 
+// Maximum inactive sessions retained in `env.docs` / `env.cache` (LRU eviction).
+const MAX_CACHED_SESSIONS = 8;
+
+function touchSessionOrder(env, sid) {
+    let order = env.docOrder;
+    if (order == null) {
+        order = [];
+        env.docOrder = order;
+    }
+    const idx = order.indexOf(sid);
+    if (idx !== -1) {
+        if (idx === order.length - 1) {
+            return;
+        }
+        order.splice(idx, 1);
+    }
+    order.push(sid);
+}
+
+function evictSessions(env, keepSid) {
+    const order = env.docOrder;
+    if (order == null || order.length <= MAX_CACHED_SESSIONS) {
+        return;
+    }
+    const routedId = env.routedId || null;
+    for (let i = 0; i < order.length && order.length > MAX_CACHED_SESSIONS; ) {
+        const oldSid = order[i];
+        if (oldSid === keepSid || oldSid === routedId) {
+            i++;
+            continue;
+        }
+        order.splice(i, 1);
+        const oldDoc = env.docs[oldSid];
+        if (oldDoc != null) {
+            oldDoc.Close();
+            delete env.docs[oldSid];
+        }
+        if (env.cache != null) {
+            delete env.cache[oldSid];
+        }
+    }
+}
+
 // Session `sid`'s changes, read from its source.
 panel.doc = function (env, sid) {
     let doc = env.docs[sid];
@@ -16,32 +59,47 @@ panel.doc = function (env, sid) {
         const stored = env.source.Get(sid);
         doc = env.Diff.Open({ sessionId: sid, source: stored.mode || "git" });
         env.docs[sid] = doc;
+        touchSessionOrder(env, sid);
+        evictSessions(env, sid);
         // The file picked last shows again while the changes still list it (`activeFile`).
         if (stored.file) {
             doc.Focus(stored.file);
         }
+    } else {
+        touchSessionOrder(env, sid);
     }
     return doc;
 };
 
-// Memoizes `doc.Files()`, `kinds.of(...)`, `kinds.marks(...)` and `kinds.sorted(...)` per
-// `doc.Version()`, so file reloads and multi-consumer reads do not re-marshal or re-sort paths.
+function cacheStore(env) {
+    if (env.cache == null) {
+        env.cache = {};
+    }
+    return env.cache;
+}
+
+// Single per-session cache deduplicating tree metadata (`kinds`, `marks`, `order` keyed on
+// `doc.Tree().Version()` / `Dep::DiffTree`) and full `files` snapshots (keyed on `doc.Version()`
+// / `Dep::Diff` only when `panel.cached` is asked for `files`).
 panel.cached = function (env, sid) {
     const doc = panel.doc(env, sid);
     const v = doc.Version();
-    let store = env.cache;
-    if (store == null) {
-        store = {};
-        env.cache = store;
-    }
+    const store = cacheStore(env);
     const cur = store[sid];
-    if (cur != null && cur.version === v) {
+    if (cur != null && cur.filesVersion === v && cur.files != null) {
         return cur;
     }
     const files = doc.Files();
+    const tv = doc.Tree().Version();
+    if (cur != null && cur.treeVersion === tv) {
+        cur.filesVersion = v;
+        cur.files = files;
+        return cur;
+    }
     const k = kinds.of(files);
     const built = {
-        version: v,
+        treeVersion: tv,
+        filesVersion: v,
         files,
         kinds: k,
         marks: kinds.marks(k),
@@ -56,11 +114,7 @@ panel.cached = function (env, sid) {
 panel.cachedTree = function (env, sid) {
     const doc = panel.doc(env, sid);
     const tv = doc.Tree().Version();
-    let store = env.kindsCache;
-    if (store == null) {
-        store = {};
-        env.kindsCache = store;
-    }
+    const store = cacheStore(env);
     const cur = store[sid];
     if (cur != null && cur.treeVersion === tv) {
         return cur;
@@ -69,6 +123,8 @@ panel.cachedTree = function (env, sid) {
     const k = kinds.of(files);
     const built = {
         treeVersion: tv,
+        filesVersion: null,
+        files: null,
         kinds: k,
         marks: kinds.marks(k),
         order: kinds.sorted(kinds.paths(files)),
@@ -191,8 +247,27 @@ function counts(added, removed) {
     return ui.row({ key: "stats", gap: 8, align: "center" }, parts);
 }
 
+// Pre-blends `icon-base` at 35% alpha for disabled arrows instead of promoting the button row
+// into an offscreen opacity layer.
+function disabledArrowColor(env, themeKey) {
+    if (env._disabledArrowKey === themeKey && env._disabledArrowHex) {
+        return env._disabledArrowHex;
+    }
+    const raw = String(env.Theme.Resolve("icon-base") || "");
+    const hex = raw.startsWith("#") ? raw.slice(1) : raw;
+    if (hex.length >= 6) {
+        const baseA = hex.length >= 8 ? parseInt(hex.slice(6, 8), 16) : 255;
+        const a = Math.max(0, Math.min(255, Math.round((Number.isFinite(baseA) ? baseA : 255) * 0.35)));
+        const h = a.toString(16).padStart(2, "0");
+        env._disabledArrowKey = themeKey;
+        env._disabledArrowHex = `#${hex.slice(0, 6)}${h}`;
+        return env._disabledArrowHex;
+    }
+    return "icon-weaker";
+}
+
 // A file arrow: 36 × 28, 6 round, its 16 pt arrow; quiet and inert without changes.
-function arrow(env, view, key, icon, help, go) {
+function arrow(env, view, key, icon, help, go, themeKey) {
     const props = {
         key,
         w: 36,
@@ -210,10 +285,8 @@ function arrow(env, view, key, icon, help, go) {
         props.onPress = () => {
             go();
         };
-    } else {
-        props.opacity = 0.35;
     }
-    return ui.row(props, [ui.icon(icon, { size: 16, color: "icon-base" })]);
+    return ui.row(props, [ui.icon(icon, { size: 16, color: go ? "icon-base" : disabledArrowColor(env, themeKey) })]);
 }
 
 // Desktop's empty Review (`SessionReviewEmptyChangesV2`): the review icon, "No file changes yet"
@@ -438,7 +511,8 @@ function toolbar(env, view, sid, doc, order, active, opened, treeVer, side, comp
     const index = active != null ? order.indexOf(active) : -1;
     const expandMode = env.expand.Get().expandMode;
     const diffStyle = env.style.Get().diffStyle;
-    const look = `${env.I18n.Locale().id}:${String(view.dark)}`;
+    const themeKey = `${env.Theme.Current().id}:${String(view.dark)}`;
+    const look = `${env.I18n.Locale().id}:${themeKey}`;
     let shutMeta = "";
     if (!opened) {
         const totals = doc.Totals();
@@ -489,7 +563,8 @@ function toolbar(env, view, sid, doc, order, active, opened, treeVer, side, comp
                     "review-prev-file",
                     "review-arrow-left",
                     `${env.I18n.T("ui.sessionReviewV2.previousFile")} \u2190`,
-                    step(-1)
+                    step(-1),
+                    themeKey
                 )
             );
             start.push(
@@ -499,7 +574,8 @@ function toolbar(env, view, sid, doc, order, active, opened, treeVer, side, comp
                     "review-next-file",
                     "review-arrow-right",
                     `${env.I18n.T("ui.sessionReviewV2.nextFile")} \u2192`,
-                    step(1)
+                    step(1),
+                    themeKey
                 )
             );
             const segments = [];

@@ -84,6 +84,18 @@ fn open_in_toolbar_menu(host: &mut dyn FilesHost, rel: &str, anchor: &str, tx: &
     );
 }
 
+/// Looks up a bundled desktop "Open in …" app mark; gated off `wasm32` (where `can_open_in()`
+/// is always `false`) so `--gc-sections` drops `rune_theme_opencode::app_icons` (~75 KB).
+#[cfg(not(target_arch = "wasm32"))]
+fn named_app_icon(id: &str, dark: bool) -> Option<&'static Icon> {
+    rune_theme_opencode::app_icons::named(id, dark)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn named_app_icon(_id: &str, _dark: bool) -> Option<&'static Icon> {
+    None
+}
+
 /// The toolbar's split button for `rel` (`split-button-v2`): 28 pt tall with 6 pt corners and a
 /// 1 pt `border-muted` ring; the remembered app's 16 pt mark opens it, the chevron lists the rest.
 pub(super) fn open_in_button<H: FilesHost + PopupHost + 'static>(
@@ -101,10 +113,10 @@ pub(super) fn open_in_button<H: FilesHost + PopupHost + 'static>(
     let (rel_main, rel_menu) = (rel.to_owned(), rel.to_owned());
     let chevron_key = format!("{key}-menu");
     let anchor = chevron_key.clone();
-    let mark = match rune_theme_opencode::app_icons::named(cur.icon, p.dark) {
+    let mark = match named_app_icon(cur.icon, p.dark) {
         _ if cur.busy => Loader::new().size(14.0).build(&kit(p)),
         Some(glyph) => icon(glyph, 16.0),
-        None => el().size(16.0, 16.0),
+        None => s.app_icon(p, cur.icon).unwrap_or_else(|| el().size(16.0, 16.0)),
     };
     let main = el()
         .key(format!("{key}-run"))
@@ -142,12 +154,13 @@ pub(super) fn open_in_button<H: FilesHost + PopupHost + 'static>(
         })
         .child(icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon));
     let chev = opencode_ui::focus::split_half(chev, p, 6.0, true);
+    // Outer corners are rounded directly on `main` ([6, 0, 0, 6]) and `chev` ([0, 6, 6, 0]) via
+    // `split_half` (mirrored automatically by Rune in RTL), avoiding a container `clip_rounded` layer.
     Some(
         row()
             .key(key)
             .h(28.0)
             .radius(6.0)
-            .clip_rounded(6.0)
             .box_shadow(Shadow { spread: 1.0, color: p.border_muted, inset: true, ..Shadow::default() })
             .center_y()
             .child(main)
@@ -169,6 +182,8 @@ fn on_copy_content(host: &mut dyn FilesHost, sid: &str, path: &str, tx: &mut Tx)
     host.toast_succeed(opencode_i18n::t!("common.copied").to_owned(), String::new());
 }
 
+#[cold]
+#[inline(never)]
 fn plain_error(raw: &str) -> String {
     let e = raw.trim();
     let e = match e.rfind(" (os error ") {
@@ -176,6 +191,21 @@ fn plain_error(raw: &str) -> String {
         _ => e,
     };
     opencode_kit::plain_error::plain_error(e)
+}
+
+/// Resolves `path` to the full path on `sid`'s server for copying to the clipboard, without
+/// requiring a local server or touching disk (`open_in_path` remains local-only for OS actions).
+fn copy_file_path(host: &dyn FilesHost, sid: &str, path: &str) -> Option<String> {
+    if crate::data::is_outside(path) {
+        return (!path.is_empty()).then(|| path.to_owned());
+    }
+    let full = match host.session_directory(sid).filter(|d| !d.is_empty()) {
+        Some(dir) => opencode_kit::path::join(dir, path),
+        None => host
+            .session_live_dir_key(sid)
+            .map_or_else(|| path.to_owned(), |(_, dir)| opencode_kit::path::join(&dir, path)),
+    };
+    (!full.is_empty()).then_some(full)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -220,8 +250,7 @@ fn open_artifact_menu(
                 Some("reveal") if opencode_kit::path::is_absolute(&at) => crate::links::reveal_outside_file(h, &at),
                 Some("reveal") => h.open_in_reveal(&at),
                 Some("copy") => {
-                    let full = if crate::data::is_outside(&at) { Some(at.clone()) } else { h.open_in_path(&at) };
-                    if let Some(full) = full {
+                    if let Some(full) = copy_file_path(h, &sid, &at) {
                         tx.copy(full);
                         h.toast_succeed(opencode_i18n::t!("common.copied").to_owned(), String::new());
                     }
@@ -379,9 +408,7 @@ fn artifact_menu(host: &dyn FilesHost, path: &str, source: bool, previewable: bo
         };
         menu = menu.item(Item::new("mode", label));
     }
-    // A file outside the session's folder (`links::open_outside_file`) can be shown in the file
-    // manager where the server shares this machine's files, and nothing else: no app opens it
-    // and the browser pane does not take it.
+    // Workspace previews take relative paths only.
     let outside = crate::data::is_outside(path);
     if !outside && host.opens_as_page(path) {
         menu = menu.item(Item::new("open-browser", opencode_i18n::t!("plugin.file.view.openInBrowser")));

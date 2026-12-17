@@ -36,9 +36,9 @@ impl Target {
 
     pub fn tooltip(&self) -> &'static str {
         match self {
-            Self::Change { .. } => "Open change in sidebar",
-            Self::File { lines: Some(_), .. } => "Open lines in sidebar",
-            Self::File { .. } => "Open file in sidebar",
+            Self::Change { .. } => opencode_i18n::t!("rune.timeline.openChangeInSidebar"),
+            Self::File { lines: Some(_), .. } => opencode_i18n::t!("rune.timeline.openLinesInSidebar"),
+            Self::File { .. } => opencode_i18n::t!("rune.timeline.openFileInSidebar"),
         }
     }
 }
@@ -69,8 +69,7 @@ pub fn target(name: &str, status: &ToolStatus, input: &Value, metadata: &Value, 
         }
         "write" => Some(Target::File { path: relative(&path_of(input)?, directory)?, lines: None }),
         "edit" | "multiedit" => {
-            let raw = path_of(input)?;
-            let path = relative(&raw, directory)?;
+            let path = relative(&path_of(input)?, directory)?;
             let anchor = metadata_anchor(metadata, &path, directory).or_else(|| edit_anchor(input));
             Some(Target::Change { path, anchor })
         }
@@ -93,63 +92,40 @@ pub(crate) fn relative(path: &str, directory: &str) -> Option<String> {
         || path.starts_with(char::is_whitespace)
         || path.ends_with(char::is_whitespace)
         || browser_policy::is_raw_unc_href(path)
-        || path.chars().any(|c| {
-            let n = c as u32;
-            c.is_control()
-                || matches!(
-                    n,
-                    0x7f..=0x9f | 0x061c | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060 | 0x2066..=0x2069 | 0xfeff
-                )
-        })
+        || path.chars().any(|c| c.is_control() || matches!(c as u32, 0x7f..=0x9f | 0x061c | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060 | 0x2066..=0x2069 | 0xfeff))
     {
         return None;
     }
-    let raw_rel = if opencode_kit::path::is_absolute(path) {
-        opencode_kit::path::strip_dir(path, directory)?
-    } else {
-        path
-    };
+    let raw_rel = if opencode_kit::path::is_absolute(path) { opencode_kit::path::strip_dir(path, directory)? } else { path };
     // Normalise separators and strip leading `./` / `.\` repeatedly BEFORE checking for drive
     // letters, `:`, absolute/UNC forms, or `..` so `./C:/...`, `.\D:\...`, `.\C:foo`, `./a:ads`
     // can never sneak past the relative-path check.
     let fwd = raw_rel.replace('\\', "/");
-    let mut s = fwd.as_str();
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest;
-    }
+    let s = fwd.trim_start_matches("./");
+    // Every segment is named, never `.`, `..`, a trailing dot or space, or a device name.
+    let bad_seg = |seg: &str| {
+        matches!(seg, "" | "." | "..")
+            || seg.ends_with(['.', ' '])
+            || browser_policy::is_windows_device_name(seg.split('.').next().unwrap_or(seg).trim_end())
+    };
     if s.is_empty()
         || s.starts_with('/')
         || s.contains(':')
         || opencode_kit::path::is_absolute(s)
         || browser_policy::is_raw_unc_href(s)
         || browser_policy::is_unc_or_device_path_for(s, true)
+        || s.split('/').any(bad_seg)
     {
         return None;
     }
-    for seg in s.split('/') {
-        if seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || seg.ends_with(['.', ' '])
-        {
-            return None;
-        }
-        let stem = seg.split('.').next().unwrap_or(seg).trim_end();
-        if browser_policy::is_windows_device_name(stem) {
-            return None;
-        }
-    }
     let rel = crate::review::data::normalize_path(s);
-    if rel.is_empty() || rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|p| p == "..") {
-        return None;
-    }
-    Some(rel)
+    let bad = rel.is_empty() || rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|p| p == "..");
+    (!bad).then_some(rel)
 }
 
 /// The first changed line of the step's own diff (`metadata.files[].patch`) for `path`.
 fn metadata_anchor(metadata: &Value, path: &str, directory: &str) -> Option<Anchor> {
-    let files = metadata["files"].as_array()?;
-    let entry = files.iter().find(|f| {
+    let entry = metadata["files"].as_array()?.iter().find(|f| {
         let p = f["file"].as_str().or(f["filePath"].as_str()).or(f["relativePath"].as_str()).unwrap_or("");
         relative(p, directory).as_deref() == Some(path)
     })?;
@@ -176,9 +152,7 @@ fn edit_anchor(input: &Value) -> Option<Anchor> {
         let seen: Vec<&str> = b.lines().collect();
         a.lines().find(|l| !l.trim().is_empty() && !seen.contains(l)).map(str::to_owned)
     };
-    fresh(new, old)
-        .map(|text| Anchor { side: Side::New, text, near: None })
-        .or_else(|| fresh(old, new).map(|text| Anchor { side: Side::Old, text, near: None }))
+    fresh(new, old).map(|text| Anchor { side: Side::New, text, near: None }).or_else(|| fresh(old, new).map(|text| Anchor { side: Side::Old, text, near: None }))
 }
 
 /// The files an `apply_patch` patch text adds or updates, in order.
@@ -199,42 +173,32 @@ fn patch_text_anchor(text: &str, path: &str) -> Option<Anchor> {
                 break;
             }
             let named = p.split_once(": ").map(|(_, f)| f.trim());
-            inside = named.is_some_and(|f| f == path || f.ends_with(&format!("/{path}")));
+            inside = named.is_some_and(|f| f == path || f.strip_suffix(path).is_some_and(|head| head.ends_with('/')));
             continue;
         }
-        if !inside {
-            continue;
-        }
-        if let Some(t) = l.strip_prefix('+').filter(|t| !t.trim().is_empty()) {
+        if inside && let Some(t) = l.strip_prefix('+').filter(|t| !t.trim().is_empty()) {
             added = Some(t.to_owned());
             break;
         }
-        if removed.is_none()
-            && let Some(t) = l.strip_prefix('-').filter(|t| !t.trim().is_empty())
-        {
+        if inside && removed.is_none() && let Some(t) = l.strip_prefix('-').filter(|t| !t.trim().is_empty()) {
             removed = Some(t.to_owned());
         }
     }
-    added
-        .map(|text| Anchor { side: Side::New, text, near: None })
-        .or_else(|| removed.map(|text| Anchor { side: Side::Old, text, near: None }))
+    added.map(|text| Anchor { side: Side::New, text, near: None }).or_else(|| removed.map(|text| Anchor { side: Side::Old, text, near: None }))
 }
 
 /// The step's "open in sidebar" button, beside its row while hovered, when the step has somewhere
 /// to open: a press on the row itself folds the step open inline, as Desktop's does. An edit,
-/// write or patch shows in a card of file rows, which take none, as Desktop's don't.
+/// write or patch shows in a card whose individual files have their own actions.
 pub fn action(s: &App, p: &Pal, session: &str, call: &session_view::tools::Call) -> Option<El> {
     let (id, name, status) = (call.id, call.name, call.status);
     if name != "read" || *status != ToolStatus::Completed {
         return None;
     }
-    let directory = s.session(session).map(|i| i.directory.as_str()).unwrap_or("");
+    let directory = s.session_untracked(session).map(|i| i.directory.as_str()).unwrap_or("");
     let sum = call.summary();
-    let raw = sum
-        .input
-        .raw_file_or_path()
-        .map(std::borrow::Cow::Borrowed)
-        .or_else(|| call.payload.input()["file"].as_str().map(|f| std::borrow::Cow::Owned(f.to_owned())))?;
+    let raw = sum.input.raw_file_or_path().map(std::borrow::Cow::Borrowed);
+    let raw = raw.or_else(|| call.payload.input()["file"].as_str().map(|f| std::borrow::Cow::Owned(f.to_owned())))?;
     let path = relative(&raw, directory)?;
     let offset = sum.input.offset().and_then(|n| u64::try_from(n).ok()).map(|n| u32::try_from(n.max(1)).unwrap_or(u32::MAX));
     let limit = sum.input.limit().and_then(|n| u64::try_from(n).ok());
@@ -269,6 +233,152 @@ pub fn action(s: &App, p: &Pal, session: &str, call: &session_view::tools::Call)
                 s.open_tool_step(&step, t.clone(), tx);
             }
         }))
+}
+
+/// After `cd`, a tool can report `foo.ts` for an edit to `subdir/foo.ts`. The
+/// step's snapshot still names worktree paths (packages/core/src/session/runner/step.ts).
+/// Only use a unique match on a whole path segment, never a filename substring.
+fn snapshot_path<'a>(s: &'a App, session: &str, call: &str, rel: &str) -> Option<&'a str> {
+    use opencode_kit::model::{Message, Part};
+    let transcript = rune::Tracked::untracked(&s.transcripts).get(session)?;
+    let step = transcript.messages.iter().rev().find_map(|msg| {
+        let a = match msg {
+            Message::Assistant(a) => a,
+            Message::Note { step, .. } => step.as_ref(),
+            _ => return None,
+        };
+        // Script rows use `change_id(msg, script, index)` in session-view/tools/script.rs.
+        let script = call.strip_prefix(a.id.as_str()).and_then(|id| id.strip_prefix('-'));
+        a.parts.iter().any(|part| {
+            let Part::Tool(tool) = part else { return false };
+            call == tool.id.as_ref() || script.is_some_and(|id| {
+                id.strip_prefix(&*tool.id).is_some_and(|tail| tail.starts_with("-file-"))
+            })
+        }).then_some(a)
+    })?;
+    let mut matches = step.changed().iter().filter(|file| {
+        file.strip_suffix(rel).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.as_str())
+}
+
+/// Resolve on menu open: a session can move while its old timeline rows are cached.
+/// Snapshot.diff uses Git paths relative to the active worktree (packages/core/src/snapshot.ts).
+fn destination(s: &App, session: &str, file: &session_view::ChangedFile) -> Option<String> {
+    use opencode_kit::{machine_path, path};
+    use session_view::ChangedFile;
+    let info = s.session_untracked(session)?;
+    let dir = info.directory.as_str();
+    let from_worktree = |raw: &str| {
+        let root = crate::review::ReviewHost::session_project_root(s, session)?;
+        Some(path::absolute(&root, &relative(raw, &root)?))
+    };
+    let absolute = match file {
+        ChangedFile::Edit { path: raw, call } => {
+            if let Some(key) = machine_path::canonical(raw) {
+                return Some(key);
+            }
+            let rel = relative(raw, dir)?;
+            if !path::is_absolute(raw) && let Some(snapshot) = snapshot_path(s, session, call, &rel) {
+                from_worktree(snapshot)?
+            } else {
+                path::absolute(dir, &rel)
+            }
+        }
+        ChangedFile::Turn(raw) => from_worktree(raw)?,
+    };
+    if dir.is_empty() {
+        return None;
+    }
+    if let Some(id) = info.workspace_id() {
+        return machine_path::canonical(&format!("{id}:{absolute}"));
+    }
+    Some(path::strip_dir(&absolute, dir).map(str::to_owned).unwrap_or(absolute))
+}
+
+/// The file row has its own disclosure. Its sibling menu opens the current workspace file,
+/// including when the displayed patch is historical. Keep resolution and disk I/O off render.
+pub fn file_actions(s: &App, p: &Pal, session: &str, file: session_view::ChangedFile, row: &str) -> Option<El> {
+    use crate::popup::{self, Item, Menu};
+    use opencode_i18n::t;
+    use opencode_ui::focus::FocusExt;
+    use rune_theme_opencode::icons as ic;
+
+    let info = s.session_untracked(session)?;
+    // Workspace-qualified paths use the machine file viewer. A server without
+    // that route cannot open them; never substitute a local file of the same name.
+    if info.workspace_id().is_some() && !crate::session::meta::flags::flag(s, session, "machines") {
+        return None;
+    }
+    let path = match &file {
+        session_view::ChangedFile::Edit { path, .. } if !crate::files::data::is_machine_file(path) => {
+            relative(path, &info.directory)?;
+            path
+        }
+        session_view::ChangedFile::Edit { path, .. } | session_view::ChangedFile::Turn(path) => path,
+    };
+    let session = session.to_owned();
+    let anchor = format!("file-actions-{session}-{row}");
+    let title = t!("plugin.file.view.actions");
+    // Match the model picker's more button and packages/ui/src/icons/catalog.ts (outline-dots).
+    let button = rune::el()
+        .key(anchor.clone())
+        .role("button")
+        .label(format!("{title}: {path}"))
+        .help(title)
+        .has_popup(rune::HasPopup::Menu)
+        .focusable(true)
+        .focus_default(p)
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .hover(p.hover)
+        .press(p.pressed)
+        .child(rune::icon(&ic::OUTLINE_DOTS, 16.0).color(p.icon_muted));
+    Some(popup::menu_button(button, anchor.clone(), move |s: &mut App, tx| {
+        let Some(path) = destination(s, &session, &file) else { return };
+        let mut menu = Menu::new(title).min_width(176.0)
+            .item(Item::new("open", t!("ui.sessionReview.openFile")).icon(&ic::OPEN_FILE));
+        if can_reveal(s, &session, &path) {
+            let manager = crate::open_in::finder_label(s);
+            menu = menu.item(Item::new("reveal", t!("plugin.file.view.reveal", app = manager)));
+        }
+        let Some(info) = s.session_untracked(&session) else { return };
+        let directory = info.directory.share();
+        let workspace = info.workspace_id().map(str::to_owned);
+        let session = session.clone();
+        popup::open_drawn(s, menu, anchor.clone(), tx, move |s, pick, tx| {
+            let Some(pick) = pick else { return };
+            // Don't use an open menu after a move, including a change to a remote
+            // workspace with the same directory name.
+            let Some(info) = s.session_untracked(&session) else { return };
+            if info.directory != directory || info.workspace_id() != workspace.as_deref() {
+                return;
+            }
+            match pick {
+                "open" => {
+                    // Machine files are not watched. Refresh an existing tab just as an
+                    // agent preview would, without requesting a first read twice.
+                    let reload = crate::files::data::is_machine_file(&path)
+                        && crate::files::split::ready_module(s).is_some_and(|m| (m.prepare_preview_reload)(s, &session, &path));
+                    s.open_workspace_file_viewer(&session, &path, false, None, true, tx);
+                    if reload {
+                        crate::files::split::read_file(s, &session, &path, true);
+                    }
+                }
+                "reveal" if can_reveal(s, &session, &path) => s.open_in_at(crate::open_in::FINDER, &path),
+                _ => {}
+            }
+        });
+    }))
+}
+
+fn can_reveal(s: &App, session: &str, path: &str) -> bool {
+    s.active_session_id() == Some(session)
+        && s.can_open_in()
+        && !crate::files::data::is_virtual(path)
+        && !crate::files::reply::is_remote_session(s, Some(session))
 }
 
 impl App {
@@ -338,50 +448,44 @@ impl App {
     /// Opens Changes at `path`'s change, or Files at its line when Changes doesn't list it.
     /// Returns the tab it opened.
     fn open_change(&mut self, sid: &str, path: &str, anchor: Option<&Anchor>, tx: &mut Tx) -> String {
-        self.show_pane_tab(tx, |s| s.show_side_tab(sid, REVIEW_KEY, None));
-        self.ensure_session_review(sid);
-        let Some(sr) = self.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(sid) else { return REVIEW_KEY.to_owned() };
-        if let crate::review::Load::Loading { focus } = &mut sr.load {
-            *focus = Some((path.to_owned(), anchor.cloned()));
-            return REVIEW_KEY.to_owned();
-        }
-        if self.focus_review_change(sid, path, anchor, tx) {
-            return REVIEW_KEY.to_owned();
-        }
-        let line = anchor.and_then(|a| a.near).map(|n| (n, n));
-        self.open_workspace_file_at(path, false, line, tx);
-        crate::files::data::file_tab_key(path)
+        crate::files::split::open_change(self, sid, path, anchor, tx)
     }
 
     /// Scrolls Changes to `path` and selects its change; false when Changes doesn't list it.
     pub fn focus_review_change(&mut self, sid: &str, path: &str, anchor: Option<&Anchor>, tx: &mut Tx) -> bool {
-        crate::review::focus_change(self, sid, path, anchor, tx)
+        crate::files::split::ready_module(self).is_some_and(|m| (m.focus_review_change)(self, sid, path, anchor, tx))
     }
 
-    /// Esc while a step's view shows: puts the side region back. True when it did.
     /// A tool step's view is open in the side region (the escape stack's `ToolStep` layer).
     pub(crate) fn tool_view_open(&self) -> bool {
         self.workspace_panes.tool_open.as_ref().is_some_and(|o| self.showing(o))
     }
 
+    /// Esc while a step's view shows: puts the side region back. True when it did.
     pub fn dismiss_tool_step(&mut self, tx: &mut Tx) -> bool {
-        let Some(o) = self.workspace_panes.tool_open.take() else { return false };
-        if !self.showing(&o) {
-            return false;
-        }
+        let Some(o) = self.workspace_panes.tool_open.take().filter(|o| self.showing(o)) else { return false };
+        crate::files::split::cancel_review_opens(self);
+        if o.tab.starts_with("file:") { crate::files::split::cancel_file_opens(self, None); }
         tx.keep_on_screen(format!("tool-{}", o.step));
-        match o.before {
-            // Back to the tab it showed: a tab switch, at once (`select_side_tab`).
-            Some(tab) => {
-                self.select_side_tab(&tab, tx);
-                self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
-            }
-            // Shut, as the region's toggle does: on `SIDE_SPRING`.
-            None => {
-                self.session_side_mut(&o.session).visibility.step(false);
-                self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
-            }
+        // Back to the tab it showed: a tab switch, at once (`select_side_tab`); or shut, as the
+        // region's toggle does: on `SIDE_SPRING`.
+        if let Some(tab) = o.before {
+            self.select_side_tab(&tab, tx);
+        } else {
+            self.session_side_mut(&o.session).visibility.step(false);
         }
+        self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
         true
     }
+}
+
+pub(crate) fn open_change_impl(s: &mut App, sid: &str, path: &str, anchor: Option<&Anchor>, tx: &mut Tx) -> String {
+    s.show_pane_tab(tx, |s| s.show_side_tab(sid, REVIEW_KEY, None));
+    s.ensure_session_review(sid);
+    let Some(sr) = s.kernel.slots.get_mut(&crate::review::REVIEW).sessions.get_mut(sid) else { return REVIEW_KEY.to_owned() };
+    if sr.defer_focus(path, anchor, None) { return REVIEW_KEY.to_owned(); }
+    if crate::review::focus_change(s, sid, path, anchor, tx) { return REVIEW_KEY.to_owned(); }
+    let line = anchor.and_then(|a| a.near).map(|n| (n, n));
+    s.open_workspace_file_at(path, false, line, tx);
+    crate::files::data::file_tab_key(path)
 }

@@ -4,7 +4,7 @@
 use rune::{Align, Icon, PopupEntry, PopupItem, PopupMenu, Side, TextStyle};
 use crate::popover::MENU;
 
-use super::{GROUP, MAX_H, MIN_W, SELECT_MAX_H, SELECT_MIN_W};
+use super::{GROUP, MIN_W, SELECT_MAX_H, SELECT_MIN_W};
 
 /// The status mark a server menu row shows (`ServerHealthIndicator`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -95,10 +95,15 @@ impl PartialEq for Glyph {
 }
 
 impl Item {
+    #[inline]
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Item {
+        Self::new_inner(id.into(), title.into())
+    }
+
+    fn new_inner(id: String, title: String) -> Item {
         Item {
-            id: id.into(),
-            title: title.into(),
+            id,
+            title,
             enabled: true,
             checked: false,
             radio: false,
@@ -263,6 +268,28 @@ pub(super) struct Sub {
     pub(super) note: Option<String>,
 }
 
+/// Height ceiling for a drawn menu's scroll viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum MaxHeight {
+    /// Unbounded (`f32::MAX`) so `popover::place` (`anchored_fit`) shows every item and clamps to
+    /// viewport bounds.
+    Unbounded,
+    /// Grow up to `rows` rows at the active pointer's `MENU` row height.
+    Rows(f32),
+    /// Fixed ceiling in points (e.g. `SELECT_MAX_H`).
+    Fixed(f32),
+}
+
+impl MaxHeight {
+    pub(super) fn resolve(self) -> f32 {
+        match self {
+            Self::Unbounded => f32::MAX,
+            Self::Rows(rows) => super::menu_max_h(rows),
+            Self::Fixed(h) => h,
+        }
+    }
+}
+
 /// How a drawn menu looks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Look {
@@ -300,8 +327,10 @@ pub struct Menu {
     pub(super) min_w: f32,
     /// A fixed width, as a menu with `w-56` has.
     pub(super) width: Option<f32>,
-    /// How tall it gets before its rows scroll.
-    pub(super) max_h: f32,
+    /// Optional height cap before rows scroll; `MaxHeight::Unbounded` (`f32::MAX`) lets
+    /// `popover::place` (`anchored_fit`) show every item (including separators and optional
+    /// actions) and clamp to viewport bounds.
+    pub(super) max_h: MaxHeight,
     pub(super) look: Look,
     /// Which side of an element it opens on, flipping when it doesn't fit.
     pub(super) side: Side,
@@ -328,15 +357,20 @@ pub struct Menu {
 
 impl Menu {
     /// `label` names the menu for assistive technology ("Session", "Theme").
+    #[inline]
     pub fn new(label: impl Into<String>) -> Menu {
+        Self::new_inner(label.into())
+    }
+
+    fn new_inner(label: String) -> Menu {
         Menu {
-            label: label.into(),
+            label,
             entries: Vec::new(),
             selected: None,
             align: Align::Start,
             min_w: MIN_W,
             width: None,
-            max_h: MAX_H,
+            max_h: MaxHeight::Unbounded,
             look: Look::Menu,
             side: Side::Bottom,
             remembers_focus: false,
@@ -395,18 +429,43 @@ impl Menu {
 
     /// A picker: one checked-when-current row per `(id, title)`, lined up with the end of the
     /// select that opens it.
+    #[inline]
     pub fn picker<I: Into<String>, T: Into<String>>(label: impl Into<String>, options: impl IntoIterator<Item = (I, T)>, selected: &str) -> Menu {
-        Menu::picker_some(label, options.into_iter().map(|(id, title)| (id, title, true)), selected)
+        let mut iter = options.into_iter();
+        Self::picker_inner(label.into(), selected, iter.size_hint().0, &mut || {
+            iter.next().map(|(id, title)| (id.into(), title.into(), true))
+        })
     }
 
     /// [`Menu::picker`] whose rows can be disabled (`(id, title, enabled)`).
+    #[inline]
     pub fn picker_some<I: Into<String>, T: Into<String>>(label: impl Into<String>, options: impl IntoIterator<Item = (I, T, bool)>, selected: &str) -> Menu {
-        let items = options.into_iter().map(|(id, title, enabled)| {
-            let id = id.into();
+        let mut iter = options.into_iter();
+        Self::picker_inner(label.into(), selected, iter.size_hint().0, &mut || {
+            iter.next().map(|(id, title, enabled)| (id.into(), title.into(), enabled))
+        })
+    }
+
+    fn picker_inner(
+        label: String,
+        selected: &str,
+        reserve: usize,
+        next: &mut dyn FnMut() -> Option<(String, String, bool)>,
+    ) -> Menu {
+        let mut menu = Menu {
+            selected: Some(selected.to_owned()),
+            min_w: SELECT_MIN_W,
+            max_h: MaxHeight::Fixed(SELECT_MAX_H),
+            select: true,
+            align: Align::End,
+            ..Menu::new_inner(label)
+        };
+        menu.entries.reserve(reserve);
+        while let Some((id, title, enabled)) = next() {
             let on = id == selected;
-            Item::new(id, title).checked(on).enabled(enabled)
-        });
-        Menu { selected: Some(selected.to_owned()), min_w: SELECT_MIN_W, max_h: SELECT_MAX_H, select: true, align: Align::End, ..Menu::new(label) }.items(items)
+            menu.entries.push(Entry::Item(Item::new_inner(id, title).checked(on).enabled(enabled)));
+        }
+        menu
     }
 
     pub fn item(mut self, item: Item) -> Menu {
@@ -442,7 +501,7 @@ impl Menu {
 
     /// Lets the menu grow to `rows` rows before they scroll.
     pub fn rows_before_scroll(mut self, rows: f32) -> Menu {
-        self.max_h = 2.0 * MENU.inset + rows * MENU.row_h;
+        self.max_h = MaxHeight::Rows(rows);
         self
     }
 
@@ -570,9 +629,10 @@ impl Menu {
         }
     }
 
-    /// Converts a Rune [`PopupMenu`] (such as a text-field or selection context menu delivered via
-    /// `App::on_popup_menu`) into a drawn [`Menu`], preserving item enablement, checks, localized
-    /// shortcut labels, separators, and nested submenus.
+    /// Converts a Rune [`PopupMenu`] (such as a text-field context menu delivered via
+    /// `App::on_field_menu` or a selection/link/pop-up menu delivered via `App::on_popup_menu`)
+    /// into a drawn [`Menu`], preserving item enablement, checks, localized shortcut labels,
+    /// separators, and nested submenus.
     pub fn from_popup_menu(label: impl Into<String>, popup: &PopupMenu) -> Menu {
         let mut menu = convert_popup_entries(Menu::new(label), popup.entries(), "");
         menu.selected = popup.selected_id().map(str::to_owned);

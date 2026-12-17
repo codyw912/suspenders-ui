@@ -28,14 +28,14 @@ const TARGET_MAX_H: f32 = 80.0;
 /// Renders the active app-link review bar for browser tab `tab_id` when the window is focused and
 /// the tab is owned by the active session.
 pub fn app_link_review_bar(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
-    if s.plugins.window_blurred.get() || !s.browser_tab_session(tab_id).is_some_and(|owner| s.panel_shows(owner)) {
+    if s.plugins.window_blurred.get() || !s.browser_tab_owner(tab_id).is_some_and(|(srv, owner)| s.browser_panel_shows(srv, owner)) {
         return None;
     }
     let review = s.workspace_panes.browser.active_app_reviews.borrow().get(&tab_id)?.clone();
     let k = &kit(p);
     let origin = match review.source {
-        AppSchemeSource::Conversation => "From this conversation",
-        AppSchemeSource::Page => "From this page",
+        AppSchemeSource::Conversation => t!("plugin.browser.notice.conversation"),
+        AppSchemeSource::Page => t!("plugin.browser.notice.page"),
     };
     let effective_open = matches!(review.action, AppSchemeAction::Open | AppSchemeAction::Mail)
         && review.target_fits
@@ -87,7 +87,7 @@ pub fn app_link_review_bar(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
         .min_w(0.0)
         .gap(2.0)
         .child(text(origin).font(UI_SMALL).color(p.text).wrap())
-        .child(text("This link opens another app:").font(UI_SMALL).color(p.text).wrap());
+        .child(text(t!("plugin.browser.refused.scheme")).font(UI_SMALL).color(p.text).wrap());
 
     let top = row()
         .w_full()

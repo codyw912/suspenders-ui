@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | The app's database (`opencode.sqlite`: settings, windows, tabs, drafts, prompt history) | `~/Library/Application Support/rune-opencode` | `%APPDATA%\rune-opencode` |
 //! | Caches (Office fonts, updates) | `~/Library/Caches/rune-opencode` | `%LOCALAPPDATA%\rune-opencode\Cache` |
-//! | Motion log, historical `perf/` logs | `~/Library/Logs/opencode-rune` | `%LOCALAPPDATA%\rune-opencode\Logs` |
+//! | Motion log, historical `perf/` logs | `~/Library/Logs/opencode-rune` (`opencode-rune.stable`, `.beta`, `.pr-<N>`, `.debug` on those channels) | `%LOCALAPPDATA%\rune-opencode\Logs` |
 //! | Update downloads and records | `~/Library/Caches/<team bundle id>/Updates` | `%LOCALAPPDATA%\rune-opencode\Cache\Updates` |
 //! | Browser engine: installed versions, browser profiles (shared with every app with a browser pane) | `~/Library/Application Support/co.anomaly.opencode` | `%LOCALAPPDATA%\co.anomaly.opencode` |
 //!
@@ -55,7 +55,11 @@ fn release_id() -> &'static str {
 }
 
 fn pr_id() -> String {
-    match option_env!("OPENCODE_RUNE_BUNDLE_ID").and_then(|id| id.strip_prefix("anomaly.opencode-rune.pr.")) {
+    let pr = option_env!("OPENCODE_RUNE_BUNDLE_ID").and_then(|id| {
+        id.strip_prefix("ai.opencode.desktop.pr.")
+            .or_else(|| id.strip_prefix("anomaly.opencode-rune.pr."))
+    });
+    match pr {
         Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => format!("{APP_ID}.pr-{n}"),
         // Stable and beta are apps of their own beside dev's (`win_install::side_by_side`), each
         // with its own `userData` as OpenCode Desktop's channels have; dev keeps `rune-opencode`.
@@ -77,6 +81,7 @@ pub fn data() -> Option<PathBuf> {
 }
 
 /// User configuration: `plugins-override/` (the same folder as `data` on macOS and Windows).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn config() -> Option<PathBuf> {
     Some(app()?.config().to_owned())
 }
@@ -87,28 +92,40 @@ pub fn cache() -> Option<PathBuf> {
 }
 
 /// The log folder: the motion log (and any historical `perf/` logs), what Export logs packs.
-/// macOS keeps the folder it always had.
+/// macOS keeps the folder it always had on dev (and under `RUNE_DIRS_ROOT`); each other channel's
+/// app id (`stable`, `beta`, `pr-<N>`, `debug`) names its own beside it, so two running channels
+/// never share one `motion.jsonl`.
 pub fn logs() -> Option<PathBuf> {
     let app = app()?;
-    Some(if cfg!(target_os = "macos") { app.sibling("opencode-rune").logs().to_owned() } else { app.logs().to_owned() })
+    #[cfg(target_os = "macos")]
+    let logs = app.sibling(&format!("opencode-rune{}", app.id().strip_prefix(APP_ID).unwrap_or_default())).logs().to_owned();
+    #[cfg(not(target_os = "macos"))]
+    let logs = app.logs().to_owned();
+    Some(logs)
 }
 
 /// The motion log (`motion.jsonl`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn motion_log() -> Option<PathBuf> {
     Some(logs()?.join("motion.jsonl"))
 }
 
 /// Where the updater downloads a release and keeps its records: the team bundle's caches on
-/// macOS (the folder it always had; stable's and beta's bundles their own), the app's cache folder
-/// elsewhere.
+/// macOS (`ai.opencode.desktop` on stable, `ai.opencode.desktop.dev` on dev, beta its own), the
+/// app's cache folder elsewhere.
 pub fn updates() -> Option<PathBuf> {
     let app = app()?;
-    let bundle = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
-        Some(c @ ("stable" | "beta")) => format!("anomaly.opencode-rune.{c}"),
-        _ => "anomaly.opencode-rune".to_owned(),
+    #[cfg(target_os = "macos")]
+    let cache = {
+        let bundle = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+            Some("beta") => "anomaly.opencode-rune.beta",
+            _ => opencode_feature_updater::mac::TEAM_BUNDLE_ID,
+        };
+        app.sibling(bundle).cache().join("Updates")
     };
-    let cache = if cfg!(target_os = "macos") { app.sibling(&bundle).cache().to_owned() } else { app.cache().to_owned() };
-    Some(cache.join("Updates"))
+    #[cfg(not(target_os = "macos"))]
+    let cache = app.cache().join("Updates");
+    Some(cache)
 }
 
 /// OpenCode Desktop's Electron `userData` folders in deterministic channel priority order
@@ -169,7 +186,7 @@ impl App {
     /// fixture's, in a fixture run) for the app's own server, another's as it reported it
     /// (`servers::health::home`), else the folder as it is (`previewPath`, `tab-nav.tsx:146-155`).
     pub(crate) fn tilde(&self, server: &opencode_kit::servers::ServerKey, dir: &str) -> String {
-        if server.is_sidecar() {
+        if crate::servers::runtime::is_local_sidecar(server) {
             return opencode_kit::path::tilde(dir, &self.home);
         }
         crate::servers::health::home(server).map_or_else(|| dir.to_owned(), |home| opencode_kit::path::tilde(dir, &home))

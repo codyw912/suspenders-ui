@@ -11,10 +11,11 @@ use rune::Tx;
 
 use super::session::server_id;
 use super::session_peer::{peer_root_of, resolve_server_key};
-use super::{HostCtx, JsResult, Val, arg_opt_decode, lazy_signals, method, spec_half, with_app};
+use super::{HostCtx, JsResult, Val, lazy_signals, spec_half, with_app};
 use crate::pickers::PickerHost as _;
 use crate::plugin_host::cx::{self, Dep, Request};
 use crate::plugin_host::vm::Vmx;
+use crate::servers::runtime::same_peer_key;
 use crate::tabs::{Tab, TabKind};
 use crate::{App, Route};
 
@@ -26,36 +27,67 @@ impl binding::Service for TabsHost {
     fn list(&self, ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Vec<spec::TabInfo>>> {
         cx::read(Dep::Tabs);
         with_app("Tabs.List", |app| {
-            let ver = tabs_version(app);
-            TypedVal::snapshot(ctx, "tabs", ver, || {
+            TypedVal::snapshot(ctx, "tabs", tabs_version(app), || {
                 let active_tab = app.current_tab();
                 let active_server = crate::servers::runtime::active(app);
-                let entries: Vec<spec::TabInfo> = app
-                    .tabs
-                    .iter()
-                    .map(|tab| {
-                        let id = tab.uid();
-                        let (title, directory) = tab_meta(app, active_server, tab);
-                        let kind = match tab.kind {
+                let info = |tab: &Tab| {
+                    let id = tab.uid();
+                    let (title, directory) = tab_meta(app, active_server, tab);
+                    spec::TabInfo {
+                        active: active_tab.as_deref() == Some(id.as_str()),
+                        id,
+                        kind: match tab.kind {
                             TabKind::Session => spec::TabKind::Session,
                             TabKind::Draft => spec::TabKind::Draft,
-                        };
-                        let active = active_tab.as_deref() == Some(id.as_str());
-                        spec::TabInfo {
-                            id,
-                            kind,
-                            title: crate::tabs::tab_title(title),
-                            server: server_id(&tab.server),
-                            directory: directory.to_owned(),
-                            session_id: (!tab.is_draft()).then(|| tab.id.clone()),
-                            active,
-                        }
-                    })
-                    .collect();
-                Ok(entries)
+                        },
+                        title: crate::tabs::tab_title(title),
+                        server: server_id(&tab.server),
+                        directory: directory.to_owned(),
+                        session_id: (!tab.is_draft()).then(|| tab.id.clone()),
+                    }
+                };
+                Ok(app.tabs.iter().map(info).collect::<Vec<_>>())
             })
             .map(Encoded::Ready)
         })
+    }
+
+    fn open(&self, _ctx: &mut HostCtx<'_>, spec: Option<spec::TabOpenSpec>) -> JsResult<Option<String>> {
+        let s = spec.unwrap_or_default();
+        let result = with_app("Tabs.Open", |app| {
+            let active = crate::servers::runtime::active(app);
+            let server_key = match s.server.as_deref().filter(|key| !key.is_empty()) {
+                Some(key) => {
+                    let resolved = resolve_server_key(key);
+                    let is_active = same_peer_key(&resolved, active);
+                    if crate::servers::runtime::signed_out(&resolved)
+                        || !(is_active || crate::servers::runtime::listed().iter().any(|l| same_peer_key(&l.key, &resolved) && !l.signed_out))
+                    {
+                        return Ok(None);
+                    }
+                    if is_active { active.clone() } else { resolved }
+                }
+                None => active.clone(),
+            };
+            let focus = s.focus.unwrap_or(true);
+            let (uid, session_id, draft_id) = match s.session_id.filter(|id| !id.is_empty()) {
+                Some(sid) => {
+                    let root = peer_root_of(app, &server_key, &sid);
+                    let uid = existing_session_tab(app, &server_key, &root)
+                        .map_or_else(|| crate::tabs::session_uid(&server_key, &root), Tab::uid);
+                    (uid, Some(sid), None)
+                }
+                None => {
+                    let draft_id = crate::tabs::draft_id();
+                    (draft_id.clone(), None, Some(draft_id))
+                }
+            };
+            Ok(Some((uid, Request::OpenTab { server: server_key, session_id, draft_id, directory: s.directory, focus })))
+        })?;
+        Ok(result.map(|(uid, req)| {
+            cx::ask(&self.plugin, req);
+            uid
+        }))
     }
 
     fn focus(&self, _ctx: &mut HostCtx<'_>, tab_id: String) -> JsResult<()> {
@@ -75,86 +107,21 @@ impl binding::Service for TabsHost {
 }
 
 pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    let p = vmx.half.id.clone();
-    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(TabsHost { plugin: p.clone() }))?;
-    // Handwritten opt-out (`rust: false`): accepts nullish spec via `arg_opt_decode` for default draft tabs.
-    method(ctx, obj, binding::KEY_OPEN.as_str(), move |ctx, args| {
-        let s: spec::TabOpenSpec = arg_opt_decode(ctx, args, 0, "TabOpenSpec")?;
-        let result = with_app("Tabs.Open", |app| {
-            let active = crate::servers::runtime::active(app);
-            let server_key = match s.server.as_deref() {
-                Some(key) if !key.is_empty() => {
-                    let resolved = resolve_server_key(key);
-                    if crate::servers::runtime::signed_out(&resolved) {
-                        return Ok(None);
-                    }
-                    let known = resolved == *active
-                        || crate::servers::runtime::listed()
-                            .iter()
-                            .any(|l| l.key == resolved && !l.signed_out);
-                    if !known {
-                        return Ok(None);
-                    }
-                    resolved
-                }
-                _ => active.clone(),
-            };
-            let focus = s.focus.unwrap_or(true);
-            if let Some(sid) = s.session_id.filter(|id| !id.is_empty()) {
-                let root = if server_key == *active {
-                    app.root_of(&sid).to_owned()
-                } else {
-                    peer_root_of(&server_key, &sid)
-                };
-                let uid = crate::tabs::session_uid(&server_key, &root);
-                if !focus && app.tab_layout() == crate::layout_state::TabLayout::Inbox {
-                    // Inbox layout does not create background session tabs.
-                    let existing =
-                        app.tabs.iter().any(|t| t.is(&server_key, &root) && !t.is_draft());
-                    if !existing {
-                        return Ok(None);
-                    }
-                }
-                Ok(Some((
-                    uid,
-                    Request::OpenTab {
-                        server: server_key,
-                        session_id: Some(sid),
-                        draft_id: None,
-                        directory: s.directory,
-                        focus,
-                    },
-                )))
-            } else {
-                let draft_id = crate::tabs::draft_id();
-                Ok(Some((
-                    draft_id.clone(),
-                    Request::OpenTab {
-                        server: server_key,
-                        session_id: None,
-                        draft_id: Some(draft_id),
-                        directory: s.directory,
-                        focus,
-                    },
-                )))
-            }
-        })?;
-        match result {
-            Some((uid, req)) => {
-                cx::ask(&p, req);
-                Ok(ctx.new_str(&uid))
-            }
-            None => Ok(Val::NULL),
-        }
-    });
+    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(TabsHost { plugin: vmx.half.id.clone() }))?;
     lazy_signals(ctx, vmx, obj, binding::SERVICE, binding::SIGNALS)
 }
 
+/// Returns an already-open session tab for `root` on `server` or an equivalent peer alias,
+/// preferring an exact `ServerKey` match when both exist.
+fn existing_session_tab<'a>(app: &'a App, server: &ServerKey, root: &str) -> Option<&'a Tab> {
+    app.tabs
+        .iter()
+        .find(|t| !t.is_draft() && t.id == root && t.server == *server)
+        .or_else(|| app.tabs.iter().find(|t| !t.is_draft() && t.id == root && same_peer_key(&t.server, server)))
+}
+
 fn tab_meta<'a>(app: &'a App, active_server: &ServerKey, tab: &'a Tab) -> (&'a str, &'a str) {
-    if !tab.is_draft()
-        && tab.server == *active_server
-        && let Some(info) = app.session(&tab.id)
-    {
+    if !tab.is_draft() && same_peer_key(&tab.server, active_server) && let Some(info) = app.session(&tab.id) {
         return (&info.title, &info.directory);
     }
     (&tab.title, &tab.directory)
@@ -173,15 +140,7 @@ pub fn tabs_version(app: &App) -> u64 {
     h.finish()
 }
 
-pub(crate) fn apply_open(
-    app: &mut App,
-    server: ServerKey,
-    session_id: Option<String>,
-    draft_id: Option<String>,
-    directory: Option<String>,
-    focus: bool,
-    tx: &mut Tx,
-) {
+pub(crate) fn apply_open(app: &mut App, server: ServerKey, session_id: Option<String>, draft_id: Option<String>, directory: Option<String>, focus: bool, tx: &mut Tx) {
     if crate::servers::runtime::signed_out(&server) {
         return;
     }
@@ -191,28 +150,27 @@ pub(crate) fn apply_open(
             app.close_settings();
             crate::servers::runtime::switch(app, &server);
             let root = app.root_of(&sid).to_owned();
-            let uid = crate::tabs::session_uid(&server, &root);
-            if app.tab(&uid).is_some() && root == sid {
+            let existing_uid = existing_session_tab(app, &server, &root).map(Tab::uid);
+            if let Some(uid) = existing_uid.filter(|_| root == sid) {
                 app.select_tab(&uid, tx);
             } else {
                 app.open(&sid, tx);
             }
         } else {
             let active = crate::servers::runtime::active(app).clone();
-            if server == active {
-                app.open_in_background(&sid);
-            } else if app.tab_layout() != crate::layout_state::TabLayout::Inbox {
-                let root = peer_root_of(&server, &sid);
-                if !app.tabs.iter().any(|t| t.is(&server, &root) && !t.is_draft()) {
+            if same_peer_key(&server, &active) {
+                let exists = {
+                    let root = app.root_of(&sid);
+                    existing_session_tab(app, &active, root).is_some()
+                };
+                if !exists {
+                    app.open_in_background(&sid);
+                }
+            } else {
+                let root = peer_root_of(app, &server, &sid);
+                if existing_session_tab(app, &server, &root).is_none() {
                     let (title, dir) = crate::servers::runtime::peer(&server)
-                        .and_then(|peer| {
-                            peer.with_data(|sessions, _, _| {
-                                sessions
-                                    .iter()
-                                    .find(|s| s.id == root)
-                                    .map(|s| (s.title.to_string(), s.directory.clone()))
-                            })
-                        })
+                        .and_then(|peer| peer.with_data(|sessions, _, _| sessions.iter().find(|s| s.id == root).map(|s| (s.title.to_string(), s.directory.clone()))))
                         .flatten()
                         .unwrap_or_else(|| (String::new(), directory.unwrap_or_default()));
                     app.tabs.push(Tab::session(root, title, dir).on(server));
@@ -231,14 +189,11 @@ pub(crate) fn apply_open(
         *app.opening = None;
         crate::servers::runtime::switch(app, &server);
         let dir = if let Some(dir) = explicit_dir {
-            *app.default_dir = dir.clone();
+            (*app.default_dir).clone_from(&dir);
             dir
         } else {
-            app.projects
-                .first()
-                .map(|p| p.directory.clone())
-                .filter(|d| !d.is_empty() && !server.is_sidecar())
-                .unwrap_or_else(|| (*app.default_dir).clone())
+            let first = app.projects.first().map(|p| p.directory.clone());
+            first.filter(|d| !d.is_empty() && !server.is_sidecar()).unwrap_or_else(|| (*app.default_dir).clone())
         };
         app.tabs.push(Tab::draft(id.clone(), dir.clone()).on(server));
         *app.route = Route::Draft(id);
@@ -261,13 +216,10 @@ pub(crate) fn apply_open(
         tx.settle();
     } else {
         let dir = explicit_dir.unwrap_or_else(|| {
-            if server == *crate::servers::runtime::active(app) {
+            if same_peer_key(&server, crate::servers::runtime::active(app)) {
                 (*app.default_dir).clone()
             } else {
-                crate::servers::runtime::with_server(app, &server, |s| {
-                    s.projects.first().map(|p| p.directory.clone()).unwrap_or_default()
-                })
-                .unwrap_or_default()
+                crate::servers::runtime::with_server(app, &server, |s| s.projects.first().map(|p| p.directory.clone()).unwrap_or_default()).unwrap_or_default()
             }
         });
         app.tabs.push(Tab::draft(id, dir).on(server));
@@ -286,15 +238,11 @@ pub(crate) fn apply_close(app: &mut App, tab_id: &str, tx: &mut Tx) {
 }
 
 pub(crate) fn apply_move(app: &mut App, tab_id: &str, index: i64, tx: &mut Tx) {
-    let Some(from) = app.tab_at(tab_id) else {
-        return;
-    };
+    let Some(from) = app.tab_at(tab_id) else { return };
     if app.tabs.is_empty() {
         return;
     }
-    let to = usize::try_from(index.max(1) - 1)
-        .unwrap_or(usize::MAX)
-        .min(app.tabs.len() - 1);
+    let to = usize::try_from(index.max(1) - 1).unwrap_or(usize::MAX).min(app.tabs.len() - 1);
     if from != to {
         tx.instant();
         app.move_tab(from, to);

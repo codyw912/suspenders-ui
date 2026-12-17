@@ -9,20 +9,16 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::stories::{Story, Trigger, emit, replay, sid};
 
-pub const ERROR_VARIANTS: &[(&str, usize)] =
-    &[("Error", 0), ("Provider JSON", 1), ("Free limit", 2), ("Go limit", 3), ("Budget", 4), ("Model budget", 5), ("No reset time", 6)];
+pub const ERROR_VARIANTS: &[(&str, usize)] = &[
+    ("Error", 0), ("Provider JSON", 1), ("Free limit", 2), ("Go limit", 3), ("Budget", 4), ("Model budget", 5),
+    ("No reset time", 6), ("Go ended", 7), ("Go lapsed", 8), ("Go paused", 9), ("Go limit (window)", 10),
+    ("Execute", 11), ("Script", 12), ("Flattened", 13), ("Script group", 14), ("Long trace", 15), ("Script group (open)", 16),
+];
 pub const RETRY_VARIANTS: &[(&str, usize)] = &[("Rate limited", 0), ("Gemini", 1), ("Retrying now", 2)];
 pub const NOTICE_VARIANTS: &[(&str, usize)] = &[
-    ("All", 0),
-    ("Agent", 1),
-    ("Model", 2),
-    ("Variant", 3),
-    ("Moved", 4),
-    ("Instructions", 5),
-    ("Restart", 6),
-    ("Background", 7),
-    ("Silent wakes", 8),
-    ("Silent wakes (open)", 9),
+    ("All", 0), ("Agent", 1), ("Model", 2), ("Variant", 3), ("Moved", 4),
+    ("Instructions", 5), ("Restart", 6), ("Background", 7), ("Silent wakes", 8), ("Silent wakes (open)", 9),
+    ("Failed script", 10), ("Failed script (open)", 11), ("Failed script (metadata)", 12),
 ];
 
 const SILENT_GROUP_KEY: &str = "c-msg_storywake_n1";
@@ -30,21 +26,21 @@ const SILENT_GROUP_KEY: &str = "c-msg_storywake_n1";
 const ERROR_KEYS: &[Trigger] = &[replay(error_open)];
 const RETRY_KEYS: &[Trigger] = &[
     replay(retry_open),
-    Trigger { key: 'n', label: "Schedule the next attempt", run: |s, tx| {
+    Trigger::key('n', "Schedule the next attempt", |s, tx| {
         tx.clear();
         let attempt = s.transcripts.get(&sid(s)).and_then(|t| t.retrying()).map_or(1, |r| r.attempt + 1);
         schedule(s, attempt, 6_000, RATE, tx);
-    } },
-    Trigger { key: 'f', label: "Fail it", run: |s, tx| {
+    }),
+    Trigger::key('f', "Fail it", |s, tx| {
         tx.clear();
         fail(s, json!({ "type": "provider", "message": RATE }), tx);
-    } },
+    }),
 ];
 const NOTICE_KEYS: &[Trigger] = &[
     replay(notice_open),
-    Trigger { key: 'o', label: "Open or shut folded notices", run: |s, tx| {
+    Trigger::key('o', "Open or shut folded notices", |s, tx| {
         crate::disclosure::toggle_group_rows(SILENT_GROUP_KEY.into(), 6.0 * 32.0, 6)(s, tx);
-    } },
+    }),
 ];
 
 const STEP: &str = "msg_storyerrorstep";
@@ -61,17 +57,28 @@ fn fail(s: &mut App, error: Value, tx: &mut Tx) {
 
 fn error_open(s: &mut App, tx: &mut Play<App>) {
     s.finish_stream();
+    if *s.fixture_run.variant >= 11 {
+        foreground_script(s, *s.fixture_run.variant);
+        tx.instant();
+        tx.scroll_to_bottom(crate::stories::scroll_key(s));
+        return;
+    }
     tx.after(0.3, |s, tx| {
         prompt(s, "Tidy up the reconnect backoff", tx);
+        let v = *s.fixture_run.variant;
         let resets = "2026-11-01T07:00:00.000Z";
         let body = format!(r#"{{"error":{{"type":"budget_exceeded","message":"Budget reached","metadata":{{"resetsAt":"{resets}"}}}}}}"#);
-        let error = match *s.fixture_run.variant {
+        let error = match v {
             0 => json!({ "type": "provider", "message": "Bad Request: The model `claude-opus-9` does not exist or you do not have access to it." }),
             1 => json!({ "type": "provider", "message": r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"# }),
             2 => json!({ "type": "provider.free-limit", "message": "Free limit reached", "retryAfterMs": 4 * 3_600_000 }),
             3 => json!({ "type": "provider.go-limit", "message": "Go limit reached", "retryAfterMs": 3 * 86_400_000 }),
             4 => json!({ "type": "provider.budget-limit", "message": "Budget reached", "response": { "body": body } }),
             5 => json!({ "type": "provider.model-budget-limit", "message": "Budget reached", "response": { "body": body } }),
+            7 => crate::go_limit::go_access_error("ended", None, None, ("renew", "/go?comeback=1")),
+            8 => crate::go_limit::go_access_error("lapsed", Some("go-teams"), None, ("pay", "/go?pay=next-month")),
+            9 => crate::go_limit::go_access_error("paused", None, Some("2027-01-10T00:00:00.000Z"), ("resume", "/go?resume=1")),
+            10 => crate::go_limit::go_limit_error("5 hour", "Go limit reached", Some(("extra_usage", "/go?use_balance=1")), Some(("upgrade", "/go?upgrade=1"))),
             _ => json!({ "type": "provider.free-limit", "message": "Free limit reached" }),
         };
         tx.after(0.4, move |s, tx| fail(s, error.clone(), tx));
@@ -96,8 +103,7 @@ fn retry_open(s: &mut App, tx: &mut Play<App>) {
     });
 }
 
-fn notice(s: &mut App, n: usize, ty: &str, data: Value, tx: &mut Tx) {
-    let mut data = data;
+fn notice(s: &mut App, n: usize, ty: &str, mut data: Value, tx: &mut Tx) {
     data["eventID"] = format!("evt_storynotice{n}").into();
     emit(s, ty, data, tx);
 }
@@ -105,7 +111,10 @@ fn notice(s: &mut App, n: usize, ty: &str, data: Value, tx: &mut Tx) {
 fn notice_open(s: &mut App, tx: &mut Play<App>) {
     s.finish_stream();
     if *s.fixture_run.variant >= 8 {
-        silent_wakes(s, *s.fixture_run.variant == 9);
+        match *s.fixture_run.variant {
+            10..=12 => failed_script(s, *s.fixture_run.variant),
+            _ => silent_wakes(s, *s.fixture_run.variant == 9),
+        }
         tx.instant();
         tx.scroll_to_bottom(crate::stories::scroll_key(s));
         return;
@@ -171,6 +180,107 @@ fn background(s: &mut App, tx: &mut Tx) {
     }
 }
 
+/// The open group uses its first call's key, as if expanded while running.
+fn foreground_script(s: &mut App, variant: usize) {
+    use opencode_kit::model::{Assistant, Message, Part, ToolPayload, ToolStatus};
+    let id = sid(s);
+    s.running.remove(&id);
+    let dir = s.session(&id).map(|i| i.directory.clone());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    s.settings.new_code_mode_timeline = Some(!matches!(variant, 11 | 15));
+    s.settings.timeline_detail = session_view::detail::PRESETS[if matches!(variant, 14 | 16) { 2 } else { 0 }].2;
+    if variant == 16 {
+        s.timeline_fx.expanded.insert("c-call_catalog:call:0".into());
+    } else {
+        s.timeline_fx.expanded.remove("c-call_catalog:call:0");
+    }
+    let mut calls = vec![
+        json!({ "tool": "read", "status": "completed", "input": { "path": "products.json" } }),
+        json!({ "tool": "read", "status": "error", "input": { "path": "prices.json" } }),
+    ];
+    if matches!(variant, 14 | 16) {
+        calls.insert(1, json!({ "tool": "grep", "status": "completed", "input": { "pattern": "price", "path": "products" } }));
+        calls.insert(2, json!({ "tool": "shell", "status": "completed", "input": { "command": "ls catalog" } }));
+    }
+    let (status, code, meta) = if variant == 12 {
+        (ToolStatus::Error, "return product.price", json!({
+            "opencode-kit.error": "ReferenceError: product is not defined\n    at script.js:1:8",
+            "output": "Checking product prices",
+        }))
+    } else {
+        let mut report = String::from("Error: File not found: prices.json");
+        if variant == 15 {
+            for n in 1..=40 {
+                report.push_str(&format!("\n    at loadPrice (catalog.js:{n}:8)"));
+            }
+        }
+        report.push_str("\n\nLogs:\nLoaded the product catalog");
+        (ToolStatus::Completed, "await tools.read({ path: 'products.json' })\nreturn tools.read({ path: 'prices.json' })",
+            json!({ "error": true, "output": report, "toolCalls": calls }))
+    };
+    let Some(t) = s.transcripts.get_mut(&id) else { return };
+    t.messages = vec![
+        Message::User { id: "msg_catalog_prompt".into(), text: "Check the prices in the product catalog.".into() },
+        Message::Assistant(Assistant {
+            id: "msg_catalog_step".into(),
+            completed: Some(2_400).into(),
+            parts: vec![Part::tool("call_catalog", "execute", status, vec![], ToolPayload::new("execute", json!({ "code": code }), meta))].into(),
+            ..Default::default()
+        }),
+    ];
+}
+
+/// An error below a long script would be outside the console's initial viewport.
+fn failed_script(s: &mut App, variant: usize) {
+    use opencode_kit::model::{Assistant, Message, Notice, NoticeKind, Outcome, Part, ToolPayload, ToolStatus};
+    let id = sid(s);
+    s.running.remove(&id);
+    s.settings.timeline_detail = session_view::detail::PRESETS[0].2;
+    if variant != 10 {
+        s.timeline_fx.expanded.insert("ev-msg_catalog_result".into());
+    } else {
+        s.timeline_fx.expanded.remove("ev-msg_catalog_result");
+    }
+    let Some(t) = s.transcripts.get_mut(&id) else { return };
+    let mut code = String::from("// Validate the product catalog\nconst products = [\n");
+    for i in 1..=72 {
+        code.push_str(&format!("  {{ id: {i}, name: 'Item {i}' }},\n"));
+    }
+    code.push_str("]\nreturn products.map(p => p.price.toFixed(2))");
+    let error = "TypeError: Cannot read properties of undefined (reading 'toFixed')\n    at script.js:76:34";
+    let mut meta = json!({ "jobID": "job_catalog", "background": true });
+    if variant == 12 {
+        meta["error"] = true.into();
+        meta["output"] = error.into();
+    }
+    let call = Part::tool(
+        "call_catalog",
+        "execute",
+        ToolStatus::Completed,
+        vec![],
+        ToolPayload::new("execute", json!({ "code": code }), meta),
+    );
+    t.messages = vec![
+        Message::User { id: "msg_catalog_prompt".into(), text: "Check the prices in the product catalog.".into() },
+        Message::Assistant(Assistant {
+            id: "msg_catalog_step".into(),
+            completed: Some(2_400).into(),
+            parts: vec![call].into(),
+            ..Default::default()
+        }),
+        Message::Notice(Notice {
+            id: "msg_catalog_result".into(),
+            kind: NoticeKind::Job {
+                id: "job_catalog".into(),
+                description: "Validate the product catalog".into(),
+                script: Some(Outcome::Error),
+                required: true,
+                body: (variant != 12).then(|| error.into()),
+            },
+        }),
+    ];
+}
+
 /// Three consecutive silent watch wakes (`Notice` + settled `Thought` + `Idle`) after a normal
 /// tool call and reply: folds into one `3 Notices` group rather than 6 alternating rows.
 fn silent_wakes(s: &mut App, open: bool) {
@@ -194,11 +304,9 @@ fn silent_wakes(s: &mut App, open: bool) {
             json!({ "exit": 0, "output": "canary healthy: error_rate=0.02% p99=41ms\n" }),
         ),
     );
+    let idle = |k: &str| Message::Notice(Notice { id: format!("msg_storywake_i{k}"), kind: NoticeKind::Idle });
     let mut msgs = vec![
-        Message::User {
-            id: "msg_storywake_u".into(),
-            text: "Watch the canary rollout and only interrupt if an error rate check trips.".into(),
-        },
+        Message::User { id: "msg_storywake_u".into(), text: "Watch the canary rollout and only interrupt if an error rate check trips.".into() },
         Message::Assistant(Assistant {
             id: "msg_storywake_a0".into(),
             completed: Some(2_400).into(),
@@ -216,48 +324,19 @@ fn silent_wakes(s: &mut App, open: bool) {
             .into(),
             ..Default::default()
         }),
-        Message::Notice(Notice { id: "msg_storywake_i0".into(), kind: NoticeKind::Idle }),
+        idle("0"),
     ];
+    let discard = "**Discarding irrelevant communication channels**\n\n";
     let wakes = [
-        (
-            "1",
-            3_000,
-            "Channel update: rollout status heartbeat (0 alerts)",
-            "**Ignoring Irrelevant Input**\n\nRoutine zero-alert heartbeat on the watched channel; ending turn silently.",
-        ),
-        (
-            "2",
-            5_000,
-            "Channel update: unrelated docs deploy finished",
-            "**Discarding irrelevant communication channels**\n\nDocs deploy does not touch the production canary; nothing to report.",
-        ),
-        (
-            "3",
-            7_000,
-            "Channel update: nightly cache trim completed",
-            "**Discarding irrelevant communication channels**\n\nScheduled cache trim notice with no error rate change; staying silent.",
-        ),
+        ("1", 3_000, "Channel update: rollout status heartbeat (0 alerts)", "**Ignoring Irrelevant Input**\n\nRoutine zero-alert heartbeat on the watched channel; ending turn silently.".to_owned()),
+        ("2", 5_000, "Channel update: unrelated docs deploy finished", format!("{discard}Docs deploy does not touch the production canary; nothing to report.")),
+        ("3", 7_000, "Channel update: nightly cache trim completed", format!("{discard}Scheduled cache trim notice with no error rate change; staying silent.")),
     ];
     for (k, t0, note, thought) in wakes {
-        msgs.push(Message::Notice(Notice {
-            id: format!("msg_storywake_n{k}"),
-            kind: NoticeKind::Text(note.into()),
-        }));
-        msgs.push(Message::Assistant(Assistant {
-            id: format!("msg_storywake_a{k}"),
-            completed: Some(t0 + 800).into(),
-            parts: vec![Part::Reasoning {
-                text: thought.into(),
-                started: t0,
-                completed: Some(t0 + 700).into(),
-            }]
-            .into(),
-            ..Default::default()
-        }));
-        msgs.push(Message::Notice(Notice {
-            id: format!("msg_storywake_i{k}"),
-            kind: NoticeKind::Idle,
-        }));
+        msgs.push(Message::Notice(Notice { id: format!("msg_storywake_n{k}"), kind: NoticeKind::Text(note.into()) }));
+        let parts = vec![Part::Reasoning { text: thought.into(), started: t0, completed: Some(t0 + 700).into() }];
+        msgs.push(Message::Assistant(Assistant { id: format!("msg_storywake_a{k}"), completed: Some(t0 + 800).into(), parts: parts.into(), ..Default::default() }));
+        msgs.push(idle(k));
     }
     t.messages = msgs;
 }
@@ -271,8 +350,7 @@ rune_register::register!(crate::stories::STORY_LIST: Story = [
 rune_register::register!(crate::stories::scenes::SCENE_LIST: crate::stories::scenes::Scene = [
     // The open session waiting to try a step again: the Retry row, a minute on its countdown.
     ("retry", |s| {
-        crate::stories::scenes::open_scene(s);
-        s.finish_stream();
+        crate::stories::scenes::open_settled(s);
         let crate::Route::Session { id, .. } = (*s.route).clone() else { return };
         let at = *s.now_ms + 60_000;
         let event = |ty: &str, mut data: Value| {

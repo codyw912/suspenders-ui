@@ -2,7 +2,7 @@
 // side region (`file:open`, the Open file launcher, and `file://<path>`, one per open file), Open
 // file (Ctrl+Alt+P, ^?P on macOS) and the + menu's Open file row, and the narrow window's Files
 // view. The tree, the files and their code come from the host's file engine (`Workspace`); the
-// change letters from the review's `review.changes`.
+// change letters from `review.changes` when provided, else directly from host `Diff.Files`.
 
 const plugin = require("@opencode/plugin");
 const panel = require("./panel");
@@ -16,11 +16,13 @@ module.exports = plugin.defineWindow((ctx) => {
     const Layout = ctx.GetService("Layout");
     const App = ctx.GetService("App");
     const Workspace = ctx.GetService("Workspace");
+    const Diff = ctx.GetService("Diff");
     const Contracts = ctx.GetService("Contracts");
     const env = {
         I18n,
         Layout,
         Workspace,
+        Diff,
         changes: Contracts.Use("review.changes"),
         // Editor 0 of the built-in `file` plugin: synced by host `open_file_picker` prefills.
         filter: ctx.CreateEditor(""),
@@ -98,7 +100,8 @@ module.exports = plugin.defineWindow((ctx) => {
             if (/^\s*$/.test(raw)) {
                 throw new Error("Missing 'path'");
             }
-            const session = Sessions.Get(context.sessionId);
+            const targetSid = context.targetSessionId || context.sessionId;
+            const session = Sessions.Get(targetSid);
             const dir = session && session.directory !== "" ? session.directory : context.directory;
             let norm = raw.replace(/\\/g, "/");
             const hadDotSlash = norm.startsWith("./");
@@ -141,7 +144,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const opts = { preview: args.preview === true };
             if (first !== null) opts.startLine = first;
             if (last !== null) opts.endLine = last;
-            Workspace.OpenFile(context.sessionId, path, opts);
+            Workspace.OpenFile(targetSid, path, opts);
             const out = { path };
             if (first !== null && last !== null) {
                 out.lines = [first, last];

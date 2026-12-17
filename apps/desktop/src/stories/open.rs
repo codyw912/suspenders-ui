@@ -32,7 +32,7 @@ const CLICK: Trigger = Trigger { key: 'o', label: "Open now", run: click };
 pub fn setup(s: &mut App, at: usize) {
     let prefetched = matches!(at, 1 | 3);
     let png = picture();
-    let mut messages: Vec<_> = (0..24).map(|i| Message::User { id:format!("story_note_{i:02}"), text:format!("Layout review {i}: keep the chart aligned with the session header.") }).collect();
+    let mut messages: Vec<_> = (0..24).map(|i| Message::User { id:format!("story_note_{i:02}"), text:format!("Layout review {i}: keep the chart aligned with the session header.").into() }).collect();
     messages.extend(model::parse_messages(&json!({"data":[
         {"id":"story_image", "type":"user", "text":"Here's the revised dashboard. Does the chart have enough room?", "files":[{"mime":"image/png", "name":"dashboard.png", "uri":format!("media:{MEDIA}")}]},
         {"id":"story_answer", "type":"assistant", "time":{"created":100,"completed":101}, "tokens":{"input":42000}, "content":[{"type":"text","text":"Yes. The chart now fills the available width, and the controls stay aligned with the header.\n\nThe final image size and scroll position should be ready on the first frame."}]}
@@ -48,13 +48,13 @@ pub fn setup(s: &mut App, at: usize) {
     s.transcripts.insert("ses_open_previous".into(), Transcript::new("ses_open_previous".into(), vec![Message::User { id:"story_previous".into(), text:"Keep this session visible while the dashboard review gets ready.".into() }]));
     if !s.sessions.iter().any(|i| i.id == TARGET) {
         let mut info = s.sessions.first().cloned().unwrap_or_default();
-        info.id = TARGET.into(); info.title = "Dashboard review".into(); info.parent = None;
+        info.id = TARGET.into(); info.title = "Dashboard review".into(); info.parent = opencode_kit::model::OptParentId::NONE;
         s.sessions.push(info.clone());
         info.id = "ses_open_previous".into(); info.title = "Current session".into();
         s.sessions.push(info);
     }
     if let Some(info) = s.sessions.iter_mut().find(|i| i.id == TARGET) {
-        info.parent = (at == 3).then(|| "ses_open_previous".into());
+        info.parent = opencode_kit::model::intern_parent_opt((at == 3).then_some("ses_open_previous"));
     }
     s.composer.focused = false;
     *s.kernel.slots.get_mut(&OPEN_DEMO) = Some(Demo { page, send, png, at, before: false });
@@ -111,13 +111,16 @@ pub fn view(s: &App, p: &Pal) -> El {
 }
 
 fn picture() -> Vec<u8> {
-    let image = image::RgbImage::from_fn(640, 360, |x,y| {
-        let bar = x > 45 && x < 600 && x % 70 < 38 && y > 310 - (x / 70) * 25 && y < 310;
-        image::Rgb(if bar { [92, 171, 190] } else if y % 60 == 10 { [58, 65, 72] } else { [30, 35, 42] })
-    });
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png).ok();
-    out.into_inner()
+    let (w, h) = (640u32, 360u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let bar = x > 45 && x < 600 && x % 70 < 38 && y > 310 - (x / 70) * 25 && y < 310;
+            let [r, g, b] = if bar { [92, 171, 190] } else if y % 60 == 10 { [58, 65, 72] } else { [30, 35, 42] };
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    rune::ClipboardImage::from_rgba(w, h, &rgba).map(|img| img.png().to_vec()).unwrap_or_default()
 }
 
 /// One of the Session opening stories.

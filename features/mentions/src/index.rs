@@ -8,7 +8,9 @@
 //! (`sortGroupsBy`). A query with a space lists only sessions. A frame asking for the same rows
 //! again gets the list it built.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
@@ -16,7 +18,7 @@ use opencode_search::file_rank::file_tab_path;
 
 use crate::fuzzysort::{self, Target, rank_session_title};
 use crate::wire::session_id_ok;
-use crate::{FILE_LIMIT, Item, Kind, MentionsHost, SESSIONS, shown_path, title_of};
+use crate::{FILE_LIMIT, Item, Kind, MentionsHost, Reference, SESSIONS, search, shown_path, title_of};
 
 /// Host-supplied cache invalidation stamp for loaded sessions, projects, and open tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,7 +36,7 @@ pub struct SessionsStamp {
 #[derive(Default)]
 pub(crate) struct Cache {
     sessions: Option<Sessions>,
-    items: Option<(ItemsKey, Vec<Item>)>,
+    items: Option<(ItemsKey, Rc<[Item]>)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -63,12 +65,38 @@ struct Sessions {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+enum FilesKey {
+    Live { query: String, root: Option<search::FileRoot>, len: usize },
+    Fixture { version: u64, len: usize },
+}
+
+impl FilesKey {
+    fn matches_live(&self, query: &str, root: Option<&search::FileRoot>, len: usize) -> bool {
+        matches!(self, Self::Live { query: q, root: r, len: l } if q == query && r.as_ref() == root && *l == len)
+    }
+
+    fn matches_fixture(&self, version: u64, len: usize) -> bool {
+        matches!(self, Self::Fixture { version: v, len: l } if *v == version && *l == len)
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Live { query, root, .. } => query
+                .capacity()
+                .saturating_add(root.as_ref().map_or(0, search::FileRoot::estimated_bytes)),
+            Self::Fixture { .. } => 0,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct ItemsKey {
     query: String,
     sessions: SessionsKey,
-    /// The file search's answer (its query and length), or the fixture's file count.
-    files: (String, usize),
+    /// The file search's answer (its query and length), or the fixture's version and file count.
+    files: FilesKey,
     catalog: (usize, usize, usize),
+    context_stamp: (u64, u64, u64),
     recent: Vec<String>,
     /// Current prompt attachments `(id, label, detail)` for `@` attachment mentions (`opencode#68157`).
     attachments: Vec<(String, String, String)>,
@@ -98,7 +126,7 @@ pub fn merged_roots<'a>(sessions: &'a [SessionInfo], extra: &'a [SessionInfo]) -
     let mut all: Vec<&SessionInfo> = by_id.into_values().collect();
     // `compareSessionTime` (`shell/layout/helpers.ts`): newest `updated ?? created` first,
     // then by id, a code unit at a time.
-    all.sort_by(|a, b| b.active_ms().cmp(&a.active_ms()).then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16())));
+    all.sort_unstable_by(|a, b| b.active_ms().cmp(&a.active_ms()).then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16())));
     all
 }
 
@@ -107,11 +135,12 @@ pub fn merged_roots<'a>(sessions: &'a [SessionInfo], extra: &'a [SessionInfo]) -
 pub fn mention_sessions(host: &dyn MentionsHost) -> Vec<&SessionInfo> {
     let current = host.active_session_id();
     let server = host.server_key();
-    let mut all: Vec<&SessionInfo> = merged_roots(host.sessions(), host.mentions().found_sessions(&server))
+    let found = host.mentions().found_sessions_matching(&server, |a, b| host.same_peer_key(a, b));
+    let mut all: Vec<&SessionInfo> = merged_roots(host.sessions(), found)
         .into_iter()
         .filter(|s| Some(s.id.as_str()) != current && session_id_ok(&s.id))
         .collect();
-    all.sort_by(|a, b| {
+    all.sort_unstable_by(|a, b| {
         host.session_active_ms(b)
             .cmp(&host.session_active_ms(a))
             .then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16()))
@@ -135,15 +164,54 @@ pub fn recent_files_from_tabs(strip: &[String], active: Option<&str>) -> Vec<Str
     }
 }
 
-fn sessions_key(host: &dyn MentionsHost) -> SessionsKey {
-    let stamp = host.sessions_stamp();
-    let server = host.server_key();
-    SessionsKey {
-        route: host.active_session_id().map(str::to_owned),
-        directory: host.active_directory(),
-        counts: (host.sessions().len(), host.mentions().found_sessions(&server).len(), stamp.tabs_len),
-        stamp: (stamp.sessions, stamp.projects, stamp.tabs_version),
-        server,
+fn sessions_key_matches(
+    key: &SessionsKey,
+    route: Option<&str>,
+    directory: &str,
+    counts: (usize, usize, usize),
+    stamp: ((u64, u64), (u64, u64), u64),
+) -> bool {
+    key.route.as_deref() == route
+        && key.directory == directory
+        && key.counts == counts
+        && key.stamp == stamp
+}
+
+fn sessions_key_eq(a: &SessionsKey, b: &SessionsKey, same_peer: impl Fn(&ServerKey, &ServerKey) -> bool) -> bool {
+    same_peer(&a.server, &b.server) && sessions_key_matches(a, b.route.as_deref(), &b.directory, b.counts, b.stamp)
+}
+
+fn items_key_eq(a: &ItemsKey, b: &ItemsKey, same_peer: impl Fn(&ServerKey, &ServerKey) -> bool) -> bool {
+    a.query == b.query
+        && sessions_key_eq(&a.sessions, &b.sessions, same_peer)
+        && a.files == b.files
+        && a.catalog == b.catalog
+        && a.context_stamp == b.context_stamp
+        && a.recent == b.recent
+        && a.attachments == b.attachments
+}
+
+fn search_matches_scope(host: &dyn MentionsHost, server: &ServerKey, directory: &str) -> bool {
+    let m = host.mentions();
+    m.search_server.as_ref().is_some_and(|s| host.same_peer_key(s, server))
+        && m.search_directory.as_deref() == Some(directory)
+}
+
+fn catalog_for<'a>(
+    host: &'a dyn MentionsHost,
+    server: &ServerKey,
+    directory: &str,
+) -> (&'a [Reference], &'a [crate::Skill], &'a [(String, String)]) {
+    let m = host.mentions();
+    if host.is_live() {
+        let same = |a: &ServerKey, b: &ServerKey| host.same_peer_key(a, b);
+        (
+            m.references_for_matching(server, directory, same),
+            m.skills_for_matching(server, directory, same),
+            m.agents_for_matching(server, directory, same),
+        )
+    } else {
+        (m.fixture_references(server), m.fixture_skills(server), m.fixture_agents(server))
     }
 }
 
@@ -154,7 +222,7 @@ fn build_sessions(host: &dyn MentionsHost, key: SessionsKey) -> Sessions {
         .into_iter()
         .map(|s| Session {
             id: s.id.to_string(),
-            description: labels.entry((s.project.as_str(), s.directory.as_str())).or_insert_with(|| host.project_label(s)).clone(),
+            description: labels.entry((s.project.as_str(), s.directory.as_str())).or_insert_with(|| rune::text::collapse_whitespace_owned(host.project_label(s))).clone(),
             local: project.as_ref().is_none_or(|id| *id == s.project) || s.directory == key.directory,
             open: host.is_session_tab_open(&s.id),
             updated: host.session_active_ms(s),
@@ -174,9 +242,16 @@ fn recent_files(host: &dyn MentionsHost) -> Vec<String> {
 /// The server's latest file search, which stays listed until the next answers; in the fixture,
 /// its files as a search would find them (fuzzysort standing in for the server's), and none
 /// for a query the live search skips (`search::next_files`).
-fn searched_files(host: &dyn MentionsHost, query: &str) -> Vec<String> {
+fn searched_files(host: &dyn MentionsHost, server: &ServerKey, directory: &str, query: &str) -> Vec<String> {
     if host.is_live() {
-        return host.mentions().search.files().iter().map(|p| shown_path(p)).collect();
+        if !search_matches_scope(host, server, directory) {
+            return Vec::new();
+        }
+        let search = &host.mentions().search;
+        if !matches!(search.files_root(), Some(search::FileRoot::Workspace)) {
+            return Vec::new();
+        }
+        return search.files().iter().map(|p| shown_path(p)).collect();
     }
     if query.trim().is_empty() || query.chars().any(char::is_whitespace) {
         return Vec::new();
@@ -184,42 +259,151 @@ fn searched_files(host: &dyn MentionsHost, query: &str) -> Vec<String> {
     host.mentions().local_paths(query, FILE_LIMIT)
 }
 
-/// A row of the list as it last showed: a pick lands after the list has closed.
-pub fn shown_mention(host: &dyn MentionsHost, key: &str) -> Option<Item> {
-    host.mentions().cache.borrow().items.as_ref()?.1.iter().find(|i| i.key == key).cloned()
+fn reference_files(host: &dyn MentionsHost, server: &ServerKey, directory: &str, reference: &Reference, query: &str) -> Vec<Item> {
+    if !host.is_live() || !search_matches_scope(host, server, directory) {
+        return Vec::new();
+    }
+    let search = &host.mentions().search;
+    if search.files_query() != query
+        || !search.files_root().is_some_and(|root| root.matches_reference(&reference.name, &reference.path))
+    {
+        return Vec::new();
+    }
+    search
+        .files()
+        .iter()
+        .filter_map(|p| {
+            let (absolute, label) = crate::resolve_reference_path(reference, p)?;
+            Some(Item {
+                key: ["file:", absolute.as_str()].concat(),
+                kind: Kind::File,
+                content: ["@", label.as_str()].concat(),
+                label,
+                description: String::new(),
+                recent: false,
+            })
+        })
+        .collect()
 }
 
-/// The popover's rows (`contextList`).
-pub fn mention_items(host: &dyn MentionsHost) -> Vec<Item> {
-    let Some(query) = host.mention_query() else { return Vec::new() };
-    let sessions_key = sessions_key(host);
-    let recent = recent_files(host);
+/// A row of the list as it last showed for the active server and directory: a pick lands after the
+/// list has closed.
+pub fn shown_mention(host: &dyn MentionsHost, key: &str) -> Option<Item> {
+    let server = host.server_key();
+    let directory = host.active_directory();
+    let cache = host.mentions().cache.borrow();
+    let (items_key, items) = cache.items.as_ref()?;
+    if !host.same_peer_key(&items_key.sessions.server, &server) || items_key.sessions.directory != directory {
+        return None;
+    }
+    items.iter().find(|i| i.key == key).cloned()
+}
+
+/// The popover's rows (`contextList`) shared via `Rc<[Item]>`, short-circuiting before
+/// `side_tab_keys()` or `mention_attachments()` whenever `context_stamp()` and upstream keys match.
+pub fn mention_items_shared(host: &dyn MentionsHost) -> Rc<[Item]> {
+    let Some(query) = host.mention_query() else { return Rc::<[Item]>::from([]) };
     let m = host.mentions();
-    let files = if host.is_live() {
-        (m.search.files_query().to_owned(), m.search.files().len())
+    let stamp = host.sessions_stamp();
+    let server = host.server_key();
+    let route = host.active_session_id();
+    let directory = host.active_directory();
+    let same = |a: &ServerKey, b: &ServerKey| host.same_peer_key(a, b);
+    let counts = (host.sessions().len(), m.found_sessions_matching(&server, same).len(), stamp.tabs_len);
+    let sessions_stamp = (stamp.sessions, stamp.projects, stamp.tabs_version);
+    let (live_files, fixture_files) = if host.is_live() {
+        if search_matches_scope(host, &server, &directory) {
+            (Some((m.search.files_query(), m.search.files_root(), m.search.files().len())), None)
+        } else {
+            (Some(("", None, 0)), None)
+        }
     } else {
-        (m.paths_version().to_string(), m.file_index.len())
+        (None, Some((m.paths_version(), m.file_index.len())))
     };
-    let server = &sessions_key.server;
-    let attachments = attached_entries(host);
+    let (refs, skills, agents) = catalog_for(host, &server, &directory);
+    let catalog = (refs.len(), skills.len(), agents.len());
+    let context_stamp = host.context_stamp();
+    let stamped = context_stamp != (0, 0, 0);
+
+    let (reused_recent, reused_attachments) = {
+        let cache = m.cache.borrow();
+        let files_match = |files: &FilesKey| {
+            if let Some((fq, root, len)) = live_files {
+                files.matches_live(fq, root, len)
+            } else if let Some((ver, len)) = fixture_files {
+                files.matches_fixture(ver, len)
+            } else {
+                false
+            }
+        };
+        if stamped
+            && let Some((k, items)) = &cache.items
+            && k.query == query
+            && k.context_stamp == context_stamp
+            && k.catalog == catalog
+            && files_match(&k.files)
+            && same(&k.sessions.server, &server)
+            && sessions_key_matches(&k.sessions, route, &directory, counts, sessions_stamp)
+        {
+            return Rc::clone(items);
+        }
+        let reused_recent = if stamped
+            && let Some((k, _)) = &cache.items
+            && k.context_stamp.0 == context_stamp.0
+            && same(&k.sessions.server, &server)
+            && k.sessions.route.as_deref() == route
+        {
+            Some(k.recent.clone())
+        } else {
+            None
+        };
+        let reused_attachments = if stamped
+            && let Some((k, _)) = &cache.items
+            && k.context_stamp.1 == context_stamp.1
+            && same(&k.sessions.server, &server)
+            && (k.attachments.is_empty() || k.context_stamp.2 == context_stamp.2)
+        {
+            Some(k.attachments.clone())
+        } else {
+            None
+        };
+        (reused_recent, reused_attachments)
+    };
+
+    let recent = reused_recent.unwrap_or_else(|| recent_files(host));
+    let attachments = reused_attachments.unwrap_or_else(|| attached_entries(host));
+    let sessions_key = SessionsKey {
+        server,
+        route: route.map(str::to_owned),
+        directory,
+        counts,
+        stamp: sessions_stamp,
+    };
+    let files = if let Some((fq, root, len)) = live_files {
+        FilesKey::Live { query: fq.to_owned(), root: root.cloned(), len }
+    } else {
+        let (version, len) = fixture_files.unwrap_or((0, 0));
+        FilesKey::Fixture { version, len }
+    };
     let key = ItemsKey {
         query: query.to_owned(),
         sessions: sessions_key.clone(),
         files,
-        catalog: (m.references(server).len(), m.skills(server).len(), m.agents(server).len()),
+        catalog,
+        context_stamp,
         recent,
         attachments,
     };
     let mut cache_ref = m.cache.borrow_mut();
     let cache = &mut *cache_ref;
-    if cache.sessions.as_ref().is_none_or(|s| s.key != sessions_key) {
+    if cache.sessions.as_ref().is_none_or(|s| !sessions_key_eq(&s.key, &sessions_key, same)) {
         cache.sessions = Some(build_sessions(host, sessions_key));
         cache.items = None;
     }
     if let Some((k, items)) = &cache.items
-        && *k == key
+        && items_key_eq(k, &key, same)
     {
-        return items.clone();
+        return Rc::clone(items);
     }
     let rows = cache.sessions.as_ref().map_or(&[][..], |s| &s.rows[..]);
     let sessions = search_sessions(rows, &key.query);
@@ -245,31 +429,41 @@ pub fn mention_items(host: &dyn MentionsHost) -> Vec<Item> {
     } else {
         context_items(host, &key, sessions)
     };
-    cache.items = Some((key, items.clone()));
-    items
+    let shared: Rc<[Item]> = Rc::from(items);
+    cache.items = Some((key, Rc::clone(&shared)));
+    shared
+}
+
+/// The popover's rows (`contextList`).
+pub fn mention_items(host: &dyn MentionsHost) -> Vec<Item> {
+    mention_items_shared(host).to_vec()
 }
 
 /// Everything but the sessions, filtered and grouped (`useFilteredList`'s `filterItems`).
 fn context_items(host: &dyn MentionsHost, key: &ItemsKey, sessions: Vec<Item>) -> Vec<Item> {
-    let m = host.mentions();
     let server = &key.sessions.server;
-    let references = m.references(server).iter().map(|r| Item {
+    let directory = &key.sessions.directory;
+    let (refs, skills_list, agents_list) = catalog_for(host, server, directory);
+    if let Some((reference, _)) = crate::nested_reference(&key.query, refs) {
+        return reference_files(host, server, directory, reference, &key.query);
+    }
+    let references = refs.iter().map(|r| Item {
         key: format!("reference:{}", r.path),
         kind: Kind::Reference,
         label: format!("@{}", r.name),
-        description: r.description.clone(),
+        description: collapse_whitespace(&r.description),
         content: format!("@{}", r.name),
         recent: false,
     });
-    let skills = m.skills(server).iter().map(|s| Item {
+    let skills = skills_list.iter().map(|s| Item {
         key: format!("skill:{}", s.id),
         kind: Kind::Skill,
         label: format!("@{}", s.id),
-        description: s.description.split_whitespace().collect::<Vec<_>>().join(" "),
+        description: collapse_whitespace(&s.description),
         content: format!("@{}", s.id),
         recent: false,
     });
-    let agents = m.agents(server).iter().map(|(name, _)| Item {
+    let agents = agents_list.iter().map(|(name, _)| Item {
         key: format!("agent:{name}"),
         kind: Kind::Agent,
         label: format!("@{name}"),
@@ -278,16 +472,16 @@ fn context_items(host: &dyn MentionsHost, key: &ItemsKey, sessions: Vec<Item>) -
         recent: false,
     });
     let file = |path: &str, recent: bool| Item {
-        key: format!("file:{path}"),
+        key: ["file:", path].concat(),
         kind: Kind::File,
         label: path.to_owned(),
         description: String::new(),
-        content: format!("@{path}"),
+        content: ["@", path].concat(),
         recent,
     };
     let recent = key.recent.iter().map(|p| file(p, true));
     let attached = key.attachments.iter().map(|(id, label, detail)| attachment_item(id, label, detail));
-    let searched: Vec<Item> = searched_files(host, &key.query).into_iter().filter(|p| !key.recent.contains(p)).map(|p| file(&p, false)).collect();
+    let searched: Vec<Item> = searched_files(host, server, directory, &key.query).into_iter().filter(|p| !key.recent.contains(p)).map(|p| file(&p, false)).collect();
     let all: Vec<Item> = attached.chain(references).chain(skills).chain(agents).chain(sessions).chain(recent).chain(searched).collect();
     let needle = key.query.to_lowercase();
     let mut items = if needle.is_empty() {
@@ -304,6 +498,18 @@ fn context_items(host: &dyn MentionsHost, key: &ItemsKey, sessions: Vec<Item>) -
     // `groupItems` keeps each group's order; the groups sort stably by kind.
     items.sort_by_key(group);
     items
+}
+
+fn top_k_unstable_by<T>(items: &mut Vec<T>, keep: usize, mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    if keep == 0 {
+        items.clear();
+        return;
+    }
+    if items.len() > keep {
+        items.select_nth_unstable_by(keep - 1, &mut cmp);
+        items.truncate(keep);
+    }
+    items.sort_unstable_by(cmp);
 }
 
 /// `searchSessions`: not the open session; a bare `@` offers this project's, a query any whose
@@ -323,14 +529,20 @@ fn search_sessions(rows: &[Session], query: &str) -> Vec<Item> {
             Some((s, rank))
         })
         .collect();
-    found.sort_by(|(a, x), (b, y)| b.local.cmp(&a.local).then(x.cmp(y)).then(b.open.cmp(&a.open)).then(b.updated.cmp(&a.updated)));
+    top_k_unstable_by(&mut found, SESSIONS, |(a, x), (b, y)| {
+        b.local
+            .cmp(&a.local)
+            .then(x.cmp(y))
+            .then(b.open.cmp(&a.open))
+            .then(b.updated.cmp(&a.updated))
+            .then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16()))
+    });
     found
         .into_iter()
-        .take(SESSIONS)
         .map(|(s, _)| Item {
-            key: format!("session:{}", s.id),
+            key: ["session:", s.id.as_str()].concat(),
             kind: Kind::Session,
-            content: format!("@{}", s.title),
+            content: ["@", s.title.as_str()].concat(),
             label: s.title.clone(),
             description: s.description.clone(),
             recent: false,
@@ -354,13 +566,75 @@ fn attached_entries(host: &dyn MentionsHost) -> Vec<(String, String, String)> {
         .collect()
 }
 
+fn collapse_whitespace(s: &str) -> String {
+    rune::text::collapse_whitespace(s).into_owned()
+}
+
 fn attachment_item(id: &str, label: &str, detail: &str) -> Item {
     Item {
-        key: format!("attachment:{id}"),
+        key: ["attachment:", id].concat(),
         kind: Kind::Attachment,
         label: label.to_owned(),
-        description: detail.to_owned(),
-        content: format!("@{label}"),
+        description: collapse_whitespace(detail),
+        content: ["@", label].concat(),
         recent: false,
     }
+}
+
+impl Cache {
+    pub(crate) fn has_server(&self, server: &ServerKey, same_peer: impl Fn(&ServerKey, &ServerKey) -> bool) -> bool {
+        self.sessions.as_ref().is_some_and(|s| same_peer(&s.key.server, server))
+            || self.items.as_ref().is_some_and(|(k, _)| same_peer(&k.sessions.server, server))
+    }
+
+    pub(crate) fn estimated_bytes(&self, seen_bytes: &mut HashSet<usize>) -> usize {
+        let mut total = 0usize;
+        if let Some(s) = &self.sessions {
+            total = total
+                .saturating_add(sessions_key_bytes(&s.key, seen_bytes))
+                .saturating_add(s.rows.capacity().saturating_mul(size_of::<Session>()));
+            for row in &s.rows {
+                total = total
+                    .saturating_add(row.id.capacity())
+                    .saturating_add(row.title.capacity())
+                    .saturating_add(row.description.capacity());
+            }
+        }
+        if let Some((key, items)) = &self.items {
+            total = total
+                .saturating_add(key.query.capacity())
+                .saturating_add(sessions_key_bytes(&key.sessions, seen_bytes))
+                .saturating_add(key.files.estimated_bytes())
+                .saturating_add(key.recent.capacity().saturating_mul(size_of::<String>()))
+                .saturating_add(
+                    key.attachments
+                        .capacity()
+                        .saturating_mul(size_of::<(String, String, String)>()),
+                )
+                .saturating_add(items.len().saturating_mul(size_of::<Item>()));
+            for r in &key.recent {
+                total = total.saturating_add(r.capacity());
+            }
+            for (a, b, c) in &key.attachments {
+                total = total
+                    .saturating_add(a.capacity())
+                    .saturating_add(b.capacity())
+                    .saturating_add(c.capacity());
+            }
+            for item in items.iter() {
+                total = total
+                    .saturating_add(item.key.capacity())
+                    .saturating_add(item.label.capacity())
+                    .saturating_add(item.description.capacity())
+                    .saturating_add(item.content.capacity());
+            }
+        }
+        total
+    }
+}
+
+fn sessions_key_bytes(key: &SessionsKey, seen_bytes: &mut HashSet<usize>) -> usize {
+    crate::bytes::server_key_bytes(&key.server, seen_bytes)
+        .saturating_add(key.route.as_ref().map_or(0, String::capacity))
+        .saturating_add(key.directory.capacity())
 }

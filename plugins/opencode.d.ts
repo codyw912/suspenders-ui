@@ -1,4 +1,4 @@
-// OpenCode plugin contract 1.19: TypeScript ambient declarations for Psychoscript JS plugins.
+// OpenCode plugin contract 1.21: TypeScript ambient declarations for Psychoscript JS plugins.
 // Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit.
 // Type-check plugins with `tsc --noEmit -p plugins/tsconfig.json`.
 
@@ -97,7 +97,7 @@ type MenuName = "session.panel" | "server.add" | "server.row" | "session.message
 type MenubarMenu = "app" | "file" | "edit" | "view" | "go" | "window" | "help";
 
 /** A fixed place in the app's shell that a slot fills. */
-type SlotName = "window.bottom" | "window.right" | "session.header" | "session.location.menu" | "session.panel.end" | "session.panel.new" | "session.panel.new.list" | "home.main" | "new-session.composer.after" | "session.message.footer" | "session.message.menu" | "sidebar.section" | "sidebar.header" | "window.overlay";
+type SlotName = "window.bottom" | "window.right" | "session.header" | "session.location.menu" | "session.panel.end" | "session.panel.new" | "session.panel.new.list" | "home.main" | "new-session.composer.after" | "session.message.footer" | "session.message.menu" | "sidebar.section" | "sidebar.header" | "sidebar.footer" | "window.overlay";
 
 /** A host settings page a settings page can add a section to. */
 type HostSettingsPage = "general" | "servers";
@@ -213,6 +213,9 @@ type OfficeSignature = "zip" | "compound" | "other" | "unreadable";
 /** Where the app updater stands. */
 type UpdaterPhase = "disabled" | "idle" | "checking" | "up-to-date" | "downloading" | "ready" | "download-required" | "installed" | "installing" | "error";
 
+/** The step a staging release is at, while `UpdaterState.progress` says how far it is. */
+type UpdaterStage = "downloading" | "patching" | "unpacking" | "verifying";
+
 /** What a `UiEvent` reports. */
 type UiEventKind = "press" | "middle-press" | "hover" | "submit" | "change" | "select" | "visible-rows" | "pointer-down" | "pointer-move" | "pointer-up" | "scroll" | "key-down" | "key-up" | "drag" | "link";
 
@@ -308,6 +311,9 @@ type ResolvedPanelPane = "side" | "split" | "bottom";
 
 /** Which native GPU vector chart `ui.perfChart` renders from the window's live performance snapshot. */
 type PerfChartKind = "histogram" | "alloc" | "tapeH" | "tapeV" | "stageRing" | "memorySpark" | "memorySparkMini";
+
+/** A privileged host capability a plugin requests in `plugin.toml` (`capabilities = [...]`). Third-party and package plugins are default-deny and must declare every privileged capability they use. */
+type Capability = "process" | "network" | "workspace-write" | "terminal" | "server-write" | "servers" | "secrets" | "embeds" | "windows" | "microphone" | "clipboard-read" | "power";
 
 // Opaque host types -------------------------------------------------------------------------------
 
@@ -7044,12 +7050,37 @@ interface UpdaterState {
     phase: UpdaterPhase;
     /** The available version. */
     version?: string;
-    /** Download progress, 0 to 1. */
+    /** How far the staging step (`stage`) is, 0 to 1. Missing while it can't say. */
     progress?: number;
     /** The release notes, as Markdown. */
     notes?: string;
     /** Why it failed. */
     error?: string;
+    /**
+     * The step a release staging now is at: while `downloading`, or behind a `ready` update a newer one replaces.
+     * @since 1.19
+     */
+    stage?: UpdaterStage;
+    /**
+     * While `stage` is `downloading`: the bytes so far.
+     * @since 1.19
+     */
+    bytesDownloaded?: number;
+    /**
+     * While `stage` is `downloading`: the download's size in bytes.
+     * @since 1.19
+     */
+    totalBytes?: number;
+    /**
+     * The release staging now: `version` while downloading, or a newer one behind a `ready` update.
+     * @since 1.19
+     */
+    stagingVersion?: string;
+    /**
+     * Whether this install supports staging and installing updates automatically on quit (macOS, Windows, and self-updatable Linux installs such as writable AppImages).
+     * @since 1.19
+     */
+    supportsInstallOnQuit: boolean;
 }
 
 /** Keeps the display awake while held. */
@@ -8148,6 +8179,11 @@ interface McpCallContext {
     sessionId: string;
     /** That session's workspace folder. */
     directory: string;
+    /**
+     * The open or routed session in the window handling the call (an ancestor or sibling session when a subagent is not itself open).
+     * @since 1.21
+     */
+    targetSessionId: string;
 }
 
 /** A window tab (session or draft). */
@@ -9995,7 +10031,7 @@ interface TabsService {
      * Opens or focuses a session or draft tab on any connected server, returning its tab id or `null | undefined`.
      * @since 1.14
      */
-    Open(spec: TabOpenSpec): string | null;
+    Open(spec?: TabOpenSpec): string | null;
     /**
      * Focuses the tab with `tabId`.
      * @since 1.14
@@ -10378,7 +10414,7 @@ interface TerminalService {
     /** Reattaches to a running session by id. */
     Attach(id: string): PtySession | null;
     /** Session `sessionId`'s terminals in strip order. Until the server lists them, the stored tabs `open` names, hidden; after a list that failed, those tabs shown. */
-    List(sessionId: string, open: string[]): TerminalInfo[];
+    List(sessionId: string, open?: string[]): TerminalInfo[];
     /** This window can start terminals: its server has them and the window isn't read-only. */
     Available(): boolean;
     /** Starts a terminal in the session (the routed one by default) and opens its tab beside its others, or where Settings place a first one; it takes the keyboard. */
@@ -10388,7 +10424,7 @@ interface TerminalService {
     /** Makes terminal `id` the session's active one, and with `focus` gives it the keyboard. */
     Select(sessionId: string, id: string, focus: boolean): void;
     /** Shows session `sessionId`'s terminal tab, starting a terminal when `newTerminal` or it has none, and leaves the keyboard where it was. Async: returns a Promise (call with `await` from an async handler, task or signal callback). */
-    OpenAsync(sessionId: string, newTerminal: boolean): Promise<TerminalOpened>;
+    OpenAsync(sessionId: string, newTerminal?: boolean): Promise<TerminalOpened>;
 }
 
 /** Pages in this window's embedded browser, each a tab of a session's side region. The window half only: `ctx.GetService("Browser")`. */
@@ -10400,7 +10436,7 @@ interface BrowserService {
     /** An open page by id. */
     Get(id: string): BrowserTab | null;
     /** The pages of the stored tabs `open` names, in that order, for a panel's `list`. */
-    List(sessionId: string, open: string[]): BrowserTabInfo[];
+    List(sessionId: string, open?: string[]): BrowserTabInfo[];
     /** The page a session shows: its selected browser tab, else its newest open page, else the page the engine shows. */
     Active(sessionId: string): BrowserTab | null;
     /** The page whose tab is selected in a session's open side region (the routed session by default). */
@@ -10617,7 +10653,7 @@ interface DiagnosticsService {
 /** Display sleep. Both halves: `ctx.GetService("Power")`. */
 interface PowerService {
     /** Keeps the display awake until the lock is released or the plugin goes away. */
-    KeepAwake(reason: string): PowerLock;
+    KeepAwake(reason?: string): PowerLock;
 }
 
 /** QR codes. Both halves: `ctx.GetService("Qr")`. */
@@ -11080,6 +11116,11 @@ interface WindowContext {
     readonly half: Half;
     /** The contract version the host implements, such as `"1.0"`. */
     readonly contract: string;
+    /**
+     * Read-only user-configured options for this plugin from `opencode.json` or package configuration.
+     * @since 1.20
+     */
+    readonly options: Readonly<Record<string, unknown>>;
     /** A signal this plugin fires itself. */
     CreateSignal<T extends unknown[] = any[]>(): ScriptSignal<T>;
     /** A host-owned text field's content. The n-th editor a setup creates is the same field after a hot reload. */
@@ -11318,6 +11359,11 @@ interface AppContext {
     readonly half: Half;
     /** The contract version the host implements, such as `"1.0"`. */
     readonly contract: string;
+    /**
+     * Read-only user-configured options for this plugin from `opencode.json` or package configuration.
+     * @since 1.20
+     */
+    readonly options: Readonly<Record<string, unknown>>;
     /** A signal this plugin fires itself. */
     CreateSignal<T extends unknown[] = any[]>(): ScriptSignal<T>;
     /** Carries plain data across a hot reload: the host calls `save` on the old code and `load` on the new. */

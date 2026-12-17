@@ -11,17 +11,17 @@ const TURN: Spring = Spring::new(0.15, 0.0);
 
 /// `f`'s row in day group `day`, and its sessions' rows (`rows`) under it while open.
 pub(super) fn view(p: &Pal, day: &str, f: &Fold<'_>, open: bool, rows: Vec<El>, tier: Tier) -> El {
-    let key = format!("fold-{day}-{}", f.name);
+    let key = ["fold-", day, "-", f.name].concat();
     let dot = || text("·").font(UI).color(p.faint);
     let mut words = row().key("words").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y().child(text(f.name).font(UI_MED).color(p.muted));
     if f.running > 0 {
         let label = t!("rune.home.automation.running", count = f.running);
-        words = words.child(dot()).child(odometer(format!("{key}-running"), label, f.running as f64, UI, p.muted));
+        words = words.child(dot()).child(odometer([key.as_str(), "-running"].concat(), label, f.running as f64, UI, p.muted));
     }
     let done = f.total - f.running;
     if done > 0 {
         let label = t!("rune.home.automation.done", count = done);
-        let done_key = format!("{key}-done");
+        let done_key = [key.as_str(), "-done"].concat();
         let done_ink = if p.dark { p.faint } else { p.muted };
         let done_el = if f.running > 0 {
             odometer(done_key, label, done as f64, UI, done_ink)
@@ -68,6 +68,7 @@ pub(super) fn view(p: &Pal, day: &str, f: &Fold<'_>, open: bool, rows: Vec<El>, 
 
 /// `n` sessions Flow made among the fixture's, a minute or so apart through today, the first
 /// `running` of them still working: Home on a day Flow runs.
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 pub(crate) fn add_flow(s: &mut App, n: usize, running: usize) {
     let Some(base) = s.sessions.iter().find(|x| x.parent.is_none()).cloned() else { return };
     let tasks = ["r1-blood-b6-islands", "r1-rust-b1-logagg", "r1-blood-b5-ranges", "r1-blood-b7-tsvjoin", "envcheck-rust", "envcheck-blood-shipped"];
@@ -85,6 +86,7 @@ pub(crate) fn add_flow(s: &mut App, n: usize, running: usize) {
     }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 mod story {
     use rune::{El, Play, col};
 
@@ -101,7 +103,7 @@ mod story {
             label: "A lower session updates",
             run: |s, _| {
                 let now = *s.now_ms;
-                if let Some(ses) = s.sessions.iter_mut().filter(|x| x.parent.is_none() && !crate::view::is_automation(&x.title)).last() {
+                if let Some(ses) = s.sessions.iter_mut().rfind(|x| x.parent.is_none() && !crate::view::is_automation(&x.title)) {
                     ses.updated = now;
                 }
             },

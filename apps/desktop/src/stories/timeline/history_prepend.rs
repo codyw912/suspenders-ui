@@ -1,5 +1,5 @@
 //! Storybook stage (`Timeline/History prepend`) for inspecting older-history page prepends while
-//! scrolled mid-transcript (`u-msg_anchor_mid`) alongside side-panel springs (`.hold_landing_width()`,
+//! scrolled mid-transcript (`u-msg_anchor_mid`) alongside side-panel springs (live split width,
 //! `row_height` column bucketing, and `fold::viewport_for` on a 12-line prompt).
 
 use opencode_kit::model::{Assistant, Message, ModelRef, Part};
@@ -17,7 +17,7 @@ const PROMPT_12_LINES: &str = concat!(
     "02. Seed one-line prompts below 37pt\n",
     "03. Seed one-line replies below 22pt\n",
     "04. Preserve prefixes across prepend\n",
-    "05. Read held timeline landing width\n",
+    "05. Read the live timeline width now\n",
     "06. Quantize narrow columns per 4 pt\n",
     "07. Hold twelve-line prompt unfolded\n",
     "08. Slide chat sheet on panel spring\n",
@@ -44,7 +44,7 @@ fn assistant_msg(id: String, created: i64, text: &str) -> Message {
         completed: Some(created + 400).into(),
         model: model(),
         agent: Some("build".into()),
-        parts: [Part::Text { text: text.to_owned() }].into(),
+        parts: [Part::Text { text: text.into() }].into(),
         ..Default::default()
     })
 }
@@ -68,7 +68,7 @@ fn initial_messages() -> Vec<Message> {
             8 => (
                 "msg_hist_fold12".into(),
                 PROMPT_12_LINES,
-                "Twelve-line prompt measured against the held timeline landing width.",
+                "Twelve-line prompt measured against the live timeline width.",
             ),
             _ => (
                 format!("msg_hist_{:02}", turn * 2),
@@ -76,7 +76,7 @@ fn initial_messages() -> Vec<Message> {
                 "Confirmed: short turn settled at whole-row height.",
             ),
         };
-        out.push(Message::User { id: uid, text: prompt.to_owned() });
+        out.push(Message::User { id: uid, text: prompt.into() });
         out.push(assistant_msg(format!("msg_hist_{:02}", turn * 2 + 1), t0 + 500, reply));
     }
     out
@@ -121,7 +121,7 @@ fn older_page(batch: usize) -> Vec<Message> {
         };
         out.push(Message::User {
             id: format!("msg_older_{batch}_{idx:02}"),
-            text: prompt.to_owned(),
+            text: prompt.into(),
         });
         out.push(assistant_msg(
             format!("msg_older_{batch}_{:02}", idx + 1),

@@ -18,13 +18,14 @@ pub enum Tier {
     Override,
     Bundled,
     User,
+    Package,
 }
 
 impl Tier {
     /// Whether it waits for the user's OK before it first runs: anything that isn't shipped with
     /// the app or named on the command line.
     pub fn needs_trust(self) -> bool {
-        matches!(self, Self::Override | Self::User)
+        matches!(self, Self::Override | Self::User | Self::Package)
     }
 
     pub fn label(self) -> &'static str {
@@ -33,6 +34,7 @@ impl Tier {
             Self::Override => "Override",
             Self::Bundled => "Built-in",
             Self::User => "Installed",
+            Self::Package => "Package",
         }
     }
 }
@@ -50,7 +52,7 @@ pub type BuiltinEntry<'a> = (
 pub enum Origin {
     /// A folder, with its files as they were read: what runs, and what a trust OK was for.
     Dir { dir: PathBuf, files: Arc<[(String, String)]> },
-    /// Non-script metadata/asset files (`plugin.toml`, `icons/*.svg`; `locales/` are packed into
+    /// Non-script metadata/asset files (`plugin.manifest.json`, `icons/*.svg`; `locales/` are packed into
     /// `catalogs` and precompiled scripts live exclusively in `psbc`), build-time precompiled
     /// `.psbc` bytecode, and its catalogs' table.
     Embedded {
@@ -68,11 +70,17 @@ pub struct Found {
     pub error: Option<String>,
     /// The SHA-256 of its files, when it asks for trust.
     pub hash: Option<String>,
+    /// Optional user/package configuration options exposed on `ctx.options`.
+    pub options: Option<serde_json::Value>,
+    /// Optional provenance label (e.g. npm package name & version) shown in trust UI and Settings.
+    pub provenance: Option<String>,
 }
 
-/// Reads and checks a manifest against the contract this host implements.
-pub fn parse(src: &str) -> Result<Manifest, String> {
-    let m: Manifest = toml_edit::de::from_str(src).map_err(|e| e.message().to_owned())?;
+/// Build-time JSON form of `plugin.toml` embedded for built-in plugins so startup avoids
+/// `toml_edit` parsing on native targets (and `wasm32` omits `toml_edit` / `winnow` entirely).
+pub const MANIFEST_JSON: &str = "plugin.manifest.json";
+
+fn validate_manifest(m: Manifest) -> Result<Manifest, String> {
     let id_ok = !m.id.is_empty()
         && m.id.len() <= 64
         && m.id.starts_with(|c: char| c.is_ascii_lowercase())
@@ -99,14 +107,31 @@ pub fn parse(src: &str) -> Result<Manifest, String> {
     Ok(m)
 }
 
+/// Reads and checks a TOML manifest against the contract this host implements.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn parse(src: &str) -> Result<Manifest, String> {
+    let m: Manifest = toml_edit::de::from_str(src).map_err(|e| e.message().to_owned())?;
+    validate_manifest(m)
+}
+
+/// Reads and checks a pre-converted JSON manifest (`plugin.manifest.json`) against the contract
+/// this host implements.
+pub fn parse_json(src: &str) -> Result<Manifest, String> {
+    let m: Manifest = serde_json::from_str(src).map_err(|e| e.to_string())?;
+    validate_manifest(m)
+}
+
 /// Reads an embedded built-in plugin entry `(files, psbc, catalog_table)` into a [`Found`] descriptor.
 pub fn read_embedded(
     files: &'static [(&'static str, &'static str)],
     psbc: &'static [(&'static str, &'static [u8])],
     catalogs: &'static [u8],
 ) -> Option<Found> {
-    let toml = files.iter().find(|(p, _)| *p == "plugin.toml")?.1;
-    Some(match parse(toml) {
+    let parsed = files
+        .iter()
+        .find(|(p, _)| *p == MANIFEST_JSON)
+        .map(|(_, json)| parse_json(json))?;
+    Some(match parsed {
         Ok(manifest) => Found {
             manifest,
             origin: Origin::Embedded {
@@ -117,6 +142,8 @@ pub fn read_embedded(
             tier: Tier::Bundled,
             error: None,
             hash: None,
+            options: None,
+            provenance: None,
         },
         Err(e) => Found {
             manifest: placeholder("embedded"),
@@ -128,11 +155,14 @@ pub fn read_embedded(
             tier: Tier::Bundled,
             error: Some(format!("plugin.toml: {e}")),
             hash: None,
+            options: None,
+            provenance: None,
         },
     })
 }
 
 /// Scans `dir` for plugin folders (or a single plugin folder when `tier == Tier::Dev`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn scan(tier: Tier, dir: &Path) -> Vec<Found> {
     if tier == Tier::Dev && dir.join("plugin.toml").is_file() {
         return read(tier, dir).into_iter().collect();
@@ -145,21 +175,41 @@ pub fn scan(tier: Tier, dir: &Path) -> Vec<Found> {
         .map(|e| e.path())
         .filter(|p| p.join("plugin.toml").is_file())
         .collect();
-    dirs.sort();
+    dirs.sort_unstable();
     dirs.iter().filter_map(|d| read(tier, d)).collect()
 }
 
 /// Reads a single plugin folder `dir` at `tier`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read(tier: Tier, dir: &Path) -> Option<Found> {
-    let files = read_files(dir);
-    let src = files
-        .iter()
-        .find(|(p, _)| p == "plugin.toml")
-        .map(|(_, t)| t.clone())?;
+    if !dir.join("plugin.toml").is_file() {
+        return None;
+    }
     let folder = dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let files = match read_files_checked(dir) {
+        Ok(files) => files,
+        Err(err) => {
+            return Some(Found {
+                manifest: placeholder(&folder),
+                origin: Origin::Dir {
+                    dir: dir.to_owned(),
+                    files: Arc::from([]),
+                },
+                tier,
+                error: Some(err),
+                hash: None,
+                options: None,
+                provenance: None,
+            });
+        }
+    };
+    let src = files
+        .iter()
+        .find(|(p, _)| p == "plugin.toml")
+        .map(|(_, t)| t.clone())?;
     let origin = Origin::Dir {
         dir: dir.to_owned(),
         files: files.into(),
@@ -171,6 +221,8 @@ pub fn read(tier: Tier, dir: &Path) -> Option<Found> {
             tier,
             error: None,
             hash: None,
+            options: None,
+            provenance: None,
         },
         Err(e) => Found {
             manifest: placeholder(&folder),
@@ -178,6 +230,8 @@ pub fn read(tier: Tier, dir: &Path) -> Option<Found> {
             tier,
             error: Some(format!("plugin.toml: {e}")),
             hash: None,
+            options: None,
+            provenance: None,
         },
     })
 }
@@ -197,12 +251,20 @@ pub fn builtin_message(
     }
 }
 
+/// Builds a minimal valid placeholder [`Manifest`] for a refused or unreadable plugin folder.
+pub fn placeholder_manifest(id: &str, name: &str) -> Manifest {
+    let json = serde_json::json!({
+        "id": id,
+        "name": name,
+        "version": "0.0.0",
+        "contract": ContractVersion::HOST.to_string(),
+    });
+    // Reuse Manifest's existing StrRead deserializer instead of instantiating a Value tree one.
+    serde_json::from_str(&json.to_string()).unwrap_or_else(|_| unreachable_manifest())
+}
+
 fn placeholder(id: &str) -> Manifest {
-    let toml = format!(
-        "id = {id:?}\nname = {id:?}\nversion = \"0.0.0\"\ncontract = \"{}\"\n",
-        ContractVersion::HOST
-    );
-    toml_edit::de::from_str(&toml).unwrap_or_else(|_| unreachable_manifest())
+    placeholder_manifest(id, id)
 }
 
 #[allow(clippy::panic)]
@@ -225,6 +287,7 @@ impl Origin {
         script_sources_with_psbc(
             files.iter().map(|(p, s)| (p.as_str(), s.as_str())),
             psbc,
+            matches!(self, Origin::Embedded { .. }),
             folder,
             entry,
         )
@@ -235,7 +298,25 @@ impl Origin {
     pub fn own_scripts(&self, folder: &str, entry: &str) -> rune_psychoscript::Sources {
         match self {
             Origin::Embedded { files, psbc, .. } => {
-                script_sources_with_psbc(files.iter().copied(), psbc, folder, entry)
+                script_sources_with_psbc(files.iter().copied(), psbc, true, folder, entry)
+            }
+            Origin::Dir { files, .. } => script_sources(files, folder, entry),
+        }
+    }
+
+    /// Like [`Self::own_scripts`], attaching dynamically fetched `.psbc` modules for embedded
+    /// built-ins whose bytecode is externalized into lazy `plugins/<id>.psbcpack` files on
+    /// `wasm32`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn own_scripts_with_psbc(
+        &self,
+        folder: &str,
+        entry: &str,
+        extra_psbc: &[(Box<str>, Box<[u8]>)],
+    ) -> rune_psychoscript::Sources {
+        match self {
+            Origin::Embedded { files, psbc, .. } => {
+                script_sources_with_extra_psbc(files.iter().copied(), psbc, extra_psbc, true, folder, entry)
             }
             Origin::Dir { files, .. } => script_sources(files, folder, entry),
         }
@@ -273,7 +354,7 @@ impl Origin {
     pub fn own_catalogs(&self) -> Catalogs {
         match self {
             Origin::Embedded { catalogs, .. } => Catalogs::Table(catalogs),
-            Origin::Dir { files, .. } => Catalogs::folder(files),
+            Origin::Dir { files, .. } => Catalogs::folder_shared(Arc::clone(files)),
         }
     }
 
@@ -306,44 +387,195 @@ impl Origin {
     }
 }
 
-/// Plugin folder `dir`'s files, by their path relative to it, sorted. Reads the disk: never on the
-/// app's thread.
-pub fn read_files(dir: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    walk(dir, dir, &mut out);
-    out.sort();
-    out
+/// Hardening limits for walking a plugin folder on disk.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WALK_DEPTH: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PLUGIN_FILES: usize = 512;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PLUGIN_FILE_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PLUGIN_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Directory names always skipped while walking a plugin folder (package managers, build outputs,
+/// and VCS/hidden folders).
+fn skipped_dir_name(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "node_modules" | "target")
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
-    for path in std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
+/// Plugin folder `dir`'s files, by their path relative to it, sorted. Reads the disk: never on the
+/// app's thread. Skips `node_modules`, `target`, dot-directories, symlink escapes outside `dir`,
+/// and enforces file-count / byte caps.
+pub fn read_files(dir: &Path) -> Vec<(String, String)> {
+    #[cfg(target_arch = "wasm32")]
     {
-        if path.is_dir() {
-            walk(root, &path, out);
-            continue;
-        }
-        if let Some(rel) = relative(root, &path)
-            && kept(&rel)
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            out.push((rel, text));
+        let _ = dir;
+        Vec::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        read_files_checked(dir).unwrap_or_default()
+    }
+}
+
+/// Reads plugin folder `dir`'s kept files with strict symlink confinement and resource caps,
+/// returning `Err(reason)` if the folder exceeds file-count or byte limits.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_files_checked(dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let Ok(canon_root) = std::fs::canonicalize(dir) else {
+        return Ok(Vec::new());
+    };
+    let mut state = WalkState {
+        canon_root: canon_root.clone(),
+        visited_dirs: std::collections::HashSet::from([canon_root]),
+        out: Vec::new(),
+        total_bytes: 0,
+    };
+    walk(dir, dir, 0, &mut state)?;
+    state.out.sort_unstable();
+    Ok(state.out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WalkState {
+    canon_root: PathBuf,
+    visited_dirs: std::collections::HashSet<PathBuf>,
+    out: Vec<(String, String)>,
+    total_bytes: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
         }
     }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Ok(None);
+    };
+    let Ok(meta) = file.metadata() else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "plugin file exceeds {} MiB limit",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len().min(max_bytes) as usize).saturating_add(1));
+    if file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).is_err() {
+        return Ok(None);
+    }
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "plugin file exceeds {} MiB limit",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn walk(root: &Path, dir: &Path, depth: usize, state: &mut WalkState) -> Result<(), String> {
+    if depth >= MAX_WALK_DEPTH {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        let Ok(link_meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_link = is_reparse_point(&link_meta);
+        let (target_path, meta) = if is_link {
+            let Ok(canon) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon.starts_with(&state.canon_root) {
+                // Symlink escapes the plugin root: ignore it.
+                continue;
+            }
+            let Ok(target_meta) = std::fs::metadata(&canon) else {
+                continue;
+            };
+            (canon, target_meta)
+        } else {
+            (path.clone(), link_meta)
+        };
+        if meta.is_dir() {
+            if skipped_dir_name(&name_str) {
+                continue;
+            }
+            let canon_dir = if is_link {
+                target_path
+            } else {
+                match std::fs::canonicalize(&path) {
+                    Ok(c) if c.starts_with(&state.canon_root) => c,
+                    _ => continue,
+                }
+            };
+            if !state.visited_dirs.insert(canon_dir) {
+                // Prevent symlink loops within the plugin folder.
+                continue;
+            }
+            walk(root, &path, depth + 1, state)?;
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(rel) = relative(root, &path) else {
+            continue;
+        };
+        if !kept(&rel) {
+            continue;
+        }
+        if state.out.len() >= MAX_PLUGIN_FILES {
+            return Err(format!("plugin folder exceeds {MAX_PLUGIN_FILES} file limit"));
+        }
+        let Some(text) = read_bounded_utf8(&target_path, MAX_PLUGIN_FILE_BYTES)? else {
+            continue;
+        };
+        state.total_bytes = state.total_bytes.saturating_add(text.len() as u64);
+        if state.total_bytes > MAX_PLUGIN_TOTAL_BYTES {
+            return Err(format!(
+                "plugin folder exceeds {} MiB total size limit",
+                MAX_PLUGIN_TOTAL_BYTES / (1024 * 1024)
+            ));
+        }
+        state.out.push((rel, text));
+    }
+    Ok(())
 }
 
 /// `path` under plugin folder `root`, `/`-separated.
 pub fn relative(root: &Path, path: &Path) -> Option<String> {
-    let rel: Vec<String> = path
-        .strip_prefix(root)
-        .ok()?
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    Some(rel.join("/"))
+    let rel = path.strip_prefix(root).ok()?;
+    let mut out = String::with_capacity(rel.as_os_str().len());
+    for (i, c) in rel.components().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(&c.as_os_str().to_string_lossy());
+    }
+    Some(out)
 }
 
 /// Whether `path` is a runnable JavaScript, JSX, TypeScript, or TSX module (skipping `.d.ts`
@@ -363,7 +595,7 @@ pub fn kept(rel: &str) -> bool {
     let Some(name) = parts.pop() else {
         return false;
     };
-    if parts.iter().any(|d| d.starts_with('.')) {
+    if parts.iter().any(|d| skipped_dir_name(d)) {
         return false;
     }
     let under = |dir: &str, ext: &str| parts.last() == Some(&dir) && name.ends_with(ext);
@@ -403,6 +635,7 @@ pub fn script_sources(
     script_sources_with_psbc(
         files.iter().map(|(p, s)| (p.as_str(), s.as_str())),
         &[],
+        false,
         folder,
         entry,
     )
@@ -415,6 +648,18 @@ pub fn script_sources(
 fn script_sources_with_psbc<'a>(
     files: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     psbc: &'static [(&'static str, &'static [u8])],
+    embedded: bool,
+    folder: &str,
+    entry: &str,
+) -> rune_psychoscript::Sources {
+    script_sources_with_extra_psbc(files, psbc, &[], embedded, folder, entry)
+}
+
+fn script_sources_with_extra_psbc<'a>(
+    files: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    psbc: &'static [(&'static str, &'static [u8])],
+    extra_psbc: &[(Box<str>, Box<[u8]>)],
+    embedded: bool,
     folder: &str,
     entry: &str,
 ) -> rune_psychoscript::Sources {
@@ -425,7 +670,9 @@ fn script_sources_with_psbc<'a>(
         rune_psychoscript::ENTRY_JSX,
     ];
     let has = |p: &str| {
-        files.clone().any(|(path, _)| path == p) || psbc.iter().any(|(path, _)| *path == p)
+        files.clone().any(|(path, _)| path == p)
+            || psbc.iter().any(|(path, _)| *path == p)
+            || extra_psbc.iter().any(|(path, _)| path.as_ref() == p)
     };
     let entry = if entry.is_empty() || (entry == rune_psychoscript::ENTRY && !has(entry)) {
         DEFAULT_ENTRIES
@@ -446,13 +693,22 @@ fn script_sources_with_psbc<'a>(
         }
     };
     let mut sources = files
-        .filter(|(p, _)| keep_script(p) || p.ends_with(".json"))
+        .filter(|(p, _)| {
+            let skip_manifest = embedded && *p == MANIFEST_JSON;
+            keep_script(p)
+                || (p.ends_with(".json") && !p.starts_with("locales/") && !skip_manifest)
+        })
         .fold(rune_psychoscript::Sources::new(), |s, (p, text)| s.with(p, text))
         .folder(folder)
         .entry(entry);
     for &(path, bytes) in psbc {
         if keep_script(path) {
             sources.insert_psbc(path, bytes);
+        }
+    }
+    for (path, bytes) in extra_psbc {
+        if keep_script(path) {
+            sources.insert_psbc(path.as_ref(), std::borrow::Cow::Owned(bytes.to_vec()));
         }
     }
     sources

@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune_core::time::Instant;
@@ -36,32 +36,33 @@ pub(super) fn run_mux_loop(
     };
 
     let (hb_interval, hb_timeout, max_ws_buf) = {
-        let g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let g = mux.lock();
         (g.cfg.heartbeat_interval, g.cfg.heartbeat_timeout, g.cfg.max_ws_buffered_bytes)
     };
     let mut last_heard = Instant::now();
     let mut next_ping = Instant::now() + hb_interval;
     let mut pending_ws_bytes: usize = 0;
+    let mut pending_flush = false;
     let mut events = polling::Events::new();
     let mut exit_reason: Option<(u16, String, bool)> = None;
 
     while exit_reason.is_none() {
         let now = Instant::now();
-        if let Some((code, reason, send_goaway)) = {
-            mux.state.lock().unwrap_or_else(PoisonError::into_inner).pending_close.take()
-        } {
+        let pending_close = mux.lock().take_pending_close();
+        if let Some((code, reason, send_goaway)) = pending_close {
             if send_goaway {
                 if let Ok(bytes) = encode_frame(&Frame::Goaway {
                     code: ResetCode::Cancelled,
                     reason: reason.clone(),
                 }) {
-                    let _ = ws.write(Message::Binary(bytes.into()));
+                    ws.write(Message::Binary(bytes.into())).ok();
                 }
-                let _ = ws.close(Some(CloseFrame {
+                ws.close(Some(CloseFrame {
                     code: CloseCode::from(code),
                     reason: reason.chars().take(120).collect::<String>().into(),
-                }));
-                let _ = ws.flush();
+                }))
+                .ok();
+                ws.flush().ok();
             }
             exit_reason = Some((code, reason, false));
             break;
@@ -73,21 +74,19 @@ pub(super) fn run_mux_loop(
             }
             if now >= next_ping {
                 next_ping = now + hb_interval;
-                let _ = ws.write(Message::Ping(Vec::new().into()));
+                ws.write(Message::Ping(Vec::new().into())).ok();
                 let mut token = [0u8; 8];
-                let _ = getrandom::fill(&mut token);
-                mux.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .enqueue_control(&Frame::Ping { token });
+                getrandom::fill(&mut token).ok();
+                mux.lock().enqueue_control(&Frame::Ping { token });
             }
         }
 
         let mut wrote_any = false;
         let mut writes_done = 0usize;
+        let mut write_blocked = false;
         while writes_done < MAX_WRITES_PER_TURN {
             let next_frame = {
-                let mut g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut g = mux.lock();
                 if !g.control_queue.is_empty() && pending_ws_bytes < max_ws_buf * 2 {
                     g.control_queue.pop_front()
                 } else if pending_ws_bytes < max_ws_buf {
@@ -98,13 +97,29 @@ pub(super) fn run_mux_loop(
             };
             let Some(frame_bytes) = next_frame else { break };
             let len = frame_bytes.len();
-            if let Err(e) = ws.write(Message::Binary(frame_bytes.into())) {
-                exit_reason = Some((1006, format!("Browser tunnel write failed: {e}"), true));
-                break;
+            match ws.write(Message::Binary(frame_bytes.into())) {
+                Ok(()) => {
+                    pending_ws_bytes = pending_ws_bytes.saturating_add(len);
+                    wrote_any = true;
+                    writes_done += 1;
+                }
+                Err(WsError::Io(ref e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    // `tungstenite` 0.28 appends the frame to `out_buffer` before writing to the
+                    // stream, so `WouldBlock`/`Interrupted` means the frame is already buffered.
+                    pending_ws_bytes = pending_ws_bytes.saturating_add(len);
+                    pending_flush = true;
+                    wrote_any = true;
+                    writes_done += 1;
+                    write_blocked = true;
+                    break;
+                }
+                Err(e) => {
+                    exit_reason = Some((1006, format!("Browser tunnel write failed: {e}"), true));
+                    break;
+                }
             }
-            pending_ws_bytes = pending_ws_bytes.saturating_add(len);
-            wrote_any = true;
-            writes_done += 1;
         }
         if exit_reason.is_some() {
             break;
@@ -112,11 +127,14 @@ pub(super) fn run_mux_loop(
         if wrote_any {
             mux.cv.notify_all();
         }
-        let mut write_blocked = false;
-        if pending_ws_bytes > 0 || wrote_any {
+        if !write_blocked && (pending_ws_bytes > 0 || wrote_any || pending_flush) {
             match ws.flush() {
-                Ok(()) => pending_ws_bytes = 0,
+                Ok(()) => {
+                    pending_ws_bytes = 0;
+                    pending_flush = false;
+                }
                 Err(WsError::Io(ref e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    pending_flush = true;
                     write_blocked = true;
                 }
                 Err(e) => {
@@ -147,7 +165,19 @@ pub(super) fn run_mux_loop(
                 Ok(Message::Ping(_)) => {
                     last_heard = Instant::now();
                     reads_done += 1;
-                    let _ = ws.flush();
+                    match ws.flush() {
+                        Ok(()) => {
+                            pending_ws_bytes = 0;
+                            pending_flush = false;
+                        }
+                        Err(WsError::Io(ref e))
+                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                        {
+                            pending_flush = true;
+                            write_blocked = true;
+                        }
+                        Err(_) => {}
+                    }
                 }
                 Ok(Message::Pong(_) | Message::Frame(_)) => {
                     last_heard = Instant::now();
@@ -180,12 +210,12 @@ pub(super) fn run_mux_loop(
         if reads_done > 0 {
             mux.cv.notify_all();
         }
-        if reads_done >= MAX_READS_PER_TURN || has_more_writes {
+        if reads_done >= MAX_READS_PER_TURN || (has_more_writes && !write_blocked) {
             continue;
         }
         let queued_now = {
-            let g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
-            g.pending_close.is_some()
+            let g = mux.lock();
+            g.is_closing()
                 || (!g.control_queue.is_empty() && pending_ws_bytes < max_ws_buf * 2)
                 || (!g.round_robin.is_empty() && pending_ws_bytes < max_ws_buf)
         };
@@ -194,7 +224,7 @@ pub(super) fn run_mux_loop(
         }
 
         events.clear();
-        let interest = if write_blocked {
+        let interest = if write_blocked || pending_ws_bytes > 0 || pending_flush {
             polling::Event::all(0)
         } else {
             polling::Event::readable(0)
@@ -220,15 +250,16 @@ pub(super) fn run_mux_loop(
     }
 
     let ws = ws.deregister_mut();
-    let (code, reason, terminate) = exit_reason.unwrap_or((1000, "Browser tunnel closed.".into(), false));
+    let (code, reason, terminate) = exit_reason.unwrap_or_else(|| (1000, "Browser tunnel closed.".into(), false));
     if !terminate {
         tcp_ref(ws).set_nonblocking(false).ok();
         tcp_ref(ws).set_write_timeout(Some(Duration::from_millis(250))).ok();
-        let _ = ws.close(Some(CloseFrame {
+        ws.close(Some(CloseFrame {
             code: CloseCode::from(code),
             reason: reason.chars().take(120).collect::<String>().into(),
-        }));
-        let _ = ws.flush();
+        }))
+        .ok();
+        ws.flush().ok();
     }
     let info = finish_and_notify(&mux, code, reason);
     on_closed(info);
@@ -239,15 +270,15 @@ fn send_goaway_protocol_error(ws: &mut PolledWebSocket, reason: &str) {
         code: ResetCode::ProtocolError,
         reason: reason.to_owned(),
     }) {
-        let _ = ws.write(Message::Binary(bytes.into()));
-        let _ = ws.flush();
+        ws.write(Message::Binary(bytes.into())).ok();
+        ws.flush().ok();
     }
 }
 
 fn finish_and_notify(mux: &ClientMux, code: u16, reason: String) -> MuxCloseInfo {
     let info = {
-        let mut g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
-        g.finish_shutdown(code, reason.clone()).unwrap_or(MuxCloseInfo {
+        let mut g = mux.lock();
+        g.finish_shutdown(code, reason.clone()).unwrap_or_else(|| MuxCloseInfo {
             code,
             replaced: code == CLOSE_ATTACHMENT_REPLACED || reason == "replaced",
             reason,
@@ -262,14 +293,11 @@ fn handle_inbound_binary(mux: &ClientMux, raw: &[u8]) -> Option<(u16, String, bo
         Ok(f) => f,
         Err(e) => {
             let msg = e.to_string();
-            mux.state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .enqueue_control(&Frame::Goaway { code: ResetCode::ProtocolError, reason: msg.clone() });
+            mux.lock().enqueue_control(&Frame::Goaway { code: ResetCode::ProtocolError, reason: msg.clone() });
             return Some((1002, msg, true));
         }
     };
-    let mut g = mux.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = mux.lock();
     match frame {
         Frame::Opened { stream_id, initial_window } => {
             if let Some(s) = g.streams.get_mut(&stream_id)

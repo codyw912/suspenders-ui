@@ -1,6 +1,5 @@
-//! Links opened with the app (`App::on_open_url`), on the app's own scheme (`opencode-rune://`,
-//! see `launch::product`). OpenCode Desktop's `opencode://` stays OpenCode Desktop's: Rune never
-//! registers it, so such a link opens OpenCode Desktop, or nothing when only Rune is installed.
+//! Links opened with the app (`App::on_open_url`) use `launch::product`'s scheme:
+//! `opencode://` on stable and `opencode-rune://` on dev.
 //!
 //! - `open-project?directory=<folder>` (and the older `open?project=<folder>`) asks the user to
 //!   confirm opening `<folder>` before adding it as a project (`opencode#65803`,
@@ -16,7 +15,10 @@
 //!   opens the session from the app's own server, or the first other listed server that has it,
 //!   without asking for folder confirmation.
 //! - `new-window`, `new-session` and `session?id=<id>` are the jump list's (`jump_list`): a new
-//!   window, a new session in the window in front, a session on the app's own server.
+//!   window, a new session in the window in front, a session on the app's own server. On
+//!   Windows a jump list made by OpenCode Desktop (Electron) starts the app with
+//!   `--opencode-task=new-window` or `--opencode-task=new-session` instead (`task`): the same two
+//!   entries, at launch and in a launch handed to the running app, until Rune's own list replaces it.
 
 use rune::Tx;
 use rune::machine::Effects;
@@ -25,12 +27,16 @@ mod dialog;
 #[cfg(not(target_arch = "wasm32"))]
 mod parse;
 mod session;
+#[cfg(windows)]
+mod task;
 
 pub(crate) use dialog::{asking, decline_current, dialog, key};
 pub(crate) use session::LOOKUPS;
 use session::{open_session, poll_session_lookups};
+#[cfg(windows)]
+pub(crate) use task::{open_args, take_startup};
 #[cfg(not(target_arch = "wasm32"))]
-use parse::{Jump, console_return, jump, project, session_link};
+use parse::{Jump, console_return, jump, project};
 
 use crate::reconnect::ServerId;
 use crate::{App, Source};
@@ -110,6 +116,41 @@ pub enum DeepLinkEffect {
 }
 
 impl DeepLinks {
+    /// Approximate heap bytes owned by queued/asking deep links and pending prompt handoffs.
+    #[cfg(feature = "perf-monitor")]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let queued_bytes = |q: &Queued| {
+            q.server
+                .capacity()
+                .saturating_add(q.dir.capacity())
+                .saturating_add(q.prompt.as_ref().map_or(0, String::capacity))
+        };
+        let mut total = self.waiting.capacity().saturating_mul(size_of::<DeepLink>());
+        if let DeepLinkConfirm::Asking { link, queued, .. } = &self.confirm {
+            total = total
+                .saturating_add(queued_bytes(link))
+                .saturating_add(queued.capacity().saturating_mul(size_of::<Queued>()));
+            for q in queued {
+                total = total.saturating_add(queued_bytes(q));
+            }
+        }
+        for link in &self.waiting {
+            match link {
+                DeepLink::Folder(q) => total = total.saturating_add(queued_bytes(q)),
+                DeepLink::Session { session_id } => {
+                    total = total.saturating_add(session_id.capacity());
+                }
+            }
+        }
+        if let Some(p) = &self.prompt {
+            total = total
+                .saturating_add(p.dir.capacity())
+                .saturating_add(p.prompt.capacity())
+                .saturating_add(p.before.as_ref().map_or(0, String::capacity));
+        }
+        total
+    }
+
     pub fn step(&mut self, event: DeepLinkEvent, ready: impl Fn(&str) -> bool) -> Effects<DeepLinkEffect> {
         let mut effects = Effects::none();
         match event {
@@ -201,6 +242,19 @@ fn advance_confirm(attempt: u64, mut queued: Vec<Queued>) -> DeepLinkConfirm {
     }
 }
 
+/// A message may have been written by a different build. Only session addresses
+/// are portable; never dispatch other app actions from Markdown.
+pub(crate) fn message_session(url: &str) -> Option<&str> {
+    session::link_id(url, &["opencode-rune", "opencode", "rune"])
+}
+
+pub(crate) fn open_message_session(s: &mut App, id: &str, tx: &mut Tx) {
+    #[cfg(not(target_arch = "wasm32"))]
+    open_session(s, id.to_owned(), tx);
+    #[cfg(target_arch = "wasm32")]
+    s.open_mentioned(id, tx);
+}
+
 /// `App::on_open_url`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open(s: &mut App, url: &str, tx: &mut Tx) {
@@ -215,26 +269,13 @@ pub fn open(s: &mut App, url: &str, tx: &mut Tx) {
         }
         return;
     }
-    match jump(url, crate::launch::product().scheme()) {
-        Some(Jump::NewWindow) => {
-            crate::windows::new_window(s);
-            return;
-        }
-        Some(Jump::NewSession) => {
-            rune_notify::bring_to_front();
-            s.close_settings();
-            s.new_session(tx);
-            return;
-        }
-        Some(Jump::Session(id)) => {
-            crate::notifications::clicked(s, &rune_notify::Click { id: String::new(), info: vec![("session".into(), id), ("server".into(), String::new())] });
-            return;
-        }
-        None => {}
+    if let Some(jump) = jump(url, crate::launch::product().scheme()) {
+        run_jump(s, jump, tx);
+        return;
     }
     let product = crate::launch::product();
     let scheme = product.scheme();
-    if let Some(session_id) = session_link(url, scheme) {
+    if let Some(session_id) = session::link_id(url, &[scheme]).map(str::to_owned) {
         let ready = ready_servers(s);
         let effects = s
             .services
@@ -252,7 +293,49 @@ pub fn open(s: &mut App, url: &str, tx: &mut Tx) {
                 .step(DeepLinkEvent::Received(DeepLink::Folder(Queued { server, dir, prompt })), |server| ready.iter().any(|r| r == server));
             run(s, effects, tx);
         }
-        _ => eprintln!("opencode-rune: ignored a link it doesn't open: {url}"),
+        _ => eprintln!("opencode-rune: ignored a link it doesn't open: {}", redact_for_log(url)),
+    }
+}
+
+/// Strips any query string (`?…`) and fragment (`#…`) before logging an unhandled deep link so
+/// prompts, tokens, or callback parameters never leak into stderr or exported logs.
+#[cfg(not(target_arch = "wasm32"))]
+fn redact_for_log(url: &str) -> &str {
+    url.trim().split(['?', '#']).next().unwrap_or("")
+}
+
+/// Opens a new session in window `s` and brings it to the front.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn run_new_session_here(s: &mut App, tx: &mut Tx) {
+    rune_notify::bring_to_front();
+    if let Some(handle) = crate::windows::handle(&s.window.id) {
+        handle.focus();
+    }
+    s.close_settings();
+    s.new_session(tx);
+}
+
+/// What a jump list entry does: a new window, a new session in the window in front, or a session.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_jump(s: &mut App, jump: Jump, tx: &mut Tx) {
+    match jump {
+        Jump::NewWindow => {
+            crate::windows::new_window(s);
+        }
+        Jump::NewSession => {
+            if let Some((id, _, app)) = crate::windows::focused_main()
+                && id != s.window.id
+            {
+                app.update(|win, tx| {
+                    run_new_session_here(win, tx);
+                });
+                return;
+            }
+            run_new_session_here(s, tx);
+        }
+        Jump::Session(id) => {
+            crate::notifications::clicked(s, &rune_notify::Click { id: String::new(), info: vec![("session".into(), id), ("server".into(), String::new())] });
+        }
     }
 }
 
@@ -264,6 +347,10 @@ pub fn open(_: &mut App, _: &str, _: &mut Tx) {}
 /// in-flight cross-server session deep-link probes.
 pub fn drain(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = type_prompt(s) | poll_session_lookups(s, tx);
+    #[cfg(windows)]
+    {
+        changed |= task::run_startup(s, tx);
+    }
     if !s.services.deep_links.is_waiting() {
         return changed;
     }
@@ -344,6 +431,7 @@ fn type_prompt(s: &mut App) -> bool {
     true
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod scenes {
     use super::{DeepLink, DeepLinkEvent, Queued};
     use crate::App;

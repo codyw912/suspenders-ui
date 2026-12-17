@@ -3,11 +3,13 @@
 //! dialog can't reach (`workspaces/selection/domain.ts:404-417`, `picker.tsx:29-76`). Blocking,
 //! so off the app's thread only.
 
+mod wire;
+
 use std::time::Duration;
 
-use serde_json::Value;
-
-use super::probe::{HttpBase, RequestError, get_json};
+use super::probe::{HttpBase, RequestError};
+use crate::client::Server;
+use crate::wire_error::WireError;
 
 /// What an entry is (`FileSystemEntry.type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,17 +46,92 @@ pub struct Listing {
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// `GET /api/fs/list` (`client.file.list`): `path`'s entries, relative to `location` (the
-/// server's own directory when None).
+/// server's own directory when None), streamed directly from UTF-8 JSON bytes.
 pub fn list(http: &HttpBase, location: Option<&str>, path: Option<&str>, timeout: Duration) -> Result<Listing, RequestError> {
     let query = [location.map(|d| ("location%5Bdirectory%5D", d)), path.map(|p| ("path", p))];
-    listing(get_json(http, &with_query("/api/fs/list", &query), timeout)?)
+    get_listing(http, &with_query("/api/fs/list", &query), timeout)
 }
 
-/// `GET /api/fs/find` (`client.file.find`): entries matching `query` under `location`.
+/// `GET /api/fs/find` (`client.file.find`): entries matching `query` under `location`,
+/// streamed directly from UTF-8 JSON bytes.
 pub fn find(http: &HttpBase, location: Option<&str>, query: &str, kind: Option<Kind>, limit: Option<u32>, timeout: Duration) -> Result<Listing, RequestError> {
     let limit = limit.map(|l| l.to_string());
     let params = [location.map(|d| ("location%5Bdirectory%5D", d)), Some(("query", query)), kind.map(|k| ("type", k.name())), limit.as_deref().map(|l| ("limit", l))];
-    listing(get_json(http, &with_query("/api/fs/find", &params), timeout)?)
+    get_listing(http, &with_query("/api/fs/find", &params), timeout)
+}
+
+fn get_listing(http: &HttpBase, path: &str, timeout: Duration) -> Result<Listing, RequestError> {
+    let base = http.url.trim_end_matches('/');
+    let server = http.apply_auth(Server::anonymous(base));
+    let raw = server
+        .get_json_within_with(path, timeout, wire::parse_listing_bytes)
+        .map_err(RequestError::from)?;
+    raw.into_listing()
+}
+
+/// Streams `GET /api/fs/list` on an existing [`Server`] connection without building a
+/// `serde_json::Value` DOM.
+pub(crate) fn list_from_server(
+    server: &Server,
+    location: &str,
+    path: &str,
+) -> Result<Listing, RequestError> {
+    let query = [Some(("location%5Bdirectory%5D", location)), Some(("path", path))];
+    let url = with_query("/api/fs/list", &query);
+    let raw = server
+        .get_json_within_with(&url, LIST_TIMEOUT, wire::parse_listing_bytes)
+        .map_err(RequestError::from)?;
+    raw.into_listing()
+}
+
+/// `GET /api/fs/find` paths streamed directly from UTF-8 JSON bytes without building a
+/// `serde_json::Value` DOM. When `files_only` is true, requests `&type=file` and skips
+/// `"directory"` entries; `limit` appends `&limit=<n>`.
+pub fn find_paths(server: &Server, directory: &str, query: &str, files_only: bool, limit: Option<usize>) -> Result<Vec<String>, WireError> {
+    let mut url = format!(
+        "/api/fs/find?location%5Bdirectory%5D={}&query={}",
+        crate::client::encode_component(directory),
+        crate::client::encode_component(query),
+    );
+    if files_only {
+        url.push_str("&type=file");
+    }
+    if let Some(limit) = limit {
+        url.push_str("&limit=");
+        url.push_str(&limit.to_string());
+    }
+    server.get_json_within_with(&url, LIST_TIMEOUT, |bytes| wire::parse_find_paths_bytes(bytes, files_only))
+}
+
+/// `GET /api/fs/list` direct `(path, is_dir)` pairs streamed directly from UTF-8 JSON bytes.
+/// Returns `Ok(None)` when the JSON payload has no `"data"` array and is not itself an array
+/// (distinguishing an invalid/empty payload from a legitimately empty directory `Ok(Some([]))`).
+pub fn list_entries(server: &Server, directory: &str, rel_dir: &str) -> Result<Option<Vec<(String, bool)>>, WireError> {
+    let mut url = format!("/api/fs/list?location%5Bdirectory%5D={}", crate::client::encode_component(directory));
+    if !rel_dir.is_empty() {
+        url.push_str("&path=");
+        url.push_str(&crate::client::encode_component(rel_dir));
+    }
+    server.get_json_within_with(&url, LIST_TIMEOUT, wire::parse_list_entries_bytes)
+}
+
+/// Streams `/api/skill` JSON bytes to extract the non-empty `"content"` of the first entry whose
+/// `"path"` equals `target_path`, skipping non-matching entries without retaining a DOM.
+pub fn find_skill_content_bytes(bytes: &[u8], target_path: &str) -> Option<String> {
+    wire::parse_skill_content_bytes(bytes, target_path).ok().flatten()
+}
+
+/// `GET path` and reports whether the JSON body is a non-empty array (`[x, …]`) or an object
+/// whose `"data"` field is a non-empty array, validating JSON strictly while draining entries
+/// without allocating a `serde_json::Value` DOM or retaining large patch strings.
+pub fn has_non_empty_list(server: &Server, path: &str) -> Result<bool, WireError> {
+    server.get_json_within_with(path, LIST_TIMEOUT, wire::parse_non_empty_list_bytes)
+}
+
+/// `GET path` and validates that the server answered with 2xx valid JSON without building a
+/// `serde_json::Value` DOM.
+pub fn check_json_ok(server: &Server, path: &str) -> Result<(), WireError> {
+    server.get_json_within_with(path, LIST_TIMEOUT, wire::validate_json_bytes)
 }
 
 fn with_query(path: &str, params: &[Option<(&str, &str)>]) -> String {
@@ -62,25 +139,6 @@ fn with_query(path: &str, params: &[Option<(&str, &str)>]) -> String {
     if q.is_empty() { path.to_owned() } else { format!("{path}?{}", q.join("&")) }
 }
 
-/// `{ location: { directory }, data: [{ path, type }] }`, each path made absolute.
-pub(crate) fn listing(v: Value) -> Result<Listing, RequestError> {
-    let location = v["location"]["directory"].as_str().ok_or_else(|| RequestError::Body("no location".into()))?.to_owned();
-    let entries = v["data"]
-        .as_array()
-        .ok_or_else(|| RequestError::Body("no data".into()))?
-        .iter()
-        .filter_map(|e| {
-            let kind = match e["type"].as_str()? {
-                "directory" => Kind::Directory,
-                "file" => Kind::File,
-                _ => return None,
-            };
-            let absolute = absolute_path(e["path"].as_str()?, &location);
-            Some(Entry { name: crate::path::basename(&absolute).to_owned(), kind, absolute })
-        })
-        .collect();
-    Ok(Listing { location, entries })
-}
 
 /// `pickerAbsolutePath` (`domain.ts:77-82`): `input` as is when rooted, else under `current`,
 /// with `.` and `..` resolved and forward slashes.
@@ -132,16 +190,20 @@ fn normalize_drive(input: &str) -> String {
     if is_drive(&value) { format!("{value}/") } else { value }
 }
 
+fn has_drive_prefix(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
 fn is_drive(v: &str) -> bool {
     let b = v.as_bytes();
-    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    b.len() == 2 && has_drive_prefix(b)
 }
 
 /// `trimPickerPath` (`domain.ts:294-300`).
 fn trim(input: &str) -> String {
     let value = normalize_drive(input);
     let b = value.as_bytes();
-    if value == "/" || value == "//" || (b.len() == 3 && is_drive(&value[..2]) && b[2] == b'/') {
+    if value == "/" || value == "//" || (b.len() == 3 && has_drive_prefix(b) && b[2] == b'/') {
         return value;
     }
     value.trim_end_matches('/').to_owned()
@@ -158,7 +220,8 @@ fn join(base: &str, relative: &str) -> String {
     if path.is_empty() {
         return root;
     }
-    if root.ends_with('/') { format!("{root}{path}") } else { format!("{root}/{path}") }
+    let sep = if root.ends_with('/') { "" } else { "/" };
+    [root.as_str(), sep, path].concat()
 }
 
 /// `pickerRoot` (`domain.ts:315-330`): `//server/share`, `/`, `C:/`, or none.
@@ -175,7 +238,7 @@ fn root(input: &str) -> String {
         return "/".to_owned();
     }
     let b = value.as_bytes();
-    if b.len() >= 3 && is_drive(&value[..2]) && b[2] == b'/' {
+    if b.len() >= 3 && has_drive_prefix(b) && b[2] == b'/' {
         return value[..3].to_owned();
     }
     String::new()
@@ -223,6 +286,12 @@ pub fn completion_matches(name: &str, query: &str) -> bool {
     if query.is_empty() && name.starts_with('.') {
         return false;
     }
+    // ASCII fast path: with both sides ASCII, `to_lowercase` is a byte-wise ASCII fold, so a
+    // case-insensitive byte prefix compare gives the same answer without two allocations.
+    // Non-ASCII input keeps the Unicode fold (e.g. U+212A KELVIN SIGN lowercases to ASCII `k`).
+    if name.is_ascii() && query.is_ascii() {
+        return name.as_bytes().get(..query.len()).is_some_and(|head| head.eq_ignore_ascii_case(query.as_bytes()));
+    }
     name.to_lowercase().starts_with(&query.to_lowercase())
 }
 
@@ -231,7 +300,7 @@ fn completion_scoped(query: &str, root: &str, prefix: &str) -> CompletionSearch 
         return CompletionSearch { directory: root.to_owned(), prefix: prefix.to_owned(), query: query.to_owned() };
     };
     let parent = &query[..=separator];
-    CompletionSearch { directory: absolute_path(parent, root), prefix: format!("{prefix}{parent}"), query: query[separator + 1..].to_owned() }
+    CompletionSearch { directory: absolute_path(parent, root), prefix: [prefix, parent].concat(), query: query[separator + 1..].to_owned() }
 }
 
 /// `/^(?:\.\.\/)*\.\.$/`: `..`, `../..`, `../../..`.

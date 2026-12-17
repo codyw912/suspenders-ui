@@ -1,17 +1,12 @@
 //! Editing a queued prompt in the composer, as Desktop's queue does (`queue.ts:70-121, 430-479`,
 //! `composer/model.ts:540-560`, `editor/interaction.ts:535-540`, `editor/editor.tsx:358-362`).
-//! A click on a row's words, or Mod+Up for the first row, puts the prompt in the composer and
-//! keeps what the composer held; Return puts the edited prompt back in its place in the queue,
-//! the other delivery (Mod+Return, the Steer hint) steers it, and Escape puts the composer back
-//! as it was. If the server delivers or drops the prompt meanwhile, the composer gets its draft
-//! back, with what was typed into the edit after it.
 
 use opencode_kit::client::rewrite::{edited_admission, is_composer_file, queued_text};
 use opencode_kit::client::{PathAttachment, Prompt, message_id};
 use opencode_kit::model::{self, Attachment, Delivery, PromptComment};
 use opencode_runtime::ContextFile;
-use rune::{Key, KeyEvent, Tx};
 use opencode_ui::prompt_history::Entry;
+use rune::{Key, KeyEvent, Tx};
 
 use super::QueueHost;
 use super::machine::{Effect, Event, Queue, Row};
@@ -92,6 +87,16 @@ pub fn base_rows(host: &dyn QueueHost, session: &str) -> Vec<Row> {
 
 /// A row's words: the queued prompt goes into the composer (`edit.start`).
 pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
+    if host.queue_ops().get(session).is_some_and(|q| q.acting(id)) {
+        return false;
+    }
+    if host.has_pending_draft_blobs(session) {
+        host.toast_say(
+            opencode_i18n::t!("rune.send.loadingAttachments.title").into(),
+            opencode_i18n::t!("rune.send.loadingAttachments.description").into(),
+        );
+        return false;
+    }
     let Some(item) = host.inboxes().get(session).and_then(|i| i.queued().find(|i| i.id == id)).cloned() else { return false };
     let loaded = match model::inbox_payload(id) {
         Some(payload) => {
@@ -164,12 +169,11 @@ fn edit_first_queued(host: &mut dyn QueueHost) -> bool {
     edit_queued(host, &id, &first.id)
 }
 
-/// Destination mounted on Frame 0 when [`confirm_edit`] closes an open queue edit, so the caller
-/// can launch the composer's words/attachments into the timeline or back into the queue strip.
+/// The projected prompt after a queue edit, including any rewritten id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmedEdit {
     None,
-    Queued { row_key: String, also_full: bool },
+    Queued { id: String },
     Steered { id: String },
 }
 
@@ -182,10 +186,6 @@ pub fn confirm_edit(host: &mut dyn QueueHost, alternate: bool) -> ConfirmedEdit 
     let Some(original) = host.queue_ops().get(&session).and_then(|q| q.editing()).map(str::to_owned) else {
         return ConfirmedEdit::None;
     };
-    let origin = host
-        .queue_ops()
-        .get(&session)
-        .map_or_else(|| original.clone(), |q| q.origin(&original));
     let wire = host.edit_wire();
     let mut refs = host.composer_paths().to_vec();
     for r in &mut refs {
@@ -242,19 +242,16 @@ pub fn confirm_edit(host: &mut dyn QueueHost, alternate: bool) -> ConfirmedEdit 
         }
     }
     let current = rows(host, &session);
-    let Some((k, _)) = current.iter().enumerate().find(|(_, r)| {
+    let Some(row) = current.iter().find(|r| {
         r.id == original || first_new_id.as_deref().is_some_and(|nid| r.id == nid)
     }) else {
         return ConfirmedEdit::None;
     };
-    let parked = !host.queue_can_wait(&session) && k == 0;
-    let also_full = !parked && !opencode_ui::style::hover_none();
-    ConfirmedEdit::Queued { row_key: format!("queued-{origin}"), also_full }
+    host.queue_ops_mut().entry(session).or_default().bump_edit_gen(&row.id);
+    ConfirmedEdit::Queued { id: row.id.clone() }
 }
 
-/// Parks an open edit in `session` when its composer swaps out (`show_draft`): saves the user's
-/// typed edit in `Edit.draft` and puts `Edit.stash` back into the composer so `Restore` parks the
-/// session's real unsent draft.
+/// Parks an open edit in `session` when its composer swaps out (`show_draft`).
 pub fn park_edit(host: &mut dyn QueueHost, session: &str) {
     if host.queue_ops().get(session).and_then(|q| q.editing()).is_none() {
         return;
@@ -282,16 +279,14 @@ pub fn resume_edit(host: &mut dyn QueueHost, session: &str) {
     }
 }
 
-/// Closes an open edit in `session` (e.g. when its tab closes), restoring `Edit.stash` to the
-/// composer or parked draft.
+/// Closes an open edit in `session` (e.g. when its tab closes).
 pub fn leave_edit(host: &mut dyn QueueHost, session: &str) {
     if host.queue_ops().get(session).and_then(|q| q.editing()).is_some() {
         super::step_queue(host, session, Event::Leave);
     }
 }
 
-/// Closes every open edit across all sessions (window close or app quit), restoring each session's
-/// real unsent draft before persistence flushes.
+/// Closes every open edit across all sessions (window close or app quit).
 pub fn leave_edits(host: &mut dyn QueueHost) {
     let editing_sessions: Vec<String> = host
         .queue_ops()
@@ -301,6 +296,13 @@ pub fn leave_edits(host: &mut dyn QueueHost) {
         .collect();
     for session in editing_sessions {
         super::step_queue(host, &session, Event::Leave);
+    }
+}
+
+/// Steps [`Event::Leave`] on a removed `(session, queue)` entry.
+pub fn leave_removed_queue(host: &mut dyn QueueHost, session: &str, queue: &mut Queue) {
+    for effect in queue.step(Event::Leave, &[], &[]) {
+        let _ = apply_draft_effect(host, session, effect);
     }
 }
 
@@ -401,7 +403,6 @@ pub(super) fn apply_draft_effect(host: &mut dyn QueueHost, session: &str, effect
             }
             host.extend_composer_attachments(files, paths);
         }
-        // Another page shows: the words land in the session's saved draft.
         Effect::Merge { text, files, paths } => {
             host.merge_parked_draft(session, text, files, paths);
         }

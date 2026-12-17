@@ -1,7 +1,8 @@
 //! Bounded, linear-time HTML DOM walker for the static inline preview.
 
 use rune::TextStyle;
-use scraper::{ElementRef, Html};
+
+use super::dom_lite::{ElementRef, Html};
 
 use super::style::{
     Inline, apply_inline_tag, apply_style_inline, heading_style, is_html_space, is_skipped_tag,
@@ -66,19 +67,12 @@ impl TextBuf {
     }
 
     fn push_mark(&mut self, start: usize, i: Inline) {
-        if start < self.text.len()
-            && (i.bold || i.italic || i.mono || i.link || i.underline || i.mark)
+        let end = self.text.len();
+        if start < end
+            && i.has_visual_mark()
+            && let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end))
         {
-            self.marks.push(SpanMark {
-                start,
-                end: self.text.len(),
-                bold: i.bold,
-                italic: i.italic,
-                mono: i.mono,
-                link: i.link,
-                underline: i.underline,
-                mark: i.mark,
-            });
+            self.marks.push(SpanMark::from_inline(start, end, i));
         }
     }
 
@@ -86,7 +80,7 @@ impl TextBuf {
         while self.text.ends_with('\n') {
             self.text.pop();
         }
-        let len = self.text.len();
+        let len = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
         self.marks.retain_mut(|m| {
             m.end = m.end.min(len);
             m.start < m.end
@@ -102,10 +96,10 @@ impl TextBuf {
     }
 
     fn words(&mut self, value: &str, i: Inline, budget: &mut usize) -> Option<()> {
-        if i.hidden || value.is_empty() {
+        if i.hidden() || value.is_empty() {
             return Some(());
         }
-        if i.pre {
+        if i.pre() {
             let mut slice = value;
             if self.pre_leading_nl {
                 self.pre_leading_nl = false;
@@ -166,6 +160,7 @@ impl TextBuf {
 
 struct Flow {
     runs: Vec<Run>,
+    marks: Vec<SpanMark>,
     items: Vec<Item>,
     buf: TextBuf,
     font: TextStyle,
@@ -179,11 +174,14 @@ struct Flow {
     tables: usize,
 }
 
-pub(super) fn parse_document(source: &str) -> Option<(Vec<Run>, Vec<Item>)> {
+pub(super) type ParsedDocument = (Box<[Run]>, Box<[SpanMark]>, Box<[Item]>);
+
+pub(super) fn parse_document(source: &str) -> Option<ParsedDocument> {
     let dom = Html::parse_document(source);
     let body = find_body(dom.root_element());
     let mut flow = Flow {
         runs: Vec::new(),
+        marks: Vec::new(),
         items: Vec::new(),
         buf: TextBuf::default(),
         font: BODY,
@@ -198,7 +196,11 @@ pub(super) fn parse_document(source: &str) -> Option<(Vec<Run>, Vec<Item>)> {
     };
     flow.visit(body, Inline::default(), 0)?;
     flow.flush()?;
-    Some((flow.runs, flow.items))
+    Some((
+        flow.runs.into_boxed_slice(),
+        flow.marks.into_boxed_slice(),
+        flow.items.into_boxed_slice(),
+    ))
 }
 
 fn find_body<'a>(root: ElementRef<'a>) -> ElementRef<'a> {
@@ -265,9 +267,13 @@ impl Flow {
             }
             let idx = self.runs.len();
             let top = if self.items.is_empty() { 0.0 } else { self.gap };
+            let mark_start = u32::try_from(self.marks.len()).ok()?;
+            let mark_len = u32::try_from(self.buf.marks.len()).ok()?;
+            self.marks.append(&mut self.buf.marks);
             self.runs.push(Run {
-                words: std::mem::take(&mut self.buf.text),
-                marks: std::mem::take(&mut self.buf.marks),
+                words: std::mem::take(&mut self.buf.text).into_boxed_str(),
+                mark_start,
+                mark_len,
                 top,
                 font: self.font,
                 indent: self.current_indent(),
@@ -276,6 +282,7 @@ impl Flow {
             self.items.push(Item::Run(idx));
             self.gap = 0.0;
         }
+        self.buf.marks.clear();
         self.buf.space = false;
         Some(())
     }
@@ -297,7 +304,7 @@ impl Flow {
         i = apply_style_inline(i, &hints);
 
         if tag == "hr" {
-            if !i.hidden {
+            if !i.hidden() {
                 self.flush()?;
                 let top = if self.items.is_empty() {
                     0.0
@@ -384,13 +391,13 @@ impl Flow {
                 self.kind = kind;
             }
             "pre" => {
-                i.pre = true;
+                i.set_pre(true);
                 self.font = CODE_BLOCK;
                 self.kind = RunKind::CodeBlock;
                 self.buf.pre_leading_nl = true;
             }
             "figcaption" => self.kind = RunKind::Muted,
-            "br" if !i.hidden => {
+            "br" if !i.hidden() => {
                 self.buf.space = false;
                 self.buf.pre_leading_nl = false;
                 self.buf.emit_prefix(&mut self.output_bytes)?;
@@ -492,11 +499,20 @@ impl Flow {
         if col_chars.is_empty() || !rows.iter().any(|r| r.cells.iter().any(|c| c.run.is_some())) {
             return Some(());
         }
-        let col_weights = col_chars.into_iter().map(|c| c.clamp(6, 36) as f32).collect();
+        let col_weights: Box<[f32]> = col_chars
+            .into_iter()
+            .map(|c| c.clamp(6, 36) as f32)
+            .collect();
         let top = if self.items.is_empty() { 0.0 } else { self.gap };
         let id = self.tables;
         self.tables += 1;
-        self.items.push(Item::Table { id, top, indent: self.current_indent(), col_weights, rows });
+        self.items.push(Item::Table {
+            id,
+            top,
+            indent: self.current_indent(),
+            col_weights,
+            rows: rows.into_boxed_slice(),
+        });
         self.gap = 0.0;
         Some(())
     }
@@ -555,7 +571,7 @@ impl Flow {
 
             let mut ci = apply_style_inline(row_inline, &chints);
             if is_th {
-                ci.bold = true;
+                ci.set_bold(true);
             }
             let mut buf = TextBuf::default();
             let mut lists = Vec::new();
@@ -576,9 +592,13 @@ impl Flow {
                     *w = (*w).max(per_col);
                 }
                 let idx = self.runs.len();
+                let mark_start = u32::try_from(self.marks.len()).ok()?;
+                let mark_len = u32::try_from(buf.marks.len()).ok()?;
+                self.marks.append(&mut buf.marks);
                 self.runs.push(Run {
-                    words: buf.text,
-                    marks: buf.marks,
+                    words: buf.text.into_boxed_str(),
+                    mark_start,
+                    mark_len,
                     top: 0.0,
                     font: if is_th || in_thead { TABLE_HEAD } else { TABLE_CELL },
                     indent: 0.0,
@@ -590,7 +610,10 @@ impl Flow {
             col_idx += span;
         }
         if !cells.is_empty() {
-            rows.push(TableRow { header: in_thead || all_th, cells });
+            rows.push(TableRow {
+                header: in_thead || all_th,
+                cells: cells.into_boxed_slice(),
+            });
         }
         Some(())
     }
@@ -624,9 +647,9 @@ impl Flow {
                 let mut ci =
                     apply_inline_tag(apply_style_inline(i, &hints), tag, v.attr("href").is_some());
                 if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
-                    ci.bold = true;
+                    ci.set_bold(true);
                 } else if tag == "pre" {
-                    ci.mono = true;
+                    ci.set_mono(true);
                 }
                 let is_block = hints.display_block
                     || matches!(
@@ -650,7 +673,7 @@ impl Flow {
                 if tag == "li" {
                     buf.pending_prefix = Some(next_list_marker(lists, v.attr("value")));
                 }
-                if tag == "br" && !ci.hidden {
+                if tag == "br" && !ci.hidden() {
                     buf.newline(&mut self.output_bytes)?;
                 }
                 self.collect_cell(el, ci, depth + 1, buf, lists)?;

@@ -18,7 +18,7 @@ mod stream_cache;
 
 use std::ops::Range;
 
-pub(crate) use stream_cache::{cache_bytes, rest_trim, with_enhanced_tables};
+pub(crate) use stream_cache::{StreamRole, TableCacheKey, cache_bytes, rest_trim, with_enhanced_tables};
 
 const UNITS: &[&str] = &[
     "KiB", "MiB", "GiB", "TiB", "KB", "MB", "GB", "TB", "ms", "µs", "us", "ns", "sec", "min",
@@ -33,24 +33,43 @@ pub(crate) struct Edit {
     rep: &'static str,
 }
 
+/// Explicit prefix-monotonicity classification of an [`EnhancedView`] for verified-append
+/// streaming (`rune_kit::markdown::StreamSourceKey`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamEditState {
+    /// Zero edits applied; `text` is byte-for-byte identical to the raw input.
+    Identity,
+    /// All edits reside strictly inside the immutable settled prefix; subsequent appends under the
+    /// same `edit_epoch` are guaranteed byte-for-byte prefix-monotonic.
+    SettledPrefixOnly { edit_epoch: u64 },
+    /// At least one edit resides in the unsettled tail (an open streaming table is still mutating
+    /// header/separator/cell bytes in place) or no cached stream lineage is available.
+    UnsettledOrUncached,
+}
+
 /// Borrowed view of enhanced Markdown plus the sorted edit list needed to remap byte-offset
 /// highlights without allocating a fresh `String` per streamed token.
 pub(crate) struct EnhancedView<'a> {
     pub text: &'a str,
     edits: &'a [Edit],
+    stream_state: StreamEditState,
 }
 
 impl<'a> EnhancedView<'a> {
     pub(crate) const fn borrowed(text: &'a str) -> Self {
-        Self { text, edits: &[] }
+        Self { text, edits: &[], stream_state: StreamEditState::Identity }
     }
 
-    const fn edited(text: &'a str, edits: &'a [Edit]) -> Self {
-        Self { text, edits }
+    const fn edited(text: &'a str, edits: &'a [Edit], stream_state: StreamEditState) -> Self {
+        Self { text, edits, stream_state }
     }
 
     pub(crate) fn is_edited(&self) -> bool {
         !self.edits.is_empty()
+    }
+
+    pub(crate) fn stream_edit_state(&self) -> StreamEditState {
+        self.stream_state
     }
 
     /// Remaps an original source byte range through the applied in-place edits.
@@ -125,6 +144,13 @@ struct ScanStep {
     settled_edits_len: usize,
 }
 
+impl ScanStep {
+    #[inline]
+    fn has_unsettled_edits(&self, total_edits: usize) -> bool {
+        total_edits > self.settled_edits_len
+    }
+}
+
 fn extra_bytes(edits: &[Edit]) -> usize {
     edits.iter().map(|e| e.rep.len().saturating_sub(e.old_len)).sum()
 }
@@ -170,54 +196,31 @@ fn scan_from(src: &str, streaming: bool, start_cursor: usize, start_fence: Fence
         let (h_prefix, h_rest) = strip_container_prefix(h_line);
         let h_indent = leading_spaces(h_rest);
         let h_trimmed = &h_rest[h_indent.min(h_rest.len())..];
-        match fence {
+        let skip_line = match fence {
             FenceState::InFence { .. } => {
                 // Only close on an actual fence line (never strip list markers inside code).
-                let (next_fence, _) = step_fence(fence, h_trimmed);
-                fence = next_fence;
-                cursor = h_next;
-                if settle == SettleGate::Open {
-                    if !line_has_nl {
-                        settle = SettleGate::Frozen;
-                    } else if cursor >= validated_through {
-                        settled_cursor = cursor;
-                        settled_fence = fence;
-                        settled_edits_len = edits.len();
-                    }
-                }
-                continue;
+                fence = step_fence(fence, h_trimmed).0;
+                true
             }
+            FenceState::Open if h_prefix.is_empty() && h_indent >= 4 => true,
             FenceState::Open => {
-                // Top-level 4+ space indent without container marker is an indented code block.
-                if h_prefix.is_empty() && h_indent >= 4 {
-                    cursor = h_next;
-                    if settle == SettleGate::Open {
-                        if !line_has_nl {
-                            settle = SettleGate::Frozen;
-                        } else if cursor >= validated_through {
-                            settled_cursor = cursor;
-                            settled_fence = fence;
-                            settled_edits_len = edits.len();
-                        }
-                    }
-                    continue;
-                }
                 let (next_fence, opened) = step_fence(fence, strip_list_marker(h_trimmed));
                 fence = next_fence;
-                if opened {
-                    cursor = h_next;
-                    if settle == SettleGate::Open {
-                        if !line_has_nl {
-                            settle = SettleGate::Frozen;
-                        } else if cursor >= validated_through {
-                            settled_cursor = cursor;
-                            settled_fence = fence;
-                            settled_edits_len = edits.len();
-                        }
-                    }
-                    continue;
+                opened
+            }
+        };
+        if skip_line {
+            cursor = h_next;
+            if settle == SettleGate::Open {
+                if !line_has_nl {
+                    settle = SettleGate::Frozen;
+                } else if cursor >= validated_through {
+                    settled_cursor = cursor;
+                    settled_fence = fence;
+                    settled_edits_len = edits.len();
                 }
             }
+            continue;
         }
 
         let mut lookahead_pos: Option<usize> = None;

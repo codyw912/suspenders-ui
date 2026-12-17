@@ -28,15 +28,23 @@ pub struct PanelChrome {
 pub trait PanelsHost: opencode_kernel::AppEnv {
     /// Side/split/bottom panel state (tracked read).
     fn side(&self) -> &SideState;
+    /// Side/split/bottom panel state without subscribing the caller's tracked region.
+    fn side_untracked(&self) -> &SideState {
+        self.side()
+    }
     /// Side/split/bottom panel state (tracked write — callers only invoke when mutating).
     fn side_mut(&mut self) -> &mut SideState;
 
     /// Working directory of session `sid`, if loaded.
     fn session_directory(&self, sid: &str) -> Option<&str>;
+    /// Project ID of session `sid`, if known and non-global (borrowed, zero-alloc).
+    fn session_project_id_str(&self, sid: &str) -> Option<&str> {
+        let _ = sid;
+        None
+    }
     /// Project ID of session `sid` (empty if global or unknown).
     fn session_project_id(&self, sid: &str) -> String {
-        let _ = sid;
-        String::new()
+        self.session_project_id_str(sid).unwrap_or_default().to_owned()
     }
     /// Whether session `sid` currently shows its session header (and thus the top-right
     /// side-region toggle button). False while a missing/error state panel replaces the session.
@@ -63,6 +71,10 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     }
     /// Whether the left navigation sidebar's resize handle is actively dragging.
     fn sidebar_resizing(&self) -> bool {
+        false
+    }
+    /// The docked sidebar is moving the split through live layout.
+    fn sidebar_flying(&self) -> bool {
         false
     }
     /// Whether an active drag affecting `pane` should commit on 32 pt bucket boundaries (either a
@@ -144,6 +156,23 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     fn panel_tabs_stamp(&self) -> u64 {
         self.plugin_surfaces_version()
     }
+    /// Narrow stamp of host-owned `PoseOnly` panel scroll eligibility and bottom-corner clip
+    /// geometry (`0` when no pose-eligible panel tab is open, avoiding unrelated invalidations).
+    fn pose_chrome_stamp(&self) -> u64 {
+        0
+    }
+    /// Bottom-corner clip radii `[bottom_right, bottom_left]` (each `0.0` or `10.0`) when
+    /// `tab_key` in `session_id` is currently a certified `PoseOnly` scroll panel surface at width
+    /// `pane_w`, or `None` for normal panel tabs.
+    fn pane_pose_bottom_corners(
+        &self,
+        session_id: &str,
+        tab_key: &str,
+        pane_w: f32,
+    ) -> Option<[f32; 2]> {
+        let _ = (session_id, tab_key, pane_w);
+        None
+    }
     /// Every registered panel provider (sorted by `(order, plugin)` by [`crate::state::all_panels`]).
     fn panel_providers(&self) -> Vec<PanelRegistration> {
         Vec::new()
@@ -224,7 +253,17 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     fn wake_panel_launchers(&mut self) -> bool {
         false
     }
+    /// Wakes dormant plugins owning stored tabs (and matching file viewers) in `session_id`'s
+    /// side/split (`bottom == false`) or bottom (`bottom == true`) pane before it opens.
+    fn wake_pane_plugins(&mut self, session_id: &str, bottom: bool) {
+        let _ = (session_id, bottom);
+    }
 
+    /// Whether a narrow mobile panel view (not Conversation, and uncovered by narrow drawers or
+    /// Settings) is currently active and eligible to receive IME input.
+    fn narrow_panel_ime_active(&self) -> bool {
+        false
+    }
     /// Forwards an IME event to the active native panel surface.
     fn handle_panel_ime(&mut self, ime: &Ime) -> bool {
         let _ = ime;
@@ -253,12 +292,14 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
         let _ = key;
     }
     /// Called right before `panel_closed` when `key` is closing from `pane` (e.g. to release file preview/watch state).
-    fn on_side_tab_closing(&mut self, session_id: &str, key: &str, pane: crate::SessionPane) {
-        let _ = (session_id, key, pane);
+    fn on_side_tab_closing(&mut self, session_id: &str, key: &str, pane: crate::SessionPane, tx: &mut Tx) {
+        let _ = (session_id, key, pane, tx);
     }
-    /// Called after a tab select or close changes which pane tabs are visible, so native surfaces
-    /// can pre-resize and wake on Frame 0 instead of waiting for the next poll.
-    fn on_side_visibility_changed(&mut self) {}
+    /// Called after a tab select, close, move, or pane toggle changes which pane tabs are visible,
+    /// so native surfaces can pre-resize on Frame 0 and hidden heavy views can trigger cold trim.
+    fn on_side_visibility_changed(&mut self, tx: &mut Tx) {
+        let _ = tx;
+    }
     /// External URL of browser panel tab `id`, for the tab context menu's Open/Copy actions.
     fn browser_tab_external_url(&self, id: u64) -> Option<String> {
         let _ = id;
@@ -267,5 +308,11 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     /// Opens browser panel tab `id` in the system browser.
     fn open_browser_tab_externally(&mut self, id: u64, tx: &mut Tx) {
         let _ = (id, tx);
+    }
+    /// Whether stored strip key `key` belongs to the currently active server (returns `false` for
+    /// browser tabs owned by another server while `SideState` remains keyed by bare session ID).
+    fn side_tab_on_active_server(&self, key: &str) -> bool {
+        let _ = key;
+        true
     }
 }

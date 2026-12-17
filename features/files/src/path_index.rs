@@ -7,19 +7,18 @@
 //! per tab. `FilesPane::shared_dirs` holds only `Weak` references, so closing the last tab for a
 //! directory drops its catalog and search index immediately without extra reclaim wiring.
 
+mod batch;
+
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 pub use opencode_search::path_index::{LivePaths, PackedPaths, PathIndex};
-use rune::time::Instant;
-use rune::{Tx, Waker};
+use rune::Waker;
 
-use crate::{
-    DirBatch, FilesHost, FilesPane, SessionFiles, TreeLoad, TreeLoadEffect, TreeLoadEvent,
-    TreeRefresh, TreeRefreshEffect, TreeRefreshEvent,
-};
+pub(crate) use batch::{apply_dir_batch, prepare_root_load};
+use crate::{FilesPane, SessionFiles, TreeLoadEvent, TreeRefresh};
 
 /// Shared empty set so [`SessionFiles::default`] does zero heap allocation for path sets.
 pub(crate) fn empty_path_set() -> Arc<BTreeSet<String>> {
@@ -69,6 +68,12 @@ impl DirKey {
         Self { scope: DirScope::Fixture, dir }
     }
 
+    /// Whether this key belongs to live server `server_base` (ignoring trailing slashes).
+    pub(crate) fn matches_server(&self, server_base: &str) -> bool {
+        let want = server_base.trim_end_matches('/');
+        !want.is_empty() && matches!(&self.scope, DirScope::Live(base) if base == want)
+    }
+
     /// Zero-allocation comparison against a live `(server_base, directory)` pair, matching
     /// [`DirKey::live`] normalization byte for byte.
     pub(crate) fn matches_live(&self, server_base: &str, directory: &str) -> bool {
@@ -98,6 +103,11 @@ impl SessionFiles {
             DirBinding::Shared(dir) => dir.borrow().key.matches_live(server_base, directory),
             DirBinding::Unbound(_) => self.tree_load.is_idle(),
         }
+    }
+
+    /// Whether this session is bound to a server other than `server_base` (unbound returns `false`).
+    pub(crate) fn bound_to_other_server(&self, server_base: &str) -> bool {
+        matches!(&self.dir_binding, DirBinding::Shared(dir) if !dir.borrow().key.matches_server(server_base))
     }
 }
 
@@ -157,6 +167,13 @@ impl DirBinding {
         }
     }
 
+    pub(crate) fn version(&self) -> (usize, u64) {
+        match self {
+            Self::Unbound(paths) => (0, paths.version()),
+            Self::Shared(dir) => (Rc::as_ptr(dir).addr(), dir.borrow().paths.version()),
+        }
+    }
+
     fn shared_rc(&self) -> Option<Rc<RefCell<SharedDir>>> {
         match self {
             Self::Unbound(_) => None,
@@ -165,100 +182,8 @@ impl DirBinding {
     }
 }
 
-fn parent_of(p: &str) -> &str {
-    p.rsplit_once('/').map_or("", |(dir, _)| dir)
-}
-
-fn children_differ<'a>(
-    existing: impl Iterator<Item = &'a str>,
-    rel_dir: &str,
-    listed: &BTreeSet<&str>,
-) -> bool {
-    let mut count = 0usize;
-    for p in existing {
-        if parent_of(p) == rel_dir {
-            if !listed.contains(p) {
-                return true;
-            }
-            count += 1;
-        }
-    }
-    count != listed.len()
-}
-
-/// Merges one successfully listed directory's direct children into `(files, dirs, listed)`,
-/// rebuilding `known_files` / mutating `known_dirs` only when their entries actually differ.
-/// Returns `(dirs_changed, files_changed, removed_dirs)`.
-fn merge_into_sets(
-    known_files: &mut Arc<PackedPaths>,
-    known_dirs: &mut Arc<BTreeSet<String>>,
-    listed_dirs_set: &mut BTreeSet<String>,
-    rel_dir: &str,
-    entries: Vec<(String, bool)>,
-) -> (bool, bool, Vec<String>) {
-    let mut listed_files: BTreeSet<&str> = BTreeSet::new();
-    let mut listed_dirs: BTreeSet<&str> = BTreeSet::new();
-    for (path, is_dir) in &entries {
-        if *is_dir {
-            listed_dirs.insert(path.as_str());
-        } else {
-            listed_files.insert(path.as_str());
-        }
-    }
-    let files_diff = children_differ(known_files.iter(), rel_dir, &listed_files);
-    let dirs_diff = children_differ(known_dirs.iter().map(String::as_str), rel_dir, &listed_dirs);
-    if !files_diff && !dirs_diff {
-        return (false, false, Vec::new());
-    }
-    let mut removed_dirs = Vec::new();
-    let mut dirs_changed = false;
-    if dirs_diff {
-        let dirs_mut = Arc::make_mut(known_dirs);
-        removed_dirs.extend(
-            dirs_mut
-                .iter()
-                .filter(|d| parent_of(d) == rel_dir && !listed_dirs.contains(d.as_str()))
-                .cloned(),
-        );
-        let before_dirs = dirs_mut.len();
-        dirs_mut.retain(|d| parent_of(d) != rel_dir || listed_dirs.contains(d.as_str()));
-        for dead in &removed_dirs {
-            let prefix = format!("{dead}/");
-            dirs_mut.retain(|d| d != dead && !d.starts_with(&prefix));
-            listed_dirs_set.retain(|d| d != dead && !d.starts_with(&prefix));
-        }
-        dirs_changed = dirs_mut.len() != before_dirs;
-        for path in &listed_dirs {
-            if !dirs_mut.contains(*path) {
-                dirs_changed |= dirs_mut.insert((*path).to_owned());
-            }
-        }
-    }
-    let mut files_changed = false;
-    if files_diff || !removed_dirs.is_empty() {
-        let dead_prefixes: Vec<String> = removed_dirs.iter().map(|d| format!("{d}/")).collect();
-        if files_diff || dead_prefixes.iter().any(|p| known_files.has_prefix(p)) {
-            let keep = |f: &str| {
-                (parent_of(f) != rel_dir || listed_files.contains(f))
-                    && !dead_prefixes.iter().any(|p| f.starts_with(p))
-            };
-            if let Some(next) = known_files.merge_sorted(keep, listed_files.iter().copied()) {
-                *known_files = if next.is_empty() { PackedPaths::empty_arc() } else { Arc::new(next) };
-                files_changed = true;
-            }
-        }
-    }
-    (dirs_changed, files_changed, removed_dirs)
-}
-
-fn prune_removed_from_session(ws: &mut SessionFiles, removed_dirs: &[String]) -> bool {
-    let before = ws.expanded_dirs.len();
-    for dead in removed_dirs {
-        let prefix = format!("{dead}/");
-        ws.listed_dirs.retain(|d| d != dead && !d.starts_with(&prefix));
-        ws.expanded_dirs.retain(|d| d != dead && !d.starts_with(&prefix));
-    }
-    ws.expanded_dirs.len() != before
+fn pack_or_empty(paths: PackedPaths) -> Arc<PackedPaths> {
+    if paths.is_empty() { PackedPaths::empty_arc() } else { Arc::new(paths) }
 }
 
 /// RAII guard restoring every sibling session's `known_files`/`known_dirs` `Arc` clones even if
@@ -326,6 +251,129 @@ fn mutate_shared_sets<R>(
 }
 
 impl FilesPane {
+    /// Detaches `sid` from its current workspace catalog, drops cached documents/previews off the
+    /// UI thread, and forgets pending reads/fetches so stale workspace contents never leak across
+    /// a server or directory rebind. Returns `true` if `sid` held any PDF entries to close.
+    pub(crate) fn clear_session_binding(&mut self, sid: &str, clear_expanded: bool) -> bool {
+        self.reads.forget_session(sid);
+        self.forget_video_auth_session(sid);
+        if let Some(prev) = self.find_fetches.remove(sid) {
+            prev.cancel();
+            crate::shrink_if_empty(&mut self.find_fetches);
+        }
+        self.mounted_image_pins.retain(|(s, _)| s != sid);
+        self.pending_mounted_images.borrow_mut().retain(|(s, _)| s != sid);
+        self.clear_script_pins(sid);
+        if self.shown.as_ref().is_some_and(|(s, _)| s == sid) {
+            self.shown = None;
+        }
+        if self.shown_watched.as_ref().is_some_and(|(s, _)| s == sid) {
+            self.shown_watched = None;
+        }
+        self.shown_visible.retain(|(s, _)| s != sid);
+        self.last_vis_stamp.set(None);
+        let mut had_pdfs = false;
+        if let Some(ws) = self.sessions.get_mut(sid) {
+            ws.known_files = PackedPaths::empty_arc();
+            ws.known_dirs = empty_path_set();
+            ws.listed_dirs.clear();
+            if clear_expanded {
+                ws.expanded_dirs.clear();
+            }
+            ws.dir_binding = DirBinding::default();
+            ws.search = crate::Search::Idle;
+            ws.highlighted_filter_path = None;
+            ws.clear_filtered_cache();
+            for (_, mut doc) in ws.docs.drain() {
+                doc.release_buffers_off_ui();
+            }
+            for (_, img) in ws.images.drain() {
+                img.drop_pixels_off_ui();
+            }
+            for (_, table) in ws.tables.drain() {
+                ws.table_find.forget(&table);
+                opencode_code_view::drop_off_ui(table);
+            }
+            for (_, page) in ws.html.drain() {
+                ws.html_find.forget(&page);
+                opencode_code_view::drop_off_ui(page);
+            }
+            had_pdfs = !ws.pdfs.is_empty();
+            let pdf_bytes: Vec<_> = ws.pdfs.drain().filter_map(|(_, p)| p.bytes).collect();
+            if !pdf_bytes.is_empty() {
+                opencode_code_view::drop_off_ui(pdf_bytes);
+            }
+            ws.diagram.clear_all();
+            ws.diagram_find = Default::default();
+            ws.md.clear();
+            ws.videos.clear();
+            ws.code_paths.clear();
+            ws.evicted_images.clear();
+            ws.evicted_previews.clear();
+            ws.evicted_docs.clear();
+            ws.doc_last_used.clear();
+            ws.pending_jump.clear();
+            ws.link_opens.clear();
+            ws.tab_opened.clear();
+            ws.script_loaded.clear();
+            ws.recent.clear();
+            ws.docs_rev = ws.docs_rev.wrapping_add(1);
+            ws.tree_load.step(TreeLoadEvent::Reset);
+            ws.tree_refresh = TreeRefresh::Idle;
+            ws.tree_load_gen = ws.tree_load_gen.wrapping_add(1).max(1);
+            ws.tree_refresh_gen = ws.tree_refresh_gen.wrapping_add(1).max(1);
+        }
+        crate::markdown::evict_session(sid);
+        self.maybe_drop_image_cache();
+        self.prune_dead_shared_dirs();
+        had_pdfs
+    }
+
+    /// Discards unbound catalog sets, orphaned reads, and pre-loaded evictable docs before a
+    /// session's first live bind while preserving pre-open UI intent (`tab_opened`, `md`
+    /// source mode, `pending_jump`, `link_opens`, `expanded_dirs`), `Loading` placeholders,
+    /// and plugin-owned `Workspace.OpenDocument` entries.
+    fn prune_unbound_for_live(&mut self, sid: &str) {
+        self.reads.forget_session(sid);
+        self.forget_video_auth_session(sid);
+        if let Some(prev) = self.find_fetches.remove(sid) {
+            prev.cancel();
+            crate::shrink_if_empty(&mut self.find_fetches);
+        }
+        let Some(ws) = self.sessions.get_mut(sid) else { return };
+        ws.known_files = PackedPaths::empty_arc();
+        ws.known_dirs = empty_path_set();
+        ws.listed_dirs.clear();
+        ws.search = crate::Search::Idle;
+        ws.clear_filtered_cache();
+        let stale: Vec<String> = ws
+            .docs
+            .iter()
+            .filter(|(p, d)| ws.is_evictable_owner(p) && !d.content().is_loading())
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in &stale {
+            if let Some(mut doc) = ws.docs.remove(path) {
+                doc.release_buffers_off_ui();
+            }
+            ws.remove_image(path);
+            ws.clear_derived_previews(path);
+            ws.code_paths.remove(path);
+            ws.evicted_previews.remove(path);
+            ws.evicted_docs.remove(path);
+            ws.doc_last_used.remove(path);
+            ws.videos.remove(path);
+            if let Some(bytes) = ws.pdfs.remove(path).and_then(|p| p.bytes) {
+                opencode_code_view::drop_off_ui(bytes);
+            }
+            crate::markdown::evict_doc(sid, path);
+        }
+        if !stale.is_empty() {
+            ws.docs_rev = ws.docs_rev.wrapping_add(1);
+        }
+        self.maybe_drop_image_cache();
+    }
+
     /// Drops expired `Weak` entries from `shared_dirs` once the last tab for a directory closes.
     pub(crate) fn prune_dead_shared_dirs(&mut self) {
         self.shared_dirs.retain(|_, w| w.strong_count() > 0);
@@ -345,20 +393,10 @@ impl FilesPane {
             // so files from the previous workspace cannot leak into the new `SharedDir`, and bump
             // load/refresh generations so obsolete in-flight replies cannot clobber the new target.
             let dir_changed = old_rc.borrow().key.dir != key.dir;
-            if let Some(ws) = self.sessions.get_mut(sid) {
-                ws.known_files = PackedPaths::empty_arc();
-                ws.known_dirs = empty_path_set();
-                ws.listed_dirs.clear();
-                if dir_changed {
-                    ws.expanded_dirs.clear();
-                }
-                ws.dir_binding = DirBinding::default();
-                ws.tree_load.step(TreeLoadEvent::Reset);
-                ws.tree_refresh = TreeRefresh::Idle;
-                ws.tree_load_gen = ws.tree_load_gen.wrapping_add(1).max(1);
-                ws.tree_refresh_gen = ws.tree_refresh_gen.wrapping_add(1).max(1);
-            }
             drop(old_rc);
+            self.clear_session_binding(sid, dir_changed);
+        } else if matches!(&key.scope, DirScope::Live(base) if !base.is_empty()) {
+            self.prune_unbound_for_live(sid);
         }
         self.prune_dead_shared_dirs();
         let existing = self.shared_dirs.get(&key).and_then(std::rc::Weak::upgrade);
@@ -371,13 +409,14 @@ impl FilesPane {
             let hydrated = shared.root_listed();
             drop(shared);
             ws.dir_binding = DirBinding::Shared(rc);
+            ws.clear_filtered_cache();
             return hydrated;
         }
         let files = Arc::clone(&ws.known_files);
         let dirs = Arc::clone(&ws.known_dirs);
         let mut shared = SharedDir::new(key.clone(), files, dirs);
         if !ws.listed_dirs.is_empty() {
-            shared.listed_dirs = ws.listed_dirs.clone();
+            shared.listed_dirs.clone_from(&ws.listed_dirs);
         }
         if !shared.known_files.is_empty() {
             shared.reindex(self.waker.as_ref());
@@ -385,6 +424,7 @@ impl FilesPane {
         let rc = Rc::new(RefCell::new(shared));
         self.shared_dirs.insert(key, Rc::downgrade(&rc));
         ws.dir_binding = DirBinding::Shared(rc);
+        ws.clear_filtered_cache();
         false
     }
 
@@ -399,84 +439,56 @@ impl FilesPane {
         }
     }
 
+    fn mutate_session_known_files(
+        &mut self,
+        sid: &str,
+        mark_root_listed: bool,
+        next_for: impl FnOnce(&PackedPaths, bool) -> Option<Arc<PackedPaths>>,
+    ) -> bool {
+        let waker = self.waker.clone();
+        if let Some(rc) = self.sessions.get(sid).and_then(|ws| ws.dir_binding.shared_rc()) {
+            let next = {
+                let d = rc.borrow();
+                next_for(&d.known_files, d.listed_dirs.contains(""))
+            };
+            let Some(next) = next else { return false };
+            let (siblings, ()) = mutate_shared_sets(self, &rc, |d| {
+                d.known_files = next;
+                if mark_root_listed {
+                    d.listed_dirs.insert(String::new());
+                }
+                d.reindex(waker.as_ref());
+            });
+            self.rebuild_sibling_trees(sid, siblings);
+            return true;
+        }
+        if let Some(ws) = self.sessions.get_mut(sid)
+            && let Some(next) = next_for(&ws.known_files, false)
+        {
+            ws.known_files = next;
+            ws.reindex(waker.as_ref());
+            return true;
+        }
+        false
+    }
+
     /// Replaces `known_files` for `sid` (and any sibling tab sharing its directory, e.g. fixture
     /// mode) and rebuilds the shared [`PathIndex`] once.
     pub(crate) fn replace_known_files(&mut self, sid: &str, files: BTreeSet<String>) {
-        let new_arc = if files.is_empty() {
-            PackedPaths::empty_arc()
-        } else {
-            Arc::new(PackedPaths::from_btree(&files))
-        };
-        let waker = self.waker.clone();
-        if let Some(rc) = self.sessions.get(sid).and_then(|ws| ws.dir_binding.shared_rc()) {
-            let (siblings, changed) = mutate_shared_sets(self, &rc, |d| {
-                if *d.known_files == *new_arc && d.listed_dirs.contains("") {
-                    return false;
-                }
-                d.known_files = new_arc;
-                d.listed_dirs.insert(String::new());
-                d.reindex(waker.as_ref());
-                true
-            });
-            if changed {
-                self.rebuild_sibling_trees(sid, siblings);
-            }
-            return;
-        }
-        if let Some(ws) = self.sessions.get_mut(sid) {
-            ws.known_files = new_arc;
-            ws.reindex(waker.as_ref());
-        }
+        let new_arc = if files.is_empty() { PackedPaths::empty_arc() } else { Arc::new(PackedPaths::from_btree(&files)) };
+        self.mutate_session_known_files(sid, true, |cur, root_listed| {
+            (!root_listed || *cur != *new_arc).then_some(new_arc)
+        });
     }
 
     /// Inserts `path` into `sid`'s (shared) `known_files`, reindexing once on change.
     pub(crate) fn insert_known_file(&mut self, sid: &str, path: String) -> bool {
-        let waker = self.waker.clone();
-        if let Some(rc) = self.sessions.get(sid).and_then(|ws| ws.dir_binding.shared_rc()) {
-            let Some(next) = rc.borrow().known_files.with_inserted(&path) else {
-                return false;
-            };
-            let next = Arc::new(next);
-            let (siblings, ()) = mutate_shared_sets(self, &rc, |d| {
-                d.known_files = next;
-                d.reindex(waker.as_ref());
-            });
-            self.rebuild_sibling_trees(sid, siblings);
-            return true;
-        }
-        if let Some(ws) = self.sessions.get_mut(sid)
-            && let Some(next) = ws.known_files.with_inserted(&path)
-        {
-            ws.known_files = Arc::new(next);
-            ws.reindex(waker.as_ref());
-            return true;
-        }
-        false
+        self.mutate_session_known_files(sid, false, |cur, _| cur.with_inserted(&path).map(Arc::new))
     }
 
     /// Removes `path` from `sid`'s (shared) `known_files`, reindexing once on change.
     pub(crate) fn remove_known_file(&mut self, sid: &str, path: &str) -> bool {
-        let waker = self.waker.clone();
-        if let Some(rc) = self.sessions.get(sid).and_then(|ws| ws.dir_binding.shared_rc()) {
-            let Some(next) = rc.borrow().known_files.with_removed(path) else {
-                return false;
-            };
-            let next = if next.is_empty() { PackedPaths::empty_arc() } else { Arc::new(next) };
-            let (siblings, ()) = mutate_shared_sets(self, &rc, |d| {
-                d.known_files = next;
-                d.reindex(waker.as_ref());
-            });
-            self.rebuild_sibling_trees(sid, siblings);
-            return true;
-        }
-        if let Some(ws) = self.sessions.get_mut(sid)
-            && let Some(next) = ws.known_files.with_removed(path)
-        {
-            ws.known_files = if next.is_empty() { PackedPaths::empty_arc() } else { Arc::new(next) };
-            ws.reindex(waker.as_ref());
-            return true;
-        }
-        false
+        self.mutate_session_known_files(sid, false, |cur, _| cur.with_removed(path).map(pack_or_empty))
     }
 
     /// Read-only check so `poll_files` skips `files_mut()` when no worker build is in flight.
@@ -509,255 +521,4 @@ impl FilesPane {
         }
         changed
     }
-}
-
-/// Binds `session_id` to `(server_base, directory)`, hydrating immediately from any sibling tab's
-/// ready [`SharedDir`] or stepping `tree_load` and returning the fresh batch generation to spawn.
-pub(crate) fn prepare_root_load(
-    pane: &mut FilesPane,
-    session_id: &str,
-    server_base: &str,
-    directory: &str,
-    event: TreeLoadEvent,
-) -> Option<u64> {
-    let dir_key = DirKey::live(server_base, directory);
-    if pane.bind_session_dir(session_id, dir_key) {
-        let ws = pane.sessions.entry(session_id.to_owned()).or_default();
-        if !ws.tree_load.is_ready() {
-            ws.tree_load.step(TreeLoadEvent::Loaded);
-            ws.rebuild_tree();
-        }
-        return None;
-    }
-    let ws = pane.sessions.entry(session_id.to_owned()).or_default();
-    let effective = match event {
-        TreeLoadEvent::Poll(now) if ws.tree_load.is_idle() => TreeLoadEvent::RequestLive(now),
-        other => other,
-    };
-    if ws.tree_load.step(effective) == TreeLoadEffect::FetchRoot {
-        ws.tree_load_gen = ws.tree_load_gen.wrapping_add(1).max(1);
-        Some(ws.tree_load_gen)
-    } else {
-        None
-    }
-}
-
-/// Applies a completed [`DirBatch`] onto its session and mirrors the single shared catalog and
-/// [`PathIndex`] across every other open tab bound to the same `(server, directory)`.
-pub(crate) fn apply_dir_batch(host: &mut dyn FilesHost, batch: DirBatch, tx: &mut Tx) -> bool {
-    let has_root = batch.results.iter().any(|(rel, _)| rel.is_empty());
-    // Reject obsolete replies if the session switched servers or workspace directory in flight,
-    // releasing any matching in-flight load/refresh slot so the tree can never stick on Loading.
-    if let Some(ref batch_key) = batch.dir_key {
-        let current_key = host
-            .live_server()
-            .zip(host.session_directory(&batch.session_id).filter(|d| !d.is_empty()))
-            .map(|(srv, dir)| DirKey::live(&srv.base, dir));
-        if current_key.as_ref() != Some(batch_key) {
-            let (rel_load, rel_ref) = host.files().sessions.get(&batch.session_id).map_or((false, false), |ws| (
-                !batch.is_refresh && has_root && batch.generation != 0
-                    && batch.generation == ws.tree_load_gen && matches!(ws.tree_load, TreeLoad::Loading { .. }),
-                batch.is_refresh && batch.generation != 0 && batch.generation == ws.tree_refresh_gen
-                    && matches!(ws.tree_refresh, TreeRefresh::Running { .. } | TreeRefresh::RunningStale { .. }),
-            ));
-            if let Some(ws) = (rel_load || rel_ref).then(|| host.files_mut().sessions.get_mut(&batch.session_id)).flatten() {
-                if rel_load { ws.tree_load.step(TreeLoadEvent::CancelLoading); }
-                if rel_ref { ws.tree_refresh.step(TreeRefreshEvent::Cancel); }
-            }
-            if rel_load && current_key.is_some()
-                && host.files_tree_shown_session().as_deref() == Some(batch.session_id.as_str())
-            {
-                crate::ops::ensure_workspace_files(host, &batch.session_id);
-                if host.files().sessions.get(&batch.session_id).is_some_and(|w| w.tree_load.is_ready()) {
-                    tx.instant();
-                    return true;
-                }
-            }
-            return false;
-        }
-    }
-    let now = Instant::now();
-    let has_failed_root = batch
-        .results
-        .iter()
-        .any(|(rel, entries)| rel.is_empty() && entries.is_none());
-    let tree_visible = has_failed_root
-        && host.files_tree_shown_session().as_deref() == Some(batch.session_id.as_str());
-    let pane = host.files_mut();
-    if !pane.sessions.contains_key(&batch.session_id) {
-        return false;
-    }
-    if let Some(key) = batch.dir_key {
-        pane.bind_session_dir(&batch.session_id, key);
-    }
-    let waker = pane.waker.clone();
-    let shared_rc = pane
-        .sessions
-        .get(&batch.session_id)
-        .and_then(|ws| ws.dir_binding.shared_rc());
-
-    let mut root_succeeded = false;
-    let mut root_failed = false;
-    let mut succeeded_dirs: Vec<String> = Vec::new();
-    let mut ok_batches: Vec<(String, Vec<(String, bool)>)> = Vec::new();
-    for (rel_dir, maybe_entries) in batch.results {
-        match maybe_entries {
-            None => {
-                if rel_dir.is_empty() {
-                    root_failed = true;
-                }
-            }
-            Some(entries) => {
-                if rel_dir.is_empty() {
-                    root_succeeded = true;
-                }
-                succeeded_dirs.push(rel_dir.clone());
-                ok_batches.push((rel_dir, entries));
-            }
-        }
-    }
-
-    let (siblings, dirs_changed, files_changed, all_removed) = if ok_batches.is_empty() {
-        (vec![batch.session_id.clone()], false, false, Vec::new())
-    } else if let Some(rc) = shared_rc {
-        let union_expanded: HashSet<String> = if batch.is_refresh && root_succeeded {
-            pane.sessions
-                .values()
-                .filter(|ws| matches!(&ws.dir_binding, DirBinding::Shared(d) if Rc::ptr_eq(d, &rc)))
-                .flat_map(|ws| ws.expanded_dirs.iter().cloned())
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        let (siblings, (d_chg, f_chg, removed)) = mutate_shared_sets(pane, &rc, |d| {
-            let mut d_chg = false;
-            let mut f_chg = false;
-            let mut removed = Vec::new();
-            for (rel_dir, entries) in ok_batches {
-                d.listed_dirs.insert(rel_dir.clone());
-                let (dc, fc, rem) = merge_into_sets(
-                    &mut d.known_files,
-                    &mut d.known_dirs,
-                    &mut d.listed_dirs,
-                    &rel_dir,
-                    entries,
-                );
-                d_chg |= dc;
-                f_chg |= fc;
-                removed.extend(rem);
-            }
-            if batch.is_refresh && root_succeeded {
-                d.listed_dirs.retain(|dir| dir.is_empty() || union_expanded.contains(dir));
-            }
-            if f_chg {
-                d.reindex(waker.as_ref());
-            }
-            (d_chg, f_chg, removed)
-        });
-        (siblings, d_chg, f_chg, removed)
-    } else {
-        let Some(ws) = pane.sessions.get_mut(&batch.session_id) else {
-            return false;
-        };
-        let mut d_chg = false;
-        let mut f_chg = false;
-        let mut removed = Vec::new();
-        for (rel_dir, entries) in ok_batches {
-            let (dc, fc, rem) = merge_into_sets(
-                &mut ws.known_files,
-                &mut ws.known_dirs,
-                &mut ws.listed_dirs,
-                &rel_dir,
-                entries,
-            );
-            d_chg |= dc;
-            f_chg |= fc;
-            removed.extend(rem);
-        }
-        if f_chg {
-            ws.reindex(waker.as_ref());
-        }
-        (vec![batch.session_id.clone()], d_chg, f_chg, removed)
-    };
-
-    let mut wake_delay = None;
-    let origin_clean_refresh = if batch.is_refresh {
-        if let Some(ws) = pane.sessions.get_mut(&batch.session_id)
-            && batch.generation != 0
-            && batch.generation == ws.tree_refresh_gen
-        {
-            match ws.tree_refresh.step(TreeRefreshEvent::Finished(now)) {
-                TreeRefreshEffect::WakeAfter(d) => {
-                    wake_delay = Some(d);
-                    false
-                }
-                _ => root_succeeded,
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
-    let mut any_tree_changed = false;
-    let mut any_became_failed = false;
-    let succeeded_set: HashSet<&str> = succeeded_dirs.iter().map(String::as_str).collect();
-    for sid in siblings {
-        let is_origin = sid == batch.session_id;
-        let Some(ws) = pane.sessions.get_mut(&sid) else {
-            continue;
-        };
-        let mut newly_listed = false;
-        for rel in &succeeded_dirs {
-            newly_listed |= ws.listed_dirs.insert(rel.clone());
-        }
-        let expanded_changed = prune_removed_from_session(ws, &all_removed);
-        let mut became_ready = false;
-        if root_succeeded && !ws.tree_load.is_ready() {
-            ws.tree_load.step(TreeLoadEvent::Loaded);
-            became_ready = true;
-        }
-        if is_origin
-            && !batch.is_refresh
-            && root_failed
-            && batch.generation != 0
-            && batch.generation == ws.tree_load_gen
-            && !ws.tree_load.is_ready()
-        {
-            let was_failed = ws.tree_load.is_failed();
-            if let TreeLoadEffect::WakeAfter(d) = ws.tree_load.step(TreeLoadEvent::Failed(now))
-                && tree_visible
-            {
-                wake_delay = Some(wake_delay.map_or(d, |cur| cur.min(d)));
-            }
-            any_became_failed |= !was_failed && ws.tree_load.is_failed();
-        }
-        if batch.is_refresh && root_succeeded {
-            ws.listed_dirs.retain(|d| d.is_empty() || ws.expanded_dirs.contains(d));
-        }
-        if !is_origin
-            && origin_clean_refresh
-            && ws.expanded_dirs.iter().all(|e| succeeded_set.contains(e.as_str()))
-        {
-            // Sibling tab's entire visible tree was just refreshed cleanly (no trailing stale
-            // refresh pending on origin): reset `Stale` to `Cooldown` to skip redundant rescans.
-            ws.tree_refresh.step(TreeRefreshEvent::Synced(now));
-        }
-        let rebuild = became_ready
-            || (ws.tree_load.is_ready()
-                && (dirs_changed || files_changed || expanded_changed || (is_origin && newly_listed)));
-        if rebuild {
-            ws.rebuild_tree();
-            any_tree_changed = true;
-        }
-    }
-    if let Some(d) = wake_delay {
-        tx.wake_after(d);
-    }
-    if any_tree_changed || any_became_failed {
-        tx.instant();
-        return true;
-    }
-    false
 }

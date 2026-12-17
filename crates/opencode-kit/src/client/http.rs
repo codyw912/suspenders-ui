@@ -4,13 +4,15 @@
 //! answer only counts when it has the type OpenCode gives it: JSON for its API, a download for a
 //! file's bytes. Anything else is a [`WireError`] that says what answered instead.
 
-use std::{io::Read, time::Duration};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Read;
+use std::time::Duration;
 
 use rune_core::time::Instant;
 use serde_json::Value;
 
 use super::Server;
-use crate::wire_error::{WireError, WireKind, explanation, is_json, transport};
+use crate::wire_error::{WireError, WireKind, explanation, is_json, parse_retry_after, transport};
 
 /// A response as it came, its body read.
 pub(crate) struct Answer {
@@ -49,6 +51,13 @@ fn inline_limit(path: &str) -> u64 {
 /// a reused connection is never one the server has already closed.
 const IDLE_REUSE: Duration = Duration::from_secs(4);
 
+/// Maximum idle kept-alive connections retained per [`Server`] agent (vs `ureq`'s `10` total /
+/// `3` per host defaults). Each server targets a single host and streams events over a separate
+/// SSE socket, so 2 idle sockets keep concurrent RPCs warm while bounding idle `~60 KiB` rustls
+/// pools across multi-server workspaces.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_IDLE_CONNECTIONS_PER_SERVER: usize = 2;
+
 /// Whether `base` names this machine, where no proxy belongs: a `HTTP_PROXY` set for the web
 /// would otherwise send the local server's (and a tunnel's) requests away.
 pub(crate) fn loopback(base: &str) -> bool {
@@ -65,7 +74,14 @@ pub(crate) fn loopback(base: &str) -> bool {
 /// The agent a server's requests share (connections kept alive between them). A plain `http://`
 /// base (the local server) reads no certificate store (`net_trust::agent_config_for`).
 pub(crate) fn agent_for(base: &str) -> ureq::Agent {
-    let config = net_trust::agent_config_for(base).http_status_as_error(false).max_redirects(0).max_idle_age(IDLE_REUSE);
+    let config = net_trust::agent_config_for(base)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_idle_age(IDLE_REUSE);
+    #[cfg(not(target_arch = "wasm32"))]
+    let config = config
+        .max_idle_connections(MAX_IDLE_CONNECTIONS_PER_SERVER)
+        .max_idle_connections_per_host(MAX_IDLE_CONNECTIONS_PER_SERVER);
     let config = if loopback(base) { config.proxy(None) } else { config };
     net_trust::build_agent(config.build())
 }
@@ -84,37 +100,78 @@ impl Server {
         }
     }
 
+    /// Approximate Rust-heap bytes retained by this server's lazily initialized HTTP agent
+    /// metadata (`0` if already visited via `seen`).
+    ///
+    /// Reports only the live `OnceLock`, cached base-URL string, and `ureq::config::Config`
+    /// allocations without charging flat per-connection guesses; live TLS transport buffers are
+    /// tracked separately in `net_trust::estimated_pool_bytes()`.
+    pub fn estimated_agent_bytes(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        if !seen.insert(std::sync::Arc::as_ptr(&self.agent) as usize) {
+            return 0;
+        }
+        let base_cell = std::mem::size_of::<std::sync::OnceLock<(String, ureq::Agent)>>();
+        let Some((cached_base, _agent)) = self.agent.get() else {
+            return base_cell;
+        };
+        let base = base_cell.saturating_add(cached_base.capacity());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            base.saturating_add(std::mem::size_of::<ureq::config::Config>())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            base
+        }
+    }
+
     /// One request: `body` sent as JSON when there is one, `timeout` for the whole exchange.
     pub(crate) fn exchange(&self, method: &'static str, path: &str, body: Option<&[u8]>, timeout: Option<Duration>, headers: &[(&str, &str)]) -> Result<Answer, WireError> {
         self.exchange_with_limit(method, path, body, timeout, headers, inline_limit(path))
     }
 
     pub(crate) fn exchange_with_limit(&self, method: &'static str, path: &str, body: Option<&[u8]>, timeout: Option<Duration>, headers: &[(&str, &str)], limit: u64) -> Result<Answer, WireError> {
-        let url = format!("{}{path}", self.base);
+        let url = self.endpoint_url(path);
         let fail = |kind| WireError::new(method, path, kind);
         let a = self.agent();
         let sent = match (method, body) {
-            ("GET", _) => self.dress(a.get(url), headers, timeout).call(),
-            ("HEAD", _) => self.dress(a.head(url), headers, timeout).call(),
-            ("DELETE", None) => self.dress(a.delete(url), headers, timeout).call(),
-            ("DELETE", Some(b)) => self.dress(a.delete(url).force_send_body(), headers, timeout).header("Content-Type", "application/json").send(b),
-            ("PATCH", b) => self.dress(a.patch(url), headers, timeout).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
-            ("PUT", b) => self.dress(a.put(url), headers, timeout).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
-            (_, b) => self.dress(a.post(url), headers, timeout).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
+            ("GET", _) => self.dress_with_limit(a.get(url), headers, timeout, limit).call(),
+            ("HEAD", _) => self.dress_with_limit(a.head(url), headers, timeout, limit).call(),
+            ("DELETE", None) => self.dress_with_limit(a.delete(url), headers, timeout, limit).call(),
+            ("DELETE", Some(b)) => self.dress_with_limit(a.delete(url).force_send_body(), headers, timeout, limit).header("Content-Type", "application/json").send(b),
+            ("PATCH", b) => self.dress_with_limit(a.patch(url), headers, timeout, limit).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
+            ("PUT", b) => self.dress_with_limit(a.put(url), headers, timeout, limit).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
+            (_, b) => self.dress_with_limit(a.post(url), headers, timeout, limit).header("Content-Type", "application/json").send(b.unwrap_or(&b"{}"[..])),
         };
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut resp = sent.map_err(|e| fail(transport(e)))?;
         let first_byte = Instant::now();
         let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
         let (status, content_type, location) = (resp.status().as_u16(), header("content-type").unwrap_or_default(), header("location"));
+        let retry_after = Answer::parse_retry_after(resp.headers());
+        #[cfg(target_arch = "wasm32")]
+        if matches!(status, 401 | 403) {
+            super::web::handle_auth_status(self, status, path == "/api/info");
+        }
         // An error's body is only its explanation: a little of it is enough.
         let length = header("content-length").and_then(|s| s.parse::<u64>().ok());
+        let has_content_encoding = header("content-encoding").is_some();
         let body = if method == "HEAD" {
             Vec::new()
         } else if status >= 300 {
-            let mut bytes = Vec::new();
-            // The status remains authoritative even if its explanation is oversized or cut short.
-            resp.body_mut().as_reader().take(64 << 10).read_to_end(&mut bytes).ok();
-            bytes
+            #[cfg(target_arch = "wasm32")]
+            {
+                let (mut bytes, _) = resp.into_body().into_parts();
+                bytes.truncate(64 << 10);
+                bytes
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut bytes = Vec::new();
+                // The status remains authoritative even if its explanation is oversized or cut short.
+                resp.body_mut().as_reader().take(64 << 10).read_to_end(&mut bytes).ok();
+                bytes
+            }
         } else if is_message_route(path) && is_json(&content_type) {
             // An indefinite or large page may be a single enormous tool text string. Probe up to
             // the inline tool text budget first so giant text outputs still refuse early into
@@ -123,27 +180,66 @@ impl Server {
             let declared_large = length.is_some_and(|n| n > limit);
             let probe_budget = (2 << 20) + (64 << 10);
             let probe = match length {
-                Some(n) if n <= limit && n <= probe_budget && header("content-encoding").is_none() => limit,
+                Some(n) if n <= limit && n <= probe_budget && !has_content_encoding => limit,
                 Some(n) if n > limit => 8 << 10,
                 _ => probe_budget,
             };
-            let mut reader = resp.body_mut().as_reader();
-            let mut bytes = Vec::new();
-            #[cfg(not(target_arch="wasm32"))]
-            let read = |e| fail(crate::wire_error::read_failure(e));
-            #[cfg(target_arch="wasm32")]
-            let read = |e:std::io::Error| fail(WireKind::Dropped(e.to_string()));
-            (&mut reader).take(probe).read_to_end(&mut bytes).map_err(read)?;
-            if bytes.len() as u64 == probe && let Some(kind) = super::output_head::partial(&bytes)
-                && (declared_large || matches!(kind, WireKind::PartialOutput {at_least, ..} if at_least > 2 << 20)) {
-                return Err(fail(kind));
+            #[cfg(target_arch = "wasm32")]
+            {
+                // Move `ureq_web::Body`'s owned `Vec<u8>` directly without wrapping in `Cursor`
+                // and copying into a second doubling buffer (`-8-16 MB` Wasm peak on `/message`).
+                let (bytes, exceeded) = resp.into_body().into_parts();
+                let probe_len = usize::try_from(probe).unwrap_or(usize::MAX).min(bytes.len());
+                if (probe_len as u64 == probe || declared_large || exceeded.is_some())
+                    && let Some(kind) = super::output_head::partial(&bytes[..probe_len])
+                    && (declared_large || exceeded.is_some() || matches!(kind, WireKind::PartialOutput { at_least, .. } if at_least > 2 << 20))
+                {
+                    return Err(fail(kind));
+                }
+                if declared_large {
+                    return Err(fail(WireKind::TooLarge { limit, length }));
+                }
+                if let Some(exceeded_limit) = exceeded {
+                    return Err(fail(
+                        super::output_head::partial(&bytes)
+                            .unwrap_or(WireKind::TooLarge { limit: exceeded_limit.min(limit), length }),
+                    ));
+                }
+                if bytes.len() as u64 > limit {
+                    return Err(fail(
+                        super::output_head::partial(&bytes)
+                            .unwrap_or(WireKind::TooLarge { limit, length: None }),
+                    ));
+                }
+                bytes
             }
-            if declared_large {return Err(fail(WireKind::TooLarge {limit,length}));}
-            if bytes.len() as u64 == probe {
-                reader.take(limit+1-probe).read_to_end(&mut bytes).map_err(read)?;
-                if bytes.len() as u64 > limit {return Err(fail(super::output_head::partial(&bytes).unwrap_or(WireKind::TooLarge{limit,length:None})));}
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut reader = resp.body_mut().as_reader();
+                let reserve = if declared_large {
+                    8 << 10
+                } else {
+                    length.map_or(0, |n| usize::try_from(n.min(limit)).unwrap_or(0))
+                };
+                let mut bytes = Vec::with_capacity(reserve);
+                let read = |e| fail(crate::wire_error::read_failure(e));
+                (&mut reader).take(probe).read_to_end(&mut bytes).map_err(read)?;
+                if bytes.len() as u64 == probe && let Some(kind) = super::output_head::partial(&bytes)
+                    && (declared_large || matches!(kind, WireKind::PartialOutput { at_least, .. } if at_least > 2 << 20))
+                {
+                    return Err(fail(kind));
+                }
+                if declared_large {
+                    return Err(fail(WireKind::TooLarge { limit, length }));
+                }
+                if bytes.len() as u64 == probe {
+                    reader.take(limit + 1 - probe).read_to_end(&mut bytes).map_err(read)?;
+                    if bytes.len() as u64 > limit {
+                        return Err(fail(super::output_head::partial(&bytes).unwrap_or(WireKind::TooLarge { limit, length: None })));
+                    }
+                }
+                bytes
             }
-            bytes
         } else {
             if length.is_some_and(|n| n > limit) {
                 return Err(fail(WireKind::TooLarge { limit, length }));
@@ -151,6 +247,16 @@ impl Server {
             // ureq enforces the limit on decoded bytes, not just the advertised transfer length.
             resp.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| fail(transport(e)))?
         };
+        if status == 429 && body.is_empty() && let Some(delay) = retry_after {
+            let secs = delay.as_secs().max(1);
+            return Ok(Answer {
+                status,
+                content_type: "text/plain".to_owned(),
+                location,
+                body: format!("Rate limited; retry after {secs}s").into_bytes(),
+                first_byte,
+            });
+        }
         Ok(Answer { status, content_type, location, body, first_byte })
     }
 
@@ -198,9 +304,39 @@ impl Server {
         self.get_json(path, None, timeout).map(|(v, _)| v)
     }
 
-    /// Like [`Server::read`], waiting up to `timeout` for the answer.
-    pub fn read_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
-        self.get_json(path, self.media_refs.then_some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
+    /// `GET path` of OpenCode's JSON within `timeout`, streaming raw response bytes directly into
+    /// `decode` without building an intermediate `serde_json::Value` DOM (preserving `204` / empty
+    /// JSON defaults, strict `Content-Type` validation, and HTTP status reporting on error).
+    pub fn get_json_within_with<T: Default>(
+        &self,
+        path: &str,
+        timeout: Duration,
+        decode: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<T, WireError> {
+        let answer = self.exchange("GET", path, None, Some(timeout), &[])?;
+        answer.decode_json_with("GET", path, decode).map(|(v, _, _)| v)
+    }
+
+    /// `GET path` of OpenCode's JSON with the default 15 s timeout, streaming raw response bytes
+    /// directly into `decode` without building an intermediate `serde_json::Value` DOM.
+    pub fn get_json_with<T: Default>(
+        &self,
+        path: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<T, WireError> {
+        self.get_json_within_with(path, Duration::from_secs(15), decode)
+    }
+
+    /// `GET path` of OpenCode's JSON, waiting out startup `503` responses with [`Self::get_ready`]'s
+    /// backoff (0.25, 0.5, 1, 2, and 4 s; 15 s timeout per attempt) and streaming raw response
+    /// bytes directly into `decode` without building an intermediate `serde_json::Value` DOM.
+    /// Off the app's thread only.
+    pub fn get_ready_json_with<T: Default>(
+        &self,
+        path: &str,
+        mut decode: impl FnMut(&[u8]) -> Result<T, String>,
+    ) -> Result<T, WireError> {
+        self.ready(|| self.get_json_within_with(path, Duration::from_secs(15), &mut decode))
     }
 
     /// Non-speculative message/inbox read for an explicitly opened session: always attaches
@@ -226,11 +362,15 @@ impl Server {
             .map(|(v, _, _)| v)
     }
 
-    /// Raw bytes from `path` up to `limit` bytes (for explicit binary viewers such as Office
-    /// documents whose payloads exceed the 16 MiB inline `/api/fs/read/` cap; matches official
-    /// `packages/app/src/workspaces/files/artifact.ts` `MAX_MEDIA_BYTES`).
+    /// Raw bytes from `path` up to `limit` bytes (for explicit binary viewers such as PDF and
+    /// Office documents whose payloads exceed the 16 MiB inline `/api/fs/read/` cap).
     pub fn get_bytes_with_limit(&self, path: &str, limit: u64) -> Result<Vec<u8>, WireError> {
-        self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?.bytes("GET", path)
+        let timeout = if limit > (64 << 20) {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(60)
+        };
+        self.exchange_with_limit("GET", path, None, Some(timeout), &[], limit)?.bytes("GET", path)
     }
 
     pub(crate) fn dress<B>(&self, mut req: ureq::RequestBuilder<B>, headers: &[(&str, &str)], timeout: Option<Duration>) -> ureq::RequestBuilder<B> {
@@ -247,21 +387,53 @@ impl Server {
             None => req,
         }
     }
+
+    #[cfg(target_arch = "wasm32")]
+    fn dress_with_limit<B>(&self, mut req: ureq::RequestBuilder<B>, headers: &[(&str, &str)], timeout: Option<Duration>, limit: u64) -> ureq::RequestBuilder<B> {
+        if let Some(a) = &self.auth {
+            req = req.header("Authorization", a);
+        }
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let cfg = req.config().max_body_bytes(limit);
+        match timeout {
+            Some(t) => cfg.timeout_global(Some(t)).build(),
+            None => cfg.build(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dress_with_limit<B>(&self, req: ureq::RequestBuilder<B>, headers: &[(&str, &str)], timeout: Option<Duration>, _limit: u64) -> ureq::RequestBuilder<B> {
+        self.dress(req, headers, timeout)
+    }
 }
 
 impl Answer {
+    /// Parses the RFC 9110 `Retry-After` response header (delta-seconds or HTTP-date), if present.
+    pub(crate) fn parse_retry_after(headers: &ureq::http::HeaderMap) -> Option<Duration> {
+        headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after)
+    }
+
     /// A redirect or an error status as the error it is; `None` for a 2xx.
     fn refusal(&self, method: &'static str, path: &str) -> Option<WireError> {
+        let mut session_not_found = false;
         let kind = match self.status {
             200..=299 => return None,
             300..=399 => WireKind::Redirected { status: self.status, location: self.location.clone() },
             400.. => {
-                let (tag, message) = explanation(&self.content_type, &self.body);
+                let (tag, message, is_snf) = explanation(&self.content_type, &self.body);
+                session_not_found = self.status == 404 && is_snf;
                 WireKind::Status { status: self.status, tag, message }
             }
             _ => WireKind::NotOpenCode { status: self.status, what: "an informational answer".into() },
         };
-        Some(WireError::new(method, path, kind))
+        let mut err = WireError::new(method, path, kind);
+        err.set_session_not_found(session_not_found);
+        Some(err)
     }
 
     /// Decodes a 2xx JSON body directly with `decode` (or `T::default()` on empty `204` / empty JSON).
@@ -270,6 +442,18 @@ impl Answer {
         method: &'static str,
         path: &str,
         decode: impl FnOnce(&[u8]) -> Result<T, serde_json::Error>,
+    ) -> Result<(T, usize, Instant), WireError> {
+        self.decode_json_with(method, path, |body| decode(body).map_err(|e| e.to_string()))
+    }
+
+    /// Decodes a 2xx JSON body directly with `decode` returning a parse-failure detail string (or
+    /// `T::default()` on empty `204` / empty JSON), preserving `is_json` validation and exact HTTP
+    /// status reporting.
+    pub(crate) fn decode_json_with<T: Default>(
+        self,
+        method: &'static str,
+        path: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, String>,
     ) -> Result<(T, usize, Instant), WireError> {
         if let Some(e) = self.refusal(method, path) {
             return Err(e);

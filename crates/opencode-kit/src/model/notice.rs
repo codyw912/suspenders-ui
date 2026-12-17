@@ -30,7 +30,9 @@ impl StepError {
             kind: s(&v["type"]),
             message: message.to_owned(),
             status: v["status"].as_u64().filter(|n| (100..=599).contains(n)).map(|n| n as u16),
-            retry_after_ms: v["retryAfterMs"].as_i64(),
+            retry_after_ms: v["retryAfterMs"].as_i64().or_else(|| {
+                v["retryAfterMs"].as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(|x| x as i64)
+            }),
             body: v["response"]["body"].as_str().map(str::to_owned),
         })
     }
@@ -266,10 +268,11 @@ fn kind(ty: &str, m: &Value) -> Option<NoticeKind> {
             }
             // Image, video, or unknown future `<background-result kind="...">` notices: tolerated
             // without crashing or dropping messages even when metadata/description are sparse.
+            // Only legacy notices without a source infer a job from the body of the message.
             let job_id = m["metadata"]["jobID"]
                 .as_str()
                 .filter(|id| !id.is_empty())
-                .or_else(|| bg.as_ref().and_then(super::BackgroundResult::target_id));
+                .or_else(|| bg.as_ref().filter(|_| source.is_none()).and_then(super::BackgroundResult::target_id));
             let state = m["metadata"]["state"].as_str().or_else(|| bg.as_ref().and_then(|b| b.state.as_deref()));
             let required = state == Some("error");
             if let Some(id) = job_id {

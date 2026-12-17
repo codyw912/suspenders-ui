@@ -6,11 +6,11 @@
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use opencode_plugin_runtime::bindings::services::terminal as binding;
-use opencode_plugin_runtime::js::{
-    Completer, Data, DirectArgs, HostCtx, JsError, JsResult, Val, arg_decode, arg_opt_bool,
-    arg_str, arg_str_vec, arg_val, async_method, data_to_val, map, method,
+use opencode_plugin_runtime::bindings::{
+    Encoded, HostHandle, TypedCompleter, services::terminal as binding,
 };
+use opencode_plugin_runtime::js::{HostCtx, JsError, JsResult, Val, arg_str, method};
+use opencode_plugin_spec as spec;
 use rune::{El, Ime, KeyEvent, Tx};
 use rune_psychoscript::NodeArgs;
 
@@ -23,104 +23,13 @@ use crate::App;
 struct TerminalServiceHost;
 
 impl binding::Service for TerminalServiceHost {
-    fn available(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
-        Ok(!crate::flag("--read-only"))
-    }
-
-    fn new(&self, _ctx: &mut HostCtx<'_>, session_id: Option<String>) -> JsResult<()> {
-        // The terminal's pane opens on SIDE_SPRING; `show_pane_tab` lands a tab switch at once.
-        with_app("Terminal.New", |app| {
-            app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                if session_id.as_deref().is_none_or(|id| s.active_session_id() == Some(id)) {
-                    s.create_terminal_tab(None, tx);
-                }
-            }));
-            Ok(())
-        })
-    }
-
-    fn toggle(&self, _ctx: &mut HostCtx<'_>) -> JsResult<()> {
-        with_app("Terminal.Toggle", |app| {
-            app.later(Box::new(|s: &mut App, tx: &mut Tx| {
-                s.toggle_terminal(tx);
-            }));
-            Ok(())
-        })
-    }
-
-    fn select(
+    fn create(
         &self,
-        _ctx: &mut HostCtx<'_>,
-        session_id: String,
-        id: String,
-        focus: bool,
-    ) -> JsResult<()> {
-        with_app("Terminal.Select", |app| {
-            app.later(Box::new(move |s: &mut App, _: &mut Tx| {
-                s.select_session_terminal(&session_id, &id, focus)
-            }));
-            Ok(())
-        })
-    }
-}
-
-/// The `Terminal` service.
-pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(TerminalServiceHost))?;
-    // Handwritten opt-out (`rust: false`): accepts nullish `open` array as empty `Vec`.
-    method(ctx, obj, binding::KEY_LIST.as_str(), |ctx, args| {
-        let sid = arg_str(ctx, args, 0)?;
-        let open = if arg_val(args, 1).is_nullish() {
-            Vec::new()
-        } else {
-            arg_str_vec(ctx, args, 1)?
-        };
-        cx::read(Dep::Terminals(sid.clone()));
-        let rows = with_app("Terminal.List", |app| {
-            let row = |id: &str, title: String, number: usize, hidden: bool| {
-                map([
-                    ("id", Data::String(id.to_owned())),
-                    ("title", Data::String(title)),
-                    ("number", Data::Integer(number as i64)),
-                    ("hidden", Data::Bool(hidden)),
-                ])
-            };
-            let ws = app
-                .kernel
-                .slots
-                .get(&crate::terminal::TERMINAL)
-                .workspaces
-                .get(&app.terminal_workspace_key_for_session(&sid));
-            Ok(match ws {
-                // Still being listed by the server: the tabs the strip holds stay, as before it was asked.
-                Some(ws) if ws.call == crate::terminal::calls::Call::Listing => {
-                    open.iter().map(|id| row(id, String::new(), 0, true)).collect()
-                }
-                Some(ws) if !ws.tabs.is_empty() || ws.failure.is_none() => ws
-                    .tabs
-                    .iter()
-                    .map(|t| row(&t.id, t.title.trim().to_owned(), t.title_number, false))
-                    .collect(),
-                Some(_) => open.iter().map(|id| row(id, String::new(), 0, false)).collect(),
-                None => open.iter().map(|id| row(id, String::new(), 0, true)).collect(),
-            })
-        })?;
-        Ok(data_to_val(ctx, &Data::List(rows)))
-    });
-    method(ctx, obj, binding::KEY_ATTACH.as_str(), |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        let Some(sid) = with_app("Terminal.Attach", |app| {
-            Ok(app.active_session_id().map(str::to_owned))
-        })?
-        else {
-            return Ok(Val::NULL);
-        };
-        Ok(session(ctx, &sid, &id))
-    });
-    // A terminal of the routed session, on its server, running the spec's program in its folder;
-    // its tab joins the session's others.
-    method(ctx, obj, binding::KEY_CREATE.as_str(), |ctx, args| {
-        let spec: opencode_plugin_spec::TerminalSpec = arg_decode(ctx, args, 0, "TerminalSpec")?;
+        ctx: &mut HostCtx<'_>,
+        spec: spec::TerminalSpec,
+    ) -> JsResult<HostHandle<spec::PtySession>> {
+        // A terminal of the routed session, on its server, running the spec's program in its folder;
+        // its tab joins the session's others.
         let (sid, id) = with_app("Terminal.Create", |app| {
             let sid = app
                 .active_session_id()
@@ -134,33 +43,125 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                 .map_err(JsError::runtime)?;
             let id = info.id.clone();
             let owner = sid.clone();
+            let origin = crate::surfaces::split::ActionOrigin::capture_for_session(app, Some(&sid));
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                s.adopt_terminal(&owner, info);
+                if origin.matches_target_session(s, &owner) { tx.instant(); s.adopt_terminal(&owner, info); }
             }));
             Ok((sid, id))
         })?;
-        Ok(session(ctx, &sid, &id))
-    });
-    async_method(ctx, obj, binding::KEY_OPEN_ASYNC.as_str(), open)
+        Ok(HostHandle::new(session(ctx, &sid, &id)))
+    }
+
+    fn attach(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        id: String,
+    ) -> JsResult<Option<HostHandle<spec::PtySession>>> {
+        let Some(sid) = with_app("Terminal.Attach", |app| {
+            Ok(app.active_session_id().map(str::to_owned))
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(HostHandle::new(session(ctx, &sid, &id))))
+    }
+
+    fn list(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        session_id: String,
+        open: Option<Vec<String>>,
+    ) -> JsResult<Encoded<Vec<spec::TerminalInfo>>> {
+        let open = open.unwrap_or_default();
+        cx::read(Dep::Terminals(session_id.clone()));
+        let rows: Vec<spec::TerminalInfo> = with_app("Terminal.List", |app| {
+            if let Some(m) = crate::terminal::split::ready_module(app) {
+                return Ok((m.list_terminals)(app, &session_id, &open));
+            }
+            Ok(open
+                .iter()
+                .map(|id| spec::TerminalInfo { id: id.clone(), title: String::new(), number: 0, hidden: true })
+                .collect())
+        })?;
+        Ok(Encoded::Value(rows))
+    }
+
+    fn available(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
+        Ok(!crate::flag("--read-only"))
+    }
+
+    fn new(&self, _ctx: &mut HostCtx<'_>, session_id: Option<String>) -> JsResult<()> {
+        // The terminal's pane opens on SIDE_SPRING; `show_pane_tab` lands a tab switch at once.
+        with_app("Terminal.New", |app| {
+            let origin = crate::surfaces::split::ActionOrigin::capture_for_session(app, session_id.as_deref());
+            app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+                if origin.matches_foreground(s) && session_id.as_deref().is_none_or(|id| s.active_session_id() == Some(id)) {
+                    crate::terminal::split::create_tab_with_origin(s, None, origin, tx);
+                }
+            }));
+            Ok(())
+        })
+    }
+
+    fn toggle(&self, _ctx: &mut HostCtx<'_>) -> JsResult<()> {
+        with_app("Terminal.Toggle", |app| {
+            let origin = crate::surfaces::split::ActionOrigin::capture(app);
+            app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+                if origin.matches_foreground(s) {
+                    crate::terminal::split::toggle_with_origin(s, origin, tx);
+                }
+            }));
+            Ok(())
+        })
+    }
+
+    fn select(&self, _ctx: &mut HostCtx<'_>, session_id: String, id: String, focus: bool) -> JsResult<()> {
+        with_app("Terminal.Select", |app| {
+            let origin = crate::surfaces::split::ActionOrigin::capture_for_session(app, Some(&session_id));
+            app.later(Box::new(move |s: &mut App, _: &mut Tx| {
+                if origin.matches_target_session(s, &session_id) {
+                    crate::terminal::split::select_session_with_origin(s, &session_id, &id, focus, origin);
+                }
+            }));
+            Ok(())
+        })
+    }
+
+    fn open_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        session_id: String,
+        new_terminal: Option<bool>,
+        done: TypedCompleter<spec::TerminalOpened>,
+    ) -> JsResult<()> {
+        with_app("Terminal.OpenAsync", |app| {
+            let origin = crate::surfaces::split::ActionOrigin::capture_for_session(app, Some(&session_id));
+            app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
+                if !origin.matches_target_session(s, &session_id) {
+                    done.reject("Terminal request cancelled: session or server changed");
+                    return;
+                }
+                tx.instant();
+                crate::terminal::split::open_async_with_origin(
+                    s,
+                    session_id,
+                    new_terminal.unwrap_or(false),
+                    origin,
+                    tx,
+                    Box::new(move |res| match res {
+                        Ok((id, placement)) => done.resolve(spec::TerminalOpened { id, placement }),
+                        Err(err) => done.reject(err),
+                    }),
+                );
+            }));
+            Ok(())
+        })
+    }
 }
 
-/// Shows the session's terminal tab on the next poll (starting one when asked or it has none),
-/// then answers with its id and where a first terminal opens.
-fn open(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
-    let sid = arg_str(ctx, args, 0)?;
-    let new = arg_opt_bool(args, 1)?;
-    with_app("Terminal.OpenAsync", |app| {
-        app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-            tx.instant();
-            let id = s.open_terminal_for_session(&sid, new.unwrap_or(false));
-            done.complete(map([
-                ("id", id.map_or(Data::Nil, Data::String)),
-                ("placement", Data::String(s.dock_placement().name().to_owned())),
-            ]));
-        }));
-        Ok(())
-    })
+/// The `Terminal` service.
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(TerminalServiceHost))
 }
 
 /// A `PtySession` for terminal `id` of session `sid`.
@@ -173,16 +174,8 @@ fn session(ctx: &mut HostCtx<'_>, sid: &str, id: &str) -> Val {
     method(ctx, obj, "Title", move |ctx, _| {
         cx::read(Dep::Terminals(s_title.clone()));
         let title = with_app("PtySession.Title", |app| {
-            let ws = app
-                .kernel
-                .slots
-                .get(&crate::terminal::TERMINAL)
-                .workspaces
-                .get(&app.terminal_workspace_key_for_session(&s_title));
-            Ok(ws
-                .and_then(|w| w.tabs.iter().find(|t| t.id == i_title))
-                .map(|t| t.title.clone())
-                .unwrap_or_default())
+            Ok(crate::terminal::split::ready_module(app)
+                .map_or_else(String::new, |m| (m.terminal_title)(app, &s_title, &i_title)))
         })?;
         Ok(ctx.new_str(&title))
     });
@@ -191,13 +184,8 @@ fn session(ctx: &mut HostCtx<'_>, sid: &str, id: &str) -> Val {
     method(ctx, obj, "Running", move |_, _| {
         cx::read(Dep::Terminals(s_run.clone()));
         let running = with_app("PtySession.Running", |app| {
-            let ws = app
-                .kernel
-                .slots
-                .get(&crate::terminal::TERMINAL)
-                .workspaces
-                .get(&app.terminal_workspace_key_for_session(&s_run));
-            Ok(ws.is_some_and(|w| w.tabs.iter().any(|t| t.id == i_run)))
+            Ok(crate::terminal::split::ready_module(app)
+                .is_some_and(|m| (m.terminal_running)(app, &s_run, &i_run)))
         })?;
         Ok(Val::bool(running))
     });
@@ -206,9 +194,11 @@ fn session(ctx: &mut HostCtx<'_>, sid: &str, id: &str) -> Val {
     method(ctx, obj, "Close", move |_, _| {
         let (sid, id) = (s_close.clone(), i_close.clone());
         with_app("PtySession.Close", |app| {
+            let origin = crate::surfaces::split::ActionOrigin::capture_for_session(app, Some(&sid));
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                let wk = s.terminal_workspace_key_for_session(&sid);
-                s.close_terminal_tab(&wk, &id, tx);
+                if origin.matches_target_session(s, &sid) {
+                    crate::terminal::split::close_session_tab_with_origin(s, &sid, &id, origin, tx);
+                }
             }));
             Ok(())
         })?;
@@ -220,17 +210,10 @@ fn session(ctx: &mut HostCtx<'_>, sid: &str, id: &str) -> Val {
         let text = arg_str(ctx, args, 0)?;
         let (sid, id) = (s_write.clone(), i_write.clone());
         with_app("PtySession.Write", |app| {
+            let origin = crate::surfaces::split::ActionOrigin::capture_for_session(app, Some(&sid));
             app.later(Box::new(move |s: &mut App, _: &mut Tx| {
-                let wk = s.terminal_workspace_key_for_session(&sid);
-                if let Some(tab) = s
-                    .kernel
-                    .slots
-                    .get(&crate::terminal::TERMINAL)
-                    .workspaces
-                    .get(&wk)
-                    .and_then(|w| w.tabs.iter().find(|t| t.id == id))
-                {
-                    tab.session.write_bytes(text.into_bytes());
+                if origin.matches_target_session(s, &sid) {
+                    crate::terminal::split::write_session(s, &sid, &id, text.into_bytes());
                 }
             }));
             Ok(())
@@ -273,47 +256,81 @@ fn hash_workspace_meta(ws: Option<&crate::terminal::TerminalWorkspace>, h: &mut 
     }
 }
 
+pub(crate) fn list_impl(app: &App, session_id: &str, open: &[String]) -> Vec<spec::TerminalInfo> {
+    let row = |id: &str, title: String, number: usize, hidden: bool| spec::TerminalInfo {
+        id: id.to_owned(),
+        title,
+        number: number as i64,
+        hidden,
+    };
+    let ws = workspace_for_session(app, &app.kernel.slots.get(&crate::terminal::TERMINAL).workspaces, session_id);
+    match ws {
+        Some(ws) if ws.call == crate::terminal::calls::Call::Listing => {
+            open.iter().map(|id| row(id, String::new(), 0, true)).collect()
+        }
+        Some(ws) if !ws.tabs.is_empty() || ws.failure.is_none() => {
+            ws.tabs.iter().map(|t| row(&t.id, t.title.trim().to_owned(), t.title_number, false)).collect()
+        }
+        Some(_) => open.iter().map(|id| row(id, String::new(), 0, false)).collect(),
+        None => open.iter().map(|id| row(id, String::new(), 0, true)).collect(),
+    }
+}
+
+pub(crate) fn title_impl(app: &App, sid: &str, id: &str) -> String {
+    workspace_for_session(app, &app.kernel.slots.get(&crate::terminal::TERMINAL).workspaces, sid)
+        .and_then(|w| w.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.title.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn running_impl(app: &App, sid: &str, id: &str) -> bool {
+    workspace_for_session(app, &app.kernel.slots.get(&crate::terminal::TERMINAL).workspaces, sid)
+        .is_some_and(|w| w.tabs.iter().any(|t| t.id == id))
+}
+
 /// The version of what `Dep::Terminals(session)` reads: its terminals, their titles, the active
 /// one and why a list failed.
 pub fn version(app: &App, session: &str) -> u64 {
+    crate::terminal::split::ready_module(app)
+        .map_or_else(|| crate::terminal::split::split_version(app), |m| (m.version)(app, session))
+}
+
+pub(crate) fn version_impl(app: &App, session: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     let term = app.kernel.slots.get(&crate::terminal::TERMINAL);
     hash_workspace_meta(workspace_for_session(app, &term.workspaces, session), &mut h);
     h.finish()
 }
 
-/// The version of what `Dep::TerminalScreen(session)` reads, the surfaces and labels: each
-/// screen (a new snapshot each time the shell draws), its status, scroll and selection drag, the
-/// cursor's blink, the bell's flash, the find bar, the link under the pointer, the quote last
-/// taken (its mark), where the keyboard is, and a rename.
+/// Narrow structural version of what `Dep::TerminalScreen(session)` mounts OUTSIDE each tab's
+/// isolated `RetainedRegion` (`screen` + `scrollbar`).
 pub fn screen_version(app: &App, session: &str) -> u64 {
+    crate::terminal::split::ready_module(app)
+        .map_or_else(|| crate::terminal::split::split_version(app), |m| (m.screen_version)(app, session))
+}
+
+pub(crate) fn screen_version_impl(app: &App, session: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     let term = app.kernel.slots.get(&crate::terminal::TERMINAL);
+    let a11y = term.a11y_active.get();
     let ws = workspace_for_session(app, &term.workspaces, session);
     hash_workspace_meta(ws, &mut h);
     if let Some(ws) = ws {
         ws.tabs.iter().for_each(|t| {
-            (
-                t.session.generation(),
-                t.session.revealed(),
-                t.session.cursor_offset(),
-                t.drag,
-                t.mount,
-                t.scroll_px_accum.to_bits(),
-                &t.preedit,
-            )
-                .hash(&mut h);
-            (t.find.is_some(), t.hover, t.quote_source()).hash(&mut h);
+            crate::terminal::outer_shell_stamp(t).hash(&mut h);
+            if a11y {
+                t.session.generation().hash(&mut h);
+            }
         });
     }
-    // Untracked clock: `terminal_surface::poll` mutates `TERMINAL` on every bell expiry and
-    // 0.5 s cursor blink edge (tracked above), avoiding a 165 Hz `app.clock` subscription.
     let now = *app.clock;
     let side = app.kernel.slots.get(&crate::panels::SIDE);
     (
+        a11y,
         term.bell.is_ringing(now),
-        app.plugins.window_blurred.get() || term.cursor_lit(now),
-        app.composer.focused,
+        rune::Tracked::untracked(&app.plugins).window_blurred.get(),
+        a11y && term.cursor_lit(now),
+        rune::Tracked::untracked(&app.composer).focused,
         side.focus.is_focused(),
         side.active_pane_focus,
     )
@@ -334,7 +351,10 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
                 .or_else(|| app.active_session_id().map(str::to_owned))
                 .unwrap_or_default();
             cx::read(Dep::TerminalScreen(sid.clone()));
-            return Ok(crate::terminal::narrow::view(app, &pal, &sid));
+            crate::terminal::split::request_load_from_render(app);
+            return Ok(crate::terminal::split::render_lazy(app, &pal, "terminal-narrow-split", |m| {
+                (m.render_narrow)(app, &pal, &sid)
+            }));
         }
         let sid = handle_field(a, "session", "sessionId")
             .ok_or("ui.terminalSurface needs a session from Terminal.Attach")?;
@@ -344,15 +364,13 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
             a.number("width").unwrap_or(0.0) as f32,
             a.number("height").unwrap_or(0.0) as f32,
         );
-        Ok(crate::terminal::surface(
-            app,
-            &pal,
-            &sid,
-            &id,
-            size,
-            app.plugins.panel_scale.get(),
-            a.flag("focused"),
-        ))
+        let scale = rune::Tracked::untracked(&app.plugins).panel_scale.get();
+        let focused = a.flag("focused");
+        crate::terminal::split::request_load_from_render(app);
+        let key = format!("terminal-split-{id}");
+        Ok(crate::terminal::split::render_lazy(app, &pal, &key, |m| {
+            (m.render_surface)(app, &pal, &sid, &id, size, scale, focused)
+        }))
     })
     .ok_or_else(|| "ui.terminalSurface draws only in a render".to_owned())?
 }
@@ -368,22 +386,27 @@ pub fn label(a: &mut NodeArgs) -> Result<El, String> {
             cx::read(Dep::TerminalScreen(sid));
         }
         let title = a.string("title").unwrap_or_default().to_owned();
-        Ok(crate::terminal::tab_label(app, &pal, &id, &title, a.flag("selected")))
+        let selected = a.flag("selected");
+        if let Some(m) = crate::terminal::split::ready_module(app) {
+            return Ok((m.render_tab_label)(app, &pal, &id, &title, selected));
+        }
+        Ok(rune::text(title).font(crate::view::UI_SMALL).color(if selected { pal.text } else { pal.muted }).truncate())
     })
     .ok_or_else(|| "ui.terminalTabLabel draws only in a render".to_owned())?
 }
 
 /// Lands what the terminals' streams and the rename did.
+#[allow(dead_code)]
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
-    crate::terminal::poll_panel(app, tx)
+    crate::terminal::split::poll_system(app, tx)
 }
 
 /// Keys for the terminal that has the keyboard.
 pub fn key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    crate::terminal::key_terminal(app, ev, tx)
+    crate::terminal::split::key_terminal(app, ev, tx)
 }
 
 /// IME for the terminal that has the keyboard.
 pub fn ime(app: &mut App, ime: &Ime) -> bool {
-    crate::terminal::ime_terminal(app, ime)
+    crate::terminal::split::ime_terminal(app, ime)
 }

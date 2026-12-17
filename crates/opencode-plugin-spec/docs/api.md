@@ -1,4 +1,4 @@
-# OpenCode plugin API reference (contract 1.19)
+# OpenCode plugin API reference (contract 1.21)
 
 > Generated from crates/opencode-plugin-spec/contract.json by `cargo run -p opencode-plugin-spec -- --write`. Do not edit. For a walkthrough, read [Writing a plugin](writing-a-plugin.md).
 
@@ -6,7 +6,7 @@ Contents: [Versioning](#versioning) · [Modules and globals](#modules-and-global
 
 ## Versioning
 
-Contract versions are `MAJOR.MINOR`. This is contract `1.19`.
+Contract versions are `MAJOR.MINOR`. This is contract `1.21`.
 
 - A plugin names the contract it targets in plugin.toml: `contract = "1.0"`.
 - Minor versions (1.1, 1.2, …) only add: new optional properties on `ui.*` nodes and specs, new semantic tokens (each with a 1.0 fallback token), new services, methods, signals, contribution kinds and enum values. A plugin that targets 1.0 runs unchanged on every 1.x host.
@@ -65,6 +65,7 @@ What a plugin half's setup function receives.
 | `id` | `string` | The plugin's id. |
 | `half` | `Half` | Which half this is. |
 | `contract` | `string` | The contract version the host implements, such as `"1.0"`. |
+| `options` | `Readonly<Record<string, unknown>>` | Read-only user-configured options for this plugin from `opencode.json` or package configuration. |
 | `CreateSignal` | `<T extends unknown[] = []>() => ScriptSignal<T>` | A signal this plugin fires itself. |
 | `CreateEditor` | `(initial?: string) => Editor` | A host-owned text field's content. The n-th editor a setup creates is the same field after a hot reload. |
 | `BindHotState` | `(save: () => any, load: (state: any) => void) => void` | Carries plain data across a hot reload: the host calls `save` on the old code and `load` on the new. |
@@ -98,6 +99,7 @@ What a plugin half's setup function receives.
 | `id` | `string` | The plugin's id. |
 | `half` | `Half` | Which half this is. |
 | `contract` | `string` | The contract version the host implements, such as `"1.0"`. |
+| `options` | `Readonly<Record<string, unknown>>` | Read-only user-configured options for this plugin from `opencode.json` or package configuration. |
 | `CreateSignal` | `<T extends unknown[] = []>() => ScriptSignal<T>` | A signal this plugin fires itself. |
 | `BindHotState` | `(save: () => any, load: (state: any) => void) => void` | Carries plain data across a hot reload: the host calls `save` on the old code and `load` on the new. |
 | `services` | `AppServices` | Lazy host services map for destructuring (`const { Server, I18n } = ctx.services`). |
@@ -288,7 +290,7 @@ This window's open session and draft tabs across all connected servers. Halves: 
 | Member | Type | Description |
 |---|---|---|
 | `.List` | `() => TabInfo[]` | All open tabs in strip order. Since 1.14. |
-| `.Open` | `(spec: TabOpenSpec) => string \| null` | Opens or focuses a session or draft tab on any connected server, returning its tab id or `null \| undefined`. Since 1.14. |
+| `.Open` | `(spec?: TabOpenSpec) => string \| null` | Opens or focuses a session or draft tab on any connected server, returning its tab id or `null \| undefined`. Since 1.14. |
 | `.Focus` | `(tabId: string) => void` | Focuses the tab with `tabId`. Since 1.14. |
 | `.Close` | `(tabId: string) => void` | Closes the tab with `tabId`. Since 1.14. |
 | `.Move` | `(tabId: string, index: number) => void` | Moves the tab with `tabId` to position `index`, from 1. Since 1.14. |
@@ -467,12 +469,12 @@ Terminal sessions on the server, for `ui.terminalSurface`. Halves: window, app.
 |---|---|---|
 | `.Create` | `(spec: TerminalSpec) => PtySession` | Starts a terminal session. |
 | `.Attach` | `(id: string) => PtySession \| null` | Reattaches to a running session by id. |
-| `.List` | `(sessionId: string, open: string[]) => TerminalInfo[]` | Session `sessionId`'s terminals in strip order. Until the server lists them, the stored tabs `open` names, hidden; after a list that failed, those tabs shown. |
+| `.List` | `(sessionId: string, open?: string[]) => TerminalInfo[]` | Session `sessionId`'s terminals in strip order. Until the server lists them, the stored tabs `open` names, hidden; after a list that failed, those tabs shown. |
 | `.Available` | `() => boolean` | This window can start terminals: its server has them and the window isn't read-only. |
 | `.New` | `(sessionId?: string) => void` | Starts a terminal in the session (the routed one by default) and opens its tab beside its others, or where Settings place a first one; it takes the keyboard. |
 | `.Toggle` | `() => void` | `terminal.toggle`: a new terminal when the routed session has none; the active terminal's pane hides while its tab shows; otherwise its tab opens and takes the keyboard. |
 | `.Select` | `(sessionId: string, id: string, focus: boolean) => void` | Makes terminal `id` the session's active one, and with `focus` gives it the keyboard. |
-| `.OpenAsync` | `(sessionId: string, newTerminal: boolean) => Promise<TerminalOpened>` | Shows session `sessionId`'s terminal tab, starting a terminal when `newTerminal` or it has none, and leaves the keyboard where it was. Async (`Promise`). |
+| `.OpenAsync` | `(sessionId: string, newTerminal?: boolean) => Promise<TerminalOpened>` | Shows session `sessionId`'s terminal tab, starting a terminal when `newTerminal` or it has none, and leaves the keyboard where it was. Async (`Promise`). |
 
 ### Browser
 
@@ -483,7 +485,7 @@ Pages in this window's embedded browser, each a tab of a session's side region. 
 | `.OpenAsync` | `(spec: BrowserOpenSpec) => Promise<BrowserTab \| null>` | Opens a page in a new tab of a session's side region, and returns it once its tab is there, or `null` when unavailable. Async (`Promise`). |
 | `.Tabs` | `(sessionId?: string) => BrowserTab[]` | Session `sessionId`'s open pages, oldest first; without a session, every open page. |
 | `.Get` | `(id: string) => BrowserTab \| null` | An open page by id. |
-| `.List` | `(sessionId: string, open: string[]) => BrowserTabInfo[]` | The pages of the stored tabs `open` names, in that order, for a panel's `list`. |
+| `.List` | `(sessionId: string, open?: string[]) => BrowserTabInfo[]` | The pages of the stored tabs `open` names, in that order, for a panel's `list`. |
 | `.Active` | `(sessionId: string) => BrowserTab \| null` | The page a session shows: its selected browser tab, else its newest open page, else the page the engine shows. |
 | `.Selected` | `(sessionId?: string) => BrowserTab \| null` | The page whose tab is selected in a session's open side region (the routed session by default). |
 | `.Focused` | `() => BrowserTab \| null` | The routed session's selected page while the keyboard is in its pane: its page, or a field of this plugin's. |
@@ -573,7 +575,7 @@ Display sleep. Halves: window, app.
 
 | Member | Type | Description |
 |---|---|---|
-| `.KeepAwake` | `(reason: string) => PowerLock` | Keeps the display awake until the lock is released or the plugin goes away. |
+| `.KeepAwake` | `(reason?: string) => PowerLock` | Keeps the display awake until the lock is released or the plugin goes away. |
 
 ### Qr
 
@@ -1030,6 +1032,7 @@ A fixed place in the app's shell that a slot fills.
 | `"session.message.menu"` | Custom rows appended to a timeline message's action and context menu. Receives `{ sessionId, messageId, role, text }`. Since 1.14. |
 | `"sidebar.section"` | Rendered as a custom section in the left navigation sidebar. Receives `{ server?, directory? }`. Since 1.14. |
 | `"sidebar.header"` | Compact action area in the left navigation sidebar header. Receives `{ server?, directory? }`. Since 1.15. |
+| `"sidebar.footer"` | Rendered below the session list in the left navigation sidebar, above titlebar items. Receives `{ server?, directory? }`. Since 1.21. |
 | `"window.overlay"` | A full-window overlay layer drawn above window chrome (for splash screens, HUDs and visual effects). Receives `{ server?, directory?, sessionId? }`. Since 1.14. |
 
 ### HostSettingsPage
@@ -1453,6 +1456,17 @@ Where the app updater stands.
 | `"installing"` | Installing. |
 | `"error"` | Failed. `error` says why. |
 
+### UpdaterStage
+
+The step a staging release is at, while `UpdaterState.progress` says how far it is.
+
+| Value | Meaning |
+|---|---|
+| `"downloading"` | Downloading it: a delta patch or the full archive. `bytesDownloaded` and `totalBytes` say how much. |
+| `"patching"` | Rebuilding it from the running version and a delta patch. |
+| `"unpacking"` | Unpacking the downloaded archive. |
+| `"verifying"` | Checking its signature before it can install. |
+
 ### UiEventKind
 
 What a `UiEvent` reports.
@@ -1797,6 +1811,25 @@ Which native GPU vector chart `ui.perfChart` renders from the window's live perf
 | `"stageRing"` | Hollow stage attribution donut ring with 1.5° radial kerf cuts. Since 1.19. |
 | `"memorySpark"` | Process memory area sparkline with dashed peak line, rest-reclaim tick, dashed heap live line and endpoint dot. Since 1.19. |
 | `"memorySparkMini"` | Compact process memory area sparkline for the vertical tape strip. Since 1.19. |
+
+### Capability
+
+A privileged host capability a plugin requests in `plugin.toml` (`capabilities = [...]`). Third-party and package plugins are default-deny and must declare every privileged capability they use.
+
+| Value | Meaning |
+|---|---|
+| `"process"` | Spawn local processes and listen for askpass prompts (`Process`, `Askpass`). Since 1.20. |
+| `"network"` | Make outbound HTTP and WebSocket connections (`Http`, `WebSocket`). Since 1.20. |
+| `"workspace-write"` | Write, rename, delete, download, or open workspace files externally (`Workspace.WriteFileAsync`, `CreateDirAsync`, `DeleteFileAsync`, `RenameFileAsync`, `SaveDownloadAsync`, `SaveFileAsAsync`, `OpenIn`). Since 1.20. |
+| `"terminal"` | Create, attach to, and control workspace terminals (`Terminal`). Since 1.20. |
+| `"server-write"` | Send mutating requests to OpenCode servers (`Server.RequestAsync` non-GET/HEAD, `Server.PairAsync`, `Server.RpcAsync`, `Composer.SendAttachment`). Since 1.20. |
+| `"servers"` | Register server sources and switch connected servers (`ctx.AddServerSource`, `Servers.Connect`). Since 1.20. |
+| `"secrets"` | Read, write, and delete credentials in the OS keychain (`Secrets`). Since 1.20. |
+| `"embeds"` | Create and control embedded web views and browser tabs (`Embeds`, `Browser`, `Contracts.Use("browser")`). Since 1.20. |
+| `"windows"` | Register and control auxiliary plugin windows (`ctx.AddWindow`, `Windows`). Since 1.20. |
+| `"microphone"` | Capture audio from the system microphone (`Audio.StartCaptureAsync`). Since 1.20. |
+| `"clipboard-read"` | Read content from the system clipboard (`System.ClipboardImageAsync`). Since 1.20. |
+| `"power"` | Prevent the display or system from sleeping (`Power`). Since 1.20. |
 
 ## Types
 
@@ -3750,9 +3783,14 @@ Where the app updater stands.
 |---|---|---|
 | `phase` | `UpdaterPhase` | The phase. |
 | `version` | `string \| undefined` | The available version. |
-| `progress` | `number \| undefined` | Download progress, 0 to 1. |
+| `progress` | `number \| undefined` | How far the staging step (`stage`) is, 0 to 1. Missing while it can't say. |
 | `notes` | `string \| undefined` | The release notes, as Markdown. |
 | `error` | `string \| undefined` | Why it failed. |
+| `stage` | `UpdaterStage \| undefined` | The step a release staging now is at: while `downloading`, or behind a `ready` update a newer one replaces. Since 1.19. |
+| `bytesDownloaded` | `number \| undefined` | While `stage` is `downloading`: the bytes so far. Since 1.19. |
+| `totalBytes` | `number \| undefined` | While `stage` is `downloading`: the download's size in bytes. Since 1.19. |
+| `stagingVersion` | `string \| undefined` | The release staging now: `version` while downloading, or a newer one behind a `ready` update. Since 1.19. |
+| `supportsInstallOnQuit` | `boolean` | Whether this install supports staging and installing updates automatically on quit (macOS, Windows, and self-updatable Linux installs such as writable AppImages). Since 1.19. |
 
 ### PowerLock
 
@@ -4514,6 +4552,7 @@ Where an MCP tool call comes from.
 |---|---|---|
 | `sessionId` | `string` | The session whose agent called it. |
 | `directory` | `string` | That session's workspace folder. |
+| `targetSessionId` | `string` | The open or routed session in the window handling the call (an ancestor or sibling session when a subagent is not itself open). Since 1.21. |
 
 ### TabInfo
 
@@ -5349,6 +5388,7 @@ plugin.toml: a plugin folder's manifest. Editors validate it with `plugins/plugi
 | `app` | `string` | no | The app half's module, such as `"app.js"`. Omit it for a plugin with no app half. |
 | `os` | array of [`Platform`](#platform) | no | The platforms it runs on. Omit it for all. |
 | `channels` | array of [`Channel`](#channel) | no | The app channels it loads in. Omit it for all. |
+| `capabilities` | array of [`Capability`](#capability) | no | Privileged host capabilities this plugin requests. Third-party and package plugins are default-deny and must declare every privileged capability they call. |
 | `authors` | `string[]` | no | Its authors. |
 | `homepage` | `string` | no | Its homepage. |
 | `license` | `string` | no | An SPDX license expression. |

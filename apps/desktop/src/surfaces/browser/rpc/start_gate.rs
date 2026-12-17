@@ -51,7 +51,7 @@ pub fn release_start_waiters(app: &mut App) {
 /// this server, SSE is down, or attach is already settled (`Attached`/`Backoff`/`Unsupported`/
 /// `Unavailable`/`Blocked`).
 pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release: Sender<()>) {
-    if !app.live() || app.browser_unsupported() || session_id.is_empty() {
+    if !app.live() || !app.browser_rpc_enabled() || session_id.is_empty() {
         let _ = release.send(());
         return;
     }
@@ -118,7 +118,11 @@ pub fn hold_start_gate(app: &mut App, session_id: &str, directory: &str, release
             hold = !att.attach.prompt_gate_settled();
         }
     }
-    apply_batch_effects(app, pending_effects, None);
+    if !pending_effects.is_empty() {
+        apply_batch_effects(app, pending_effects, None);
+    } else {
+        app.kernel.slots.untracked(&BROWSER_RPC).sync_ui_tracked();
+    }
     if hold {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         let still_waiting = st

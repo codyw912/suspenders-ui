@@ -15,20 +15,22 @@ mod worker;
 use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use rune::ColorSpan;
 use rune_kit::diff::Side;
-use rune_kit::syntax::{Highlight, LineStatus, Paint, Syntax, SyntaxSession};
+use rune_kit::syntax::{Highlight, LineStatus, Paint, Syntax, SyntaxSession, SyntaxTheme};
 
 pub use pool::{
     SYNTAX_POOL_ACTIVE_SWEEP_BYTES, SYNTAX_POOL_MAX_BYTES, SYNTAX_POOL_MAX_SESSIONS,
-    sweep_syntax_pool, syntax_pool_overhead_bytes,
+    compact_syntax_pool, sweep_syntax_pool, syntax_pool_overhead_bytes,
 };
 pub use queue::register_syntax_waker;
 #[cfg(target_arch = "wasm32")]
 pub use worker::step_wasm_slice;
-pub(crate) use pool::{remove_diff_doc, remove_file_doc, remove_if_content};
+pub(crate) use pool::{remove_diff_doc, remove_file_doc, remove_if_content, remove_session};
 pub(crate) use queue::{
     has_any_diff_job, has_job_for, queue_has_capacity, settled_epoch, worker_available,
 };
@@ -235,6 +237,7 @@ pub struct HighlightChunk {
     extra: Box<[Paint]>,
     line_hashes: Box<[u64]>,
     pending: bool,
+    fallback_auto: bool,
 }
 
 fn hash_paint(paint: Paint, h: &mut impl Hasher) {
@@ -271,6 +274,7 @@ impl HighlightChunk {
             extra: Box::new([]),
             line_hashes: vec![blank_hash; line_count].into_boxed_slice(),
             pending,
+            fallback_auto: false,
         })
     }
 
@@ -348,12 +352,14 @@ impl HighlightChunk {
             line_hashes.push(hash_line_runs(&scratch));
         }
         starts.push(u32::try_from(hl.len()).unwrap_or(u32::MAX));
+        let fallback_auto = session.stamp().lexer_digest != rune_kit::syntax::LEXER_DIGEST;
         Arc::new(Self {
             starts: starts.into_boxed_slice(),
             hl: hl.into_boxed_slice(),
             extra: extra.into_boxed_slice(),
             line_hashes: line_hashes.into_boxed_slice(),
             pending,
+            fallback_auto,
         })
     }
 
@@ -398,11 +404,16 @@ impl HighlightChunk {
             extra: self.extra.clone(),
             line_hashes: self.line_hashes.clone(),
             pending: true,
+            fallback_auto: self.fallback_auto,
         })
     }
 
     /// Whether at least one line in this chunk was still [`LineStatus::Pending`] when built.
     pub fn is_pending(&self) -> bool { self.pending }
+
+    /// Whether this chunk was extracted from a temporary browser `Engine::Auto` fallback session
+    /// while `highlights.wasm` was still downloading (always `false` on native targets).
+    pub fn is_fallback_auto(&self) -> bool { self.fallback_auto }
 
     pub(crate) fn same_hashes(&self, other: &Self) -> bool {
         self.line_hashes == other.line_hashes
@@ -430,6 +441,52 @@ impl HighlightChunk {
             })
             .collect()
     }
+
+    /// Maps line-local [`PackedSpan`]s directly into a single-allocation `Rc<[ColorSpan]>` when
+    /// every run is ordered, disjoint, in bounds of `len`, and needs no bold `Heading` weight
+    /// (`None` falls back to full `Span` layering).
+    pub fn line_color_spans(
+        &self,
+        offset: usize,
+        len: usize,
+        syntax: &SyntaxTheme,
+    ) -> Option<Rc<[ColorSpan]>> {
+        let slice = self.line_slice(offset);
+        if slice.is_empty() {
+            return Some(empty_color_spans());
+        }
+        let len_u32 = u32::try_from(len).ok()?;
+        let mut prev_end = 0u32;
+        for &s in slice {
+            let end = s.start.checked_add(s.len)?;
+            if s.start < prev_end || s.len == 0 || end > len_u32 {
+                return None;
+            }
+            if self.decode_paint(s.paint) == Paint::Kind(Syntax::Heading) {
+                return None;
+            }
+            prev_end = end;
+        }
+        Some(
+            slice
+                .iter()
+                .map(|&s| {
+                    ColorSpan::new(
+                        s.start,
+                        s.start + s.len,
+                        syntax.paint(self.decode_paint(s.paint)),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+pub(crate) fn empty_color_spans() -> Rc<[ColorSpan]> {
+    thread_local! {
+        static EMPTY: Rc<[ColorSpan]> = Rc::from([]);
+    }
+    EMPTY.with(Rc::clone)
 }
 
 /// Replaces standalone `\r` (not followed by `\n`) with `' '` (and strips a lone trailing `\r` at

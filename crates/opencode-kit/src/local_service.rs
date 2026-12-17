@@ -5,7 +5,8 @@
 //! and `<home>` = `USERPROFILE` on Windows; `service-local.json` there for Desktop's local channel
 //! (`OPENCODE_DESKTOP_SERVER_CHANNEL=local`). The CLI's own config (`hostname`, `port`,
 //! `password` in `OPENCODE_CONFIG_DIR`, else `<config>/opencode/service.json`) comes after, for a
-//! service that hasn't registered.
+//! service that hasn't registered. Packages can set `OPENCODE_RUNE_SERVICE_FILE` at build time to
+//! match a bundled CLI that uses a different filename for both registration and config.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -16,11 +17,21 @@ use serde_json::Value;
 use crate::client::DEFAULT_SERVER;
 use crate::client::Server;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LocalService {
     pub base: String,
     pub port: u16,
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for LocalService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalService")
+            .field("base", &crate::servers::redact_url_userinfo(&self.base))
+            .field("port", &self.port)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Parses a `service.json` written by `opencode serve --service`: the registration (`url`) or the
@@ -44,10 +55,22 @@ pub fn parse_service_json(text: &str) -> Option<LocalService> {
     let password = v
         .get("password")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     Some(LocalService { base: format!("http://{host}:{port}"), port, password })
+}
+
+const SERVICE_FILE: &str = match option_env!("OPENCODE_RUNE_SERVICE_FILE") {
+    Some(name) => name,
+    None => "service.json",
+};
+
+/// The registration written by the bundled CLI, unless Desktop explicitly uses the local channel.
+pub fn registration_filename(var: impl Fn(&str) -> Option<OsString>) -> &'static str {
+    if var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|c| c == "local") {
+        return "service-local.json";
+    }
+    SERVICE_FILE
 }
 
 /// The files to try, in order, from an environment lookup (see the module docs).
@@ -55,12 +78,10 @@ fn candidate_paths(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let set = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = rune_core::dirs::home_from(&var);
     let xdg = |k: &str, fallback: &[&str]| set(k).or_else(|| Some(fallback.iter().fold(home.clone()?, |p, part| p.join(part))));
-    let local = var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|c| c == "local");
-    let registration = if local { "service-local.json" } else { "service.json" };
     [
-        xdg("XDG_STATE_HOME", &[".local", "state"]).map(|d| d.join("opencode").join(registration)),
-        set("OPENCODE_CONFIG_DIR").map(|d| d.join("service.json")),
-        xdg("XDG_CONFIG_HOME", &[".config"]).map(|d| d.join("opencode").join("service.json")),
+        xdg("XDG_STATE_HOME", &[".local", "state"]).map(|d| d.join("opencode").join(registration_filename(&var))),
+        set("OPENCODE_CONFIG_DIR").map(|d| d.join(SERVICE_FILE)),
+        xdg("XDG_CONFIG_HOME", &[".config"]).map(|d| d.join("opencode").join(SERVICE_FILE)),
     ]
     .into_iter()
     .flatten()
@@ -191,10 +212,7 @@ fn discover_with_service(default: &Server, explicit_env_url: bool, svc: Option<L
 /// that fails them is looked for again the long way ([`discover_local_server`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn registered(default: &Server) -> Option<Server> {
-    // Public standalone discovery API; opencode-kit has no app config.rs layer.
-    #[allow(clippy::disallowed_methods)]
-    let explicit_env_url = std::env::var("OPENCODE_SERVER_URL").ok().is_some_and(|v| !v.trim().is_empty());
-    if explicit_env_url {
+    if explicit_env_url() {
         return None;
     }
     read_local_service().map(|svc| candidate_for_service(&svc, default.media_refs))
@@ -219,10 +237,23 @@ pub fn discover_local_reach(default: &Server, registered_up: Option<bool>) -> (S
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // Public standalone discovery API; opencode-kit has no app config.rs layer.
-        #[allow(clippy::disallowed_methods)]
-        let explicit_env_url = std::env::var("OPENCODE_SERVER_URL").ok().is_some_and(|v| !v.trim().is_empty());
-        discover_with_service(default, explicit_env_url, read_local_service(), registered_up)
+        discover_with_service(
+            default,
+            explicit_env_url(),
+            read_local_service(),
+            registered_up,
+        )
     }
+}
+
+/// Whether a non-empty `OPENCODE_SERVER_URL` names the server, read once at launch: every launch
+/// and health discovery pass asks. A value that isn't Unicode names none (as `env::var` read it).
+#[cfg(not(target_arch = "wasm32"))]
+fn explicit_env_url() -> bool {
+    static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXPLICIT.get_or_init(|| {
+        std::env::var_os("OPENCODE_SERVER_URL")
+            .is_some_and(|v| v.to_str().is_some_and(|v| !v.trim().is_empty()))
+    })
 }
 

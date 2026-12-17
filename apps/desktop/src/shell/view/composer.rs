@@ -3,127 +3,84 @@ use opencode_kit::model::Attachment;
 use rune::{KeyEvent, TextEdit, Transition};
 pub use session_view::composer::ComposerHost;
 
-use super::narrow::{self, Agent};
 use super::*;
 use opencode_i18n::t;
 
+mod dock;
+mod toolbar;
 pub(super) mod touch;
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
+pub(super) use dock::composer_dock;
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
+pub(crate) use dock::composer_in;
+pub(crate) use dock::{COMPOSER_EDITOR_REGION, note_draft_title_rendered};
+pub(super) use dock::{
+    composer, composer_chrome_stamp_hash, composer_dock_hash, composer_dock_with, composer_retained,
+    composer_draft_body_hash, composer_launch_token, draft_title_hash, selected_model_badge,
+};
+
+thread_local! {
+    /// Set while building a stamped composer body (`dock::composer` / `dock::composer_retained`)
+    /// so `App`'s attachment-queue `ComposerHost` getters do not subscribe the enclosing
+    /// `region_with` to the window-wide `queue_tracked()` cell, while every external caller
+    /// (`ready`, `stopping`, `touch::bar`, and unstamped `composer_in`) stays tracked.
+    static ATTACH_QUEUE_UNTRACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[must_use]
+struct AttachQueueUntrackedGuard(bool);
+
+impl AttachQueueUntrackedGuard {
+    #[inline]
+    fn enter() -> Self {
+        Self(ATTACH_QUEUE_UNTRACKED.replace(true))
+    }
+}
+
+impl Drop for AttachQueueUntrackedGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ATTACH_QUEUE_UNTRACKED.set(self.0);
+    }
+}
+
+#[inline]
+fn attach_queue_untracked() -> bool {
+    ATTACH_QUEUE_UNTRACKED.get()
+}
+
+#[inline]
+fn attach_queue(app: &App) -> &crate::attachments::AttachQueue {
+    let cell = app.composer_ext.attach.queue_tracked();
+    if attach_queue_untracked() {
+        rune::Tracked::untracked(cell)
+    } else {
+        std::ops::Deref::deref(cell)
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Composer and status bar
 
-/// Precomputed untracked inputs for `composer-dock`, shared with the enclosing `session` page
-/// region so global edge-slot updates (4 Hz `window.bottom` / `window.right`) reuse the whole
-/// session subtree without double-hashing `composer_surfaces_version`.
-pub(super) fn composer_dock_hash(
-    s: &App,
-    p: &Pal,
-    composer_surfaces_ver: u64,
-    pill_tip_ver: u64,
-    known_session_ver: Option<(&str, u64)>,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let (session_ver, is_child) = match &*s.route {
-        Route::Session { id, .. } => (
-            Some(known_session_ver.filter(|(k, _)| *k == id).map_or_else(
-                || crate::plugin_host::services::session_version(s, id),
-                |(_, v)| v,
-            )),
-            s.session(id).is_some_and(|i| i.parent.is_some()),
-        ),
-        _ => (None, false),
-    };
-    // Native desktop never uses the touch composer dock (`packages/app/src/composer/editor/editor.tsx:121-124`).
-    let touch = cfg!(target_arch = "wasm32") && session_view::style::touch_controls();
-    let touch_server_ver = touch.then(|| (crate::servers::runtime::version(), crate::servers::health::version()));
-    let inputs = (
-        (p.theme, p.generation, p.dark),
-        opencode_i18n::locale().id(),
-        session_view::style::dock_w().to_bits(),
-        (touch, session_view::style::hover_none(), touch_server_ver),
-        (s.narrow(), s.layout.narrow.sm()),
-        session_view::scroller::device_scale().to_bits(),
-        crate::keymap::overrides::version(),
-        crate::speech::listening(s),
-        composer_surfaces_ver,
-        (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
-        (session_ver, is_child),
-        rune::Tracked::untracked(&s.composer),
-    );
-    let mut h = std::hash::DefaultHasher::new();
-    inputs.hash(&mut h);
-    h.finish()
+fn sidebar_shows_draft_title(s: &App) -> bool {
+    use crate::tabs::actions::NavSurface;
+    s.shows_sidebar()
+        && (*rune::Tracked::untracked(&s.sidebar_open) || s.peek_state().shown())
+        && s.nav_surface() == NavSurface::Sessions
 }
 
-pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
-    let hash = composer_dock_hash(
-        s,
-        p,
-        crate::plugin_host::composer_surfaces_version(s),
-        crate::plugin_host::ui::tooltip::slot_version_any(s, &["pill:"]),
-        None,
-    );
-    composer_dock_with(s, p, hash)
-}
-
-pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash) -> El {
-    rune::region_with("composer-dock", inputs, || {
-        // Child/subagent sessions hide the prompt composer, queue, and free-limit panel, showing
-        // only any active question/permission dock (mb-2) above the quiet `SubagentBar`
-        // (`packages/app/src/session/composer/session-composer-region.tsx:41,68-111`).
-        if let Route::Session { id, .. } = &*s.route
-            && s.session(id).is_some_and(|i| i.parent.is_some())
-        {
-            let dock = session_view::composer::request_dock(s, p).map(|el| el.mb(8.0));
-            let status = crate::subagents::reply::status_line(s, p, id);
-            return col()
-                .key("composer-dock")
-                .w_full()
-                .center()
-                .px(crate::view::DOCK_SIDE)
-                .pb(crate::view::DOCK_SIDE)
-                .children(dock)
-                .children(status);
-        }
-        // A session whose folder is gone shows its card in the composer's place, and nothing
-        // over it (`region.tsx`: `above` hides while `missing()`).
-        let missing = crate::location_missing::replaces_composer(s);
-        let queue = match &*s.route {
-            Route::Session { id, .. } => {
-                (!missing).then(|| col().key("queue-room").w_full().items_center().child(crate::queue::panel(s, p, id, s.busy(id))))
-            }
-            _ => None,
-        };
-        let body = if missing {
-            crate::location_missing::panel(s, p)
-        } else if crate::free_limit::replaces_composer(s) {
-            crate::free_limit::panel(s, p)
-        } else {
-            composer(s, p)
-        };
-        col()
-            .key("composer-dock")
-            .w_full()
-            .center()
-            .px(crate::view::DOCK_SIDE)
-            .pb(crate::view::DOCK_SIDE)
-            .children(queue)
-            .child(body)
-    })
-}
-
-/// The composer. A timeline image dragged onto it attaches, as a file from Finder does; the page
-/// takes every other drop (`dropzone`).
-pub(super) fn composer(s: &App, p: &Pal) -> El {
-    session_view::composer::composer(s, p)
-        .on_drop_files(crate::dropzone::drop)
-        .accepts_files(session_view::images::drag::is_own)
-        .on_drop_hover(crate::dropzone::hover)
-}
-
-/// The composer, keyed `{scope}-composer` when `scope` isn't empty (copies on one stage).
-pub(crate) fn composer_in(s: &App, p: &Pal, scope: &str) -> El {
-    session_view::composer::composer_in(s, p, scope)
+fn composer_on_change_guards(s: &App) -> (u64, u64, u64, u64, u64, u64, u64) {
+    let slots = &s.kernel.slots;
+    (
+        dock::dictation_stamp(s),
+        crate::plugin_host::services::composer_state::ghost_version(s),
+        slots.version(&crate::tab_hints::TAB_HINTS),
+        slots.version(&crate::add_menu::ADD_MENU),
+        slots.version(&crate::quote::QUOTE),
+        slots.version(&crate::suggestions::SUGGEST),
+        rune::Tracked::version(s.composer_ext.attach.queue_tracked()),
+    )
 }
 
 fn composer_attachment_pairs(app: &App) -> Vec<(String, String)> {
@@ -146,11 +103,33 @@ impl session_view::dock::DockHost for App {
     fn dock_pending(&self, id: &str) -> Vec<opencode_kit::model::Pending> {
         self.pending_for(id).into_iter().cloned().collect()
     }
+    fn dock_pending_stamp(&self, id: &str) -> session_view::dock::DockPendingStamp {
+        let pending = rune::Tracked::untracked(&self.pending);
+        if pending.is_empty() {
+            return session_view::dock::DockPendingStamp::Empty;
+        }
+        let auto_accept = self.auto_accepts(id);
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        (
+            rune::Tracked::id(&self.pending),
+            rune::Tracked::version(&self.pending),
+            crate::session_cost::sessions_lineage_version(self),
+            auto_accept,
+        )
+            .hash(&mut h);
+        for p in pending {
+            if let opencode_kit::model::Pending::Permission { session, .. } = p {
+                (session.as_str(), self.auto_accepts(session)).hash(&mut h);
+            }
+        }
+        session_view::dock::DockPendingStamp::NonEmpty(h.finish())
+    }
     fn dock_parent(&self, id: &str) -> Option<String> {
-        self.session(id).and_then(|i| i.parent.as_deref().map(str::to_owned))
+        self.session_untracked(id).and_then(|i| i.parent.as_deref().map(str::to_owned))
     }
     fn dock_session_label(&self, id: &str) -> Option<String> {
-        let info = self.session(id)?;
+        let info = self.session_untracked(id)?;
         let title = info.title.trim();
         if !title.is_empty() {
             return Some(title.to_owned());
@@ -158,18 +137,14 @@ impl session_view::dock::DockHost for App {
         let agent = info.agent.trim();
         (!agent.is_empty()).then(|| opencode_kit::model::capitalize(agent))
     }
-    fn dock_auto_accept(&self) -> bool {
-        self.settings.auto_accept
+    fn dock_auto_accept(&self, session: &str) -> bool {
+        self.auto_accepts(session)
     }
-    fn dock_question_composer(&self) -> bool {
-        // On by default in every build (`settings/model.tsx`, `opencode#68047`).
-        self.settings.question_composer()
+    fn dock_permission_menu(&self, id: &str, trigger: El) -> El {
+        crate::permission::menu_button(self, id, trigger)
     }
-    fn dock_question_submit(&self) -> session_view::dock::question::SubmitKey {
-        match self.settings.question_submit {
-            crate::settings::QuestionSubmitKey::Enter => session_view::dock::question::SubmitKey::Enter,
-            crate::settings::QuestionSubmitKey::ModEnter => session_view::dock::question::SubmitKey::ModEnter,
-        }
+    fn dock_automation_schedule(&self, trigger: &opencode_kit::model::AutomationTrigger) -> String {
+        crate::automations::format::pending_trigger_label(trigger)
     }
     fn dock_reply_permission(&mut self, id: &str, decision: &str) {
         self.reply_permission(id, decision);
@@ -180,22 +155,39 @@ impl session_view::dock::DockHost for App {
     fn dock_dismiss_form(&mut self, id: &str) {
         self.dismiss_form(id);
     }
+    fn dock_save_secret(&mut self, req: session_view::dock::secret::SaveRequest, _tx: &mut Tx) {
+        self.save_secret_form(req);
+    }
     fn dock_waiting(&self, id: &str) -> bool {
         self.pending.iter().any(|p| p.id() == id)
     }
     fn dock_busy(&self, id: &str) -> bool {
-        self.kernel.slots.get(&crate::permission::PERMISSION_SENT).busy(id)
+        self.kernel
+            .slots
+            .get(&crate::permission::PERMISSION_SENT)
+            .for_server(self.checkout.active_untracked())
+            .busy(id)
     }
     fn dock_refocus(&self) -> bool {
         self.subagent_page().is_none()
     }
+    fn dock_dictation_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        // A pending sequence owns its next stroke even if that stroke is plain text.
+        crate::keys::field_overlay_key(self, ev, tx)
+            || crate::key_sequence::field_key(self, ev, tx)
+            || crate::dictation::key(self, ev, tx)
+    }
     fn dock_shortcut(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        self.shortcut(ev, tx)
+        self.shortcut_without_dictation(ev, tx)
     }
 }
 
+
 impl ComposerHost for App {
     fn composer_docked_actions(&self) -> bool { touch::mounted(self) }
+    fn composer_flight_key(&self) -> Option<String> {
+        composer_launch_token(self).map(|draft| format!("draft-composer-launch:{draft}"))
+    }
     fn composer_active_option(&self) -> Option<String> {
         // When the commands popover's own search input is active, that combobox carries `active_descendant`
         // (`suggestionsOpen` in `packages/app/src/composer/editor/editor.tsx:121-122`, `opencode#67958`).
@@ -214,7 +206,7 @@ impl ComposerHost for App {
         &mut self.composer
     }
     fn composer_busy(&self) -> bool {
-        matches!(&*self.route, Route::Session { id, .. } if self.busy(id))
+        matches!(rune::Tracked::untracked(&self.route), Route::Session { id, .. } if self.busy(id))
     }
     fn composer_send(&mut self, tx: &mut Tx) {
         self.send(tx);
@@ -247,7 +239,10 @@ impl ComposerHost for App {
         crate::stop::press(self, tx);
     }
     fn composer_attachments(&self) -> &[Attachment] {
-        &self.composer_ext.attach.files
+        &attach_queue(self).files
+    }
+    fn composer_queue_card_key(&self, file: &str) -> Option<String> {
+        Some(self.kernel.slots.untracked(&crate::queue::QUEUE_OPS).next_card_key(file))
     }
     fn composer_remove_attachment(&mut self, id: &str) {
         let removed_keys: Vec<String> = self
@@ -265,7 +260,16 @@ impl ComposerHost for App {
         self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_cache();
         self.suggest_edited();
     }
+    fn composer_accepts_images(&self) -> bool {
+        !self.composer_ext.pickers.models_loaded() || self.attachment_input().image
+    }
+    fn composer_paste_rejected(&mut self, title: &str, description: &str) {
+        crate::status_toast::fail(self, title, description);
+    }
     fn composer_paste_attachment(&mut self, a: Attachment) -> bool {
+        if !crate::dropzone::accepts_attachments(self) {
+            return false;
+        }
         let is_image = a.mime.starts_with("image/");
         let should_mention = is_image && !self.composer_shell_mode();
         let existing_key = self
@@ -299,6 +303,9 @@ impl ComposerHost for App {
         true
     }
     fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
+        if !crate::dropzone::accepts_attachments(self) {
+            return false;
+        }
         let normal = !self.composer_shell_mode();
         for path in files {
             let before_inline = self.composer_ext.attach.files.len();
@@ -369,7 +376,7 @@ impl ComposerHost for App {
         self.pick_attachment(tx);
     }
     fn composer_path_attachments(&self) -> &[PathAttachment] {
-        &self.composer_ext.attach.paths
+        &attach_queue(self).paths
     }
     fn composer_remove_path_attachment(&mut self, path: &str) {
         self.composer_ext.attach.paths.retain(|f| f.path != path);
@@ -378,13 +385,36 @@ impl ComposerHost for App {
         self.suggest_edited();
     }
     fn composer_uploading(&self) -> Vec<(String, String, u32)> {
-        self.composer_ext.attach.uploads.list().iter().map(|u| (u.id.clone(), u.name.clone(), u.percent())).collect()
+        let (server, route) = if attach_queue_untracked() {
+            (self.checkout.active_untracked(), rune::Tracked::untracked(&self.route))
+        } else {
+            (crate::servers::runtime::active(self), &*self.route)
+        };
+        let draft = match route {
+            Route::Session { id, .. } | Route::Draft(id) => Some(id.as_str()),
+            Route::Home | Route::Automations => None,
+        };
+        attach_queue(self)
+            .upload_cards_for(server, draft)
+            .map(|u| (u.id.clone(), u.name.clone(), u.percent()))
+            .collect()
     }
     fn composer_cancel_upload(&mut self, id: &str) {
         self.cancel_upload(id);
     }
     fn composer_quote_chips(&self, p: &Pal) -> Vec<El> {
-        crate::quote_cards::chips(self, p).into_iter().chain(crate::add_selection::chips(self, p)).collect()
+        let mut chips = crate::quote_cards::chips(self, p);
+        if !attach_queue(self).context.is_empty() {
+            let _paused = attach_queue_untracked().then(rune::tracked::Paused::new);
+            chips.extend(crate::add_selection::chips(self, p));
+        }
+        chips
+    }
+    fn composer_secret_chips(&self, p: &Pal) -> Vec<El> {
+        crate::session::composer::secrets::chips(self, p)
+    }
+    fn composer_secret_editor(&self, p: &Pal) -> Option<El> {
+        crate::session::composer::secrets::bar_view(self, p)
     }
     fn composer_has_extra_payload(&self) -> bool {
         self.kernel.slots.get(&crate::quote::QUOTE).any()
@@ -392,7 +422,7 @@ impl ComposerHost for App {
     /// Desktop's (`composer/model.ts:113-120`): a shell example, a follow-up while the session
     /// works or has prompts queued, else the question.
     fn composer_placeholder(&self) -> String {
-        let queued = matches!(&*self.route, Route::Session { id, .. } if self.inbox_for(id).is_some_and(|i| i.queued().next().is_some()));
+        let queued = matches!(rune::Tracked::untracked(&self.route), Route::Session { id, .. } if self.inbox_for(id).is_some_and(|i| i.queued().next().is_some()));
         if self.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
             t!("prompt.placeholder.shell", example = "git status")
         } else if self.composer_busy() || queued {
@@ -416,7 +446,7 @@ impl ComposerHost for App {
     /// A session's composer sits on its docks (`region.tsx` passes `borderUnderlay`); the
     /// new-session page's doesn't.
     fn composer_border_underlay(&self) -> bool {
-        matches!(*self.route, Route::Session { .. })
+        matches!(*rune::Tracked::untracked(&self.route), Route::Session { .. })
     }
     fn composer_editing(&self) -> bool {
         self.queue_editing().is_some()
@@ -434,7 +464,16 @@ impl ComposerHost for App {
         if scope.is_empty() && self.composer_docked_actions() {
             return session_view::pickers::view::triggers(self, p);
         }
-        toolbar_items(self, p, scope, queues)
+        toolbar::items(self, p, scope, queues)
+    }
+    fn composer_toolbar_trailing(&self, p: &Pal, scope: &str) -> Vec<El> {
+        if scope.is_empty() && self.composer_docked_actions() {
+            return Vec::new();
+        }
+        toolbar::trailing(self, p, scope)
+    }
+    fn composer_before_editor(&self, p: &Pal) -> Option<El> {
+        crate::dictation::preview(self, p)
     }
     fn composer_below_toolbar(&self, p: &Pal) -> Option<El> {
         crate::dictation::status(self, p)
@@ -443,17 +482,66 @@ impl ComposerHost for App {
         self.kernel.slots.get(&crate::suggestions::SUGGEST).state.held_height()
     }
     fn composer_on_change(&mut self, tx: &mut Tx) {
-        tx.follow_edge();
+        let before = composer_on_change_guards(self);
         crate::dictation::dismiss_error(self);
         crate::plugin_host::services::composer_state::on_composer_edit(self);
         crate::tab_hints::cancel(self, tx);
-        if self.composer_typed() {
+        // Only `!` in normal mode without IME preedit transitions `ADD_MENU` to shell mode;
+        // skip `composer_typed()` otherwise so plain typing never bumps `ADD_MENU`'s `Tracked`
+        // version and preserves `composer-toolbar-items` cache hits.
+        if !self.kernel.slots.untracked(&crate::add_menu::ADD_MENU).shell()
+            && self.composer.text == "!"
+            && self.composer.preedit().is_none()
+            && self.composer_typed()
+        {
             // The + button and the pickers fade out over 200 ms (`editor.tsx:178-182`).
             tx.animated();
+            tx.follow_edge();
             return;
         }
         crate::quote::typed(self, tx);
         self.suggest_input(tx);
+        if !self.composer_docked_actions()
+            && composer_on_change_guards(self) == before
+            && !self.kernel.slots.untracked(&crate::suggestions::SUGGEST).state.is_open()
+            && let Some(slot) = self.kernel.slots.try_untracked(&dock::COMPOSER_EDITOR_REGION)
+        {
+            let (token, sidebar_token) = match rune::Tracked::untracked(&self.route) {
+                Route::Session { .. }
+                    if slot.last_chrome_stamp.get() == Some(dock::composer_chrome_stamp_hash(self)) =>
+                {
+                    (slot.region.mount_token(), None)
+                }
+                Route::Draft(_)
+                    if !self.settings_open()
+                        && !super::draft::egg_live(self)
+                        && slot.last_draft_chrome_stamp.get()
+                            == Some(dock::composer_chrome_stamp_hash(self)) =>
+                {
+                    if sidebar_shows_draft_title(self)
+                        && slot.last_draft_title_hash.get() != Some(dock::draft_title_hash(self))
+                    {
+                        match (slot.draft_region.mount_token(), slot.sidebar_draft_region.mount_token()) {
+                            (Some(draft), Some(sidebar)) => (Some(draft), Some(sidebar)),
+                            _ => (None, None),
+                        }
+                    } else {
+                        (slot.draft_region.mount_token(), None)
+                    }
+                }
+                _ => (None, None),
+            };
+            if let Some(token) = token {
+                tx.retained_only(token);
+                if let Some(sidebar) = sidebar_token {
+                    tx.invalidate_region(sidebar);
+                }
+                self.arm_composer_draft_persist(tx);
+                if crate::plugin_host::services::composer_state::has_composer_text_observers(self) {
+                    tx.request_poll();
+                }
+            }
+        }
     }
     fn composer_set_hovered(&mut self, hovered: bool) {
         if self.composer_ext.pickers.composer_hovered != hovered {
@@ -469,7 +557,22 @@ impl ComposerHost for App {
         true
     }
     fn composer_on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let perf_spans = crate::shell::perf::active_span_handle(self);
+        crate::shell::perf::spans::record_opt(
+            perf_spans.as_ref(),
+            crate::shell::perf::spans::INPUT_ON_KEY,
+            Some("composer.on_key"),
+            || self.composer_on_key_inner(ev, tx),
+        )
+    }
+}
+
+impl App {
+    fn composer_on_key_inner(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         crate::tab_hints::key_down(self, ev, tx);
+        if crate::keys::field_overlay_key(self, ev, tx) {
+            return true;
+        }
         // editor.tsx:343, 387-395: on touch, Return writes a line and Mod+Return submits (never stops).
         if ev.key == Key::Enter && self.composer_docked_actions() && !self.composer.is_composing() {
             if ev.mods.cmd || ev.mods.ctrl {
@@ -480,18 +583,12 @@ impl ComposerHost for App {
             }
             return true;
         }
-        // A plugin's popover or dialog over the page takes Escape though the composer has the
-        // keys (session details opens without taking focus), and the new-session page's location
-        // keys work from its composer, as Desktop matches command keys on the document.
-        if crate::popup::key(self, ev, tx)
-            || crate::plugin_host::popover_key(self, ev, tx)
-            || crate::plugin_host::dialog_key(self, ev, tx)
-            || self.fork_key(ev, tx)
-            || self.jump_key(ev, tx)
-            || self.suggest_key(ev, tx)
+        if self.suggest_key(ev, tx)
+            || crate::escape::secret(self, ev, tx)
+            // Match the window handler: cancel recording before shell exit, edit cancel or Stop.
+            || (ev.key == Key::Escape && crate::dictation::is_active(self) && crate::dictation::key(self, ev, tx))
             || self.add_key(ev, tx)
             || self.draft_location_key(ev, tx)
-            || crate::knobs::open_key(self, ev, tx)
             || crate::subagents::reply::esc(self, ev, tx)
             || self.queue_edit_key(ev, tx)
             || crate::stop::key(self, ev, tx)
@@ -499,10 +596,6 @@ impl ComposerHost for App {
             return true;
         }
         if ev.key == Key::Escape && !self.route_busy() && crate::status_toast::key(self, ev, tx) {
-            return true;
-        }
-        // A recording takes Escape before the page's layers: it throws the dictation away.
-        if ev.key == Key::Escape && crate::dictation::is_active(self) && crate::dictation::key(self, ev, tx) {
             return true;
         }
         // Escape closes the topmost layer and the caret stays put: a contenteditable keeps focus
@@ -540,7 +633,7 @@ impl ComposerHost for App {
             }
             return true;
         }
-        if self.shortcut(ev, tx) || self.picker_key(ev, tx) || self.history_key(ev, tx) {
+        if self.shortcut(ev, tx) || (self.pickers().open().is_none() && self.picker_key(ev, tx)) || self.history_key(ev, tx) {
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -550,135 +643,6 @@ impl ComposerHost for App {
         }
         false
     }
-}
-
-/// The items before `submit` in the bar under the editor. In a narrow window its pickers fold, a
-/// step at a time (`narrow::Toolbar`), so Send never clips (p263).
-fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
-    let selected = s.selection();
-    let model = selected.model;
-    let effort = if model::is_default_effort(&model.variant) {
-        t!("common.default").into()
-    } else {
-        model::effort_label(&model.variant)
-    };
-    let agent = s.picker_show_agent().then(|| model::capitalize(&selected.agent));
-    let model_name = s.composer_ext.pickers.model_name(&model);
-    let provider = s.composer_ext.pickers.provider_label(&model);
-    // What the model's button measures to: the provider, its slash's 6 pt either side, the name,
-    // or the glyph and path ⌘⇧K › Composer chrome picks.
-    let model_w = session_view::pickers::view::model_label_w(&s.diag.knobs, &model, provider.as_deref(), &model_name, |w| narrow::text_w(w, UI));
-    let mic = crate::dictation::toolbar(s, p);
-    let dictating = crate::dictation::is_active(s);
-    // Desktop's `Default` shows only under the pointer and otherwise keeps its room past the
-    // row's end, which scrolls (`editor.tsx`, `overflow-x-auto`): it folds nothing. The row folds as
-    // if it weren't there, and it shows where it fits without folding anything.
-    let default_effort = model.variant.is_empty() || model.variant == "default";
-    let badge = session_view::pickers::view::model_trigger_badge(s, &model.key());
-    let badge_text = badge.as_ref().map(|(l, _)| l.as_str());
-    let fold_with = |effort: Option<&str>| folds(s, scope, agent.as_deref(), model_w, badge_text, effort, mic.is_some(), dictating);
-    let fold = fold_with(s.has_effort().then_some(effort.as_str()).filter(|_| !default_effort));
-    let effort_shows = s.has_effort() && fold.effort && (!default_effort || fold_with(Some(effort.as_str())) == fold);
-    let agent = agent.and_then(|name| match fold.agent {
-        Agent::Name => Some(picker_trigger(s, p, Kind::Agent, &name, p.muted, fold.chevrons)),
-        Agent::Icon => Some(agent_icon(s, p, &name)),
-        Agent::Gone => None,
-    });
-    let hidden = |el: El| crate::add_menu::shell_hidden(s, el);
-    let mut out = vec![crate::add_menu::trigger(s, p)];
-    out.extend(agent.map(hidden));
-    out.push(hidden(session_view::pickers::view::model_trigger(s, p, &model, provider.as_deref(), &model_name, badge.as_ref().map(|(l, d)| (l.as_str(), *d)), fold.chevrons).shrink().min_w(0.0)));
-    if effort_shows {
-        out.push(hidden(session_view::pickers::view::effort_trigger(s, p, &model.variant, fold.chevrons)));
-    }
-    // Shell mode has no other delivery, and its Exit stands where that hint would.
-    let actions = if s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
-        Some(crate::add_menu::exit_shell_button(p, s.layout.narrow.sm()))
-    } else {
-        // An open queued prompt's other delivery steers it, whether or not a turn runs
-        // (`editor.tsx:1430-1440`).
-        let editing = s.queue_editing().is_some() && session_view::composer::ready(s);
-        let steer = editing || s.settings.follow_up == crate::settings::FollowUp::Queue;
-        let has_queue = !editing
-            && matches!(&*s.route, Route::Session { id, .. } if !crate::queue::rows(s, id).is_empty());
-        (queues || editing)
-            .then(|| crate::queue::alternate_hint_for_room::<App>(p, "room", s.layout.narrow.sm(), steer, has_queue))
-            .flatten()
-    };
-    out.push(spacer().key("room").h(28.0).min_w(0.0).justify_end().center_y().children(actions));
-    // Shell mode keeps only Exit beside Send (`editor.tsx:491-528`), unless a dictation runs.
-    // It goes and comes back at once, so Exit never lands over it; while it shows, it rides the
-    // composer's edge as Send does (an instant-changes slot would jump to where it lands).
-    out.extend(mic.filter(|_| (fold.mic && !s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell()) || dictating).map(|m| m.transition(rune::Transition::none())));
-    out
-}
-
-/// How far the toolbar folds to fit the width the composer had at the last layout.
-#[allow(clippy::too_many_arguments)]
-fn folds(
-    s: &App,
-    scope: &str,
-    agent: Option<&str>,
-    // The model's label's `[no_chevron, chevron]` widths (`model_label_w`).
-    model_w: [f32; 2],
-    badge: Option<&str>,
-    effort: Option<&str>,
-    mic: bool,
-    dictating: bool,
-) -> narrow::Toolbar {
-    // Pre-measure every toolbar label once so building the 7-entry fold table is pure arithmetic.
-    let shell_w = s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell().then(|| {
-        // Exit and its keys (from 640 wide), 6 in and 6 apart, and 10 before Send.
-        let keys = if s.layout.narrow.sm() { 6.0 + narrow::text_w(t!("common.key.esc"), UI_SMALL) + 8.0 } else { 0.0 };
-        narrow::text_w(t!("ui.promptInput.exitShell"), UI_MED) + keys + 12.0 + 10.0
-    });
-    let agent_w = agent.map(|name| narrow::text_w(name, UI));
-    let badge_w = badge.map_or(0.0, |b| 4.0 + 8.0 + narrow::text_w(b, session_view::pickers::view::TRIGGER_BADGE));
-    let model_w = model_w.map(|w| w + badge_w);
-    let effort_w = effort.map(|e| narrow::text_w(e, UI));
-    let picker_chevrons = session_view::pickers::view::caret_for(&s.diag.knobs, Kind::Model, true).takes_room();
-    // A ghost button: 11 in, then the chevron 4 after the label and 7 from the end, or 11.
-    let chip = |text_w: f32, chevron: bool| 11.0 + text_w + if chevron { 27.0 } else { 11.0 };
-    let need = |k: usize| {
-        let t = narrow::Toolbar::after(k);
-        let picker_chev = t.chevrons && picker_chevrons;
-        // The add button and its 2 pt margin, the room, and Send.
-        let (mut sum, mut count) = (30.0 + 0.0 + 28.0_f32, 3usize);
-        let mut push = |w: f32| {
-            sum += w;
-            count += 1;
-        };
-        if let Some(w) = shell_w {
-            push(w);
-        }
-        if mic && (t.mic || dictating) {
-            push(28.0);
-        }
-        match (agent_w, t.agent) {
-            (Some(w), Agent::Name) => push(chip(w, picker_chev)),
-            (Some(_), Agent::Icon) => push(28.0),
-            _ => {}
-        }
-        let whole = chip(model_w[usize::from(picker_chev)], picker_chev);
-        push(if t.model_whole { whole } else { whole.min(narrow::MODEL_FLOOR) });
-        if let Some(w) = effort_w.filter(|_| t.effort) {
-            push(chip(w, picker_chev));
-        }
-        sum + 2.0 * (count - 1) as f32
-    };
-    // Compare against the 7 fold thresholds inside `layout_with` so continuous pane-resize drags
-    // return an unchanged step `0..=6` instead of a raw width, avoiding per-pixel `composer-dock`
-    // invalidations and extra Rune layout-convergence view passes (`PASSES = 2`).
-    let needs: [f32; narrow::Toolbar::FOLDS + 1] = std::array::from_fn(need);
-    let step = rune::memo::layout_with(&super::header::scoped(scope, "composer"), move |r| {
-        narrow::steps(Some(r[2] - 16.0), narrow::Toolbar::FOLDS, |k| needs[k])
-    })
-    .unwrap_or(0);
-    narrow::Toolbar::after(step)
-}
-
-fn agent_icon(s: &App, p: &Pal, name: &str) -> El {
-    session_view::pickers::view::agent_icon(s, p, name)
 }
 
 pub(super) fn picker_trigger(s: &App, p: &Pal, kind: Kind, label: &str, color: Color, chevron: bool) -> El {
@@ -701,6 +665,7 @@ pub(super) fn status_bar(s: &App, p: &Pal, info: Option<&SessionInfo>) -> El {
         .child(text((*s.diag.status).clone()).font(UI_SMALL).color(p.faint))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod badge_scenes {
     use std::collections::HashMap;
     use serde_json::json;

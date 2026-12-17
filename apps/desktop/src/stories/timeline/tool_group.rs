@@ -9,6 +9,9 @@ use rune::{Play, Tx};
 use crate::App;
 use crate::stories::{Trigger, replay, sid};
 
+#[path = "tool_group/drip.rs"] mod tool_group_drip;
+#[path = "tool_group/explored_stream.rs"] mod explored_stream;
+
 pub const KEYS: &[Trigger] = &[
     replay(open),
     Trigger { key: 'o', label: "Open or shut the group", run: |s, tx| flip(s, tx) },
@@ -20,18 +23,31 @@ pub const KEYS: &[Trigger] = &[
 pub const GROUP: &str = "c-call_fold_00";
 const TOOLS: usize = 40;
 const LIVE_TOOLS: usize = 50;
+/// The tall group's first tool id, and so its row key (`turns::fold`).
+const TALL_GROUP: &str = "c-call_tall_00";
+/// A group as long as Kit's capture (64 rows), most a flat Code Mode `execute` drawing its
+/// nested calls and output under the trigger.
+const TALL_TOOLS: usize = 64;
 
 const GROUP_VARIANTS: &[(&str, usize)] = &[
     ("Settled (40 tools)", 0),
     ("In progress (50 actions)", 1),
     ("Interactive (50 in progress)", 2),
+    ("Tall Code Mode (64 actions)", 3),
+    ("Settled (40 tools, measured)", 4),
+    ("Simultaneous drip", 5),
+    ("Settled (400 tools, measured)", 6),
 ];
 
 /// Ends session `session` with a prompt, a turn that used [`TOOLS`] tools, and its answer.
 pub fn add_long_group(s: &mut App, session: &str) {
+    add_settled_group(s, session, TOOLS);
+}
+
+fn add_settled_group(s: &mut App, session: &str, count: usize) {
     let Some(t) = s.transcripts.get_mut(session) else { return };
     let names = ["read", "grep", "shell", "glob", "read", "execute", "skill"];
-    let parts: Vec<Part> = (0..TOOLS)
+    let parts: Vec<Part> = (0..count)
         .map(|k| {
             let name = names[k % names.len()];
             Part::tool(
@@ -47,6 +63,48 @@ pub fn add_long_group(s: &mut App, session: &str) {
     t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold1".into(), completed: Some(1).into(), parts: parts.into(), ..Default::default() }));
     let answer = vec![Part::Text { text: "Read it all again: the watchdog and the backoff hold up.".into() }];
     t.messages.push(Message::Assistant(Assistant { id: "msg_zzfold2".into(), completed: Some(2).into(), parts: answer.into(), ..Default::default() }));
+}
+
+/// One row of the tall group, keyed `call_tall_{k:02}`: every eighth a compact read, the rest a
+/// flat Code Mode `execute` with six nested calls and a dozen output lines.
+fn tall_tool_part(k: usize) -> Part {
+    let id = format!("call_tall_{k:02}");
+    if k % 8 == 7 {
+        let input = serde_json::json!({ "path": format!("src/module_{k:02}.rs") });
+        return Part::tool(id, "read", ToolStatus::Completed, vec![], ToolPayload::new("read", input, serde_json::Value::Null));
+    }
+    let calls: Vec<serde_json::Value> = (0..6)
+        .map(|n| serde_json::json!({ "tool": "read", "status": "completed", "input": { "path": format!("src/step_{k:02}_{n}.rs") } }))
+        .collect();
+    let output = (0..12).map(|n| format!("read src/step_{k:02}_{n}.rs")).collect::<Vec<_>>().join("\n");
+    let input = serde_json::json!({ "code": format!("for (let n = 0; n < 6; n++) await tools.read({{ path: \"src/step_{k:02}.rs\" }});") });
+    let metadata = serde_json::json!({ "toolCalls": calls, "output": output });
+    Part::tool(id, "execute", ToolStatus::Completed, vec![], ToolPayload::new("execute", input, metadata))
+}
+
+/// Ends `session` with a long history, then the turn whose [`TALL_TOOLS`] rows are mostly flat
+/// Code Mode `execute` blocks, as in Kit's capture (Hex annotation `1796882700705`): a group of
+/// 64 rows that used to open with a 1-2 frame slam to the top.
+fn add_tall_group(s: &mut App, session: &str) {
+    // Keep one row per execute: flattening changes the trigger to the first nested call.
+    s.settings.new_code_mode_timeline = Some(false);
+    let dir = s.session(session).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    let Some(t) = s.transcripts.get_mut(session) else { return };
+    for n in 0..8 {
+        t.messages.push(Message::User { id: format!("msg_zztallu{n}"), text: format!("Keep going through the reconnect work, pass {n}.").into() });
+        t.messages.push(Message::Assistant(Assistant {
+            id: format!("msg_zztalla{n}"),
+            completed: Some(n as i64 + 1).into(),
+            parts: vec![Part::Text { text: "The watchdog and the backoff hold up; moving on to the next file.".into() }].into(),
+            ..Default::default()
+        }));
+    }
+    let parts: Vec<Part> = (0..TALL_TOOLS).map(tall_tool_part).collect();
+    t.messages.push(Message::User { id: "msg_zztall0".into(), text: "Now scan and read the rest in one pass.".into() });
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zztall1".into(), completed: Some(9).into(), parts: parts.into(), ..Default::default() }));
+    let answer = vec![Part::Text { text: "Read them all: nothing else points at the reconnect bug.".into() }];
+    t.messages.push(Message::Assistant(Assistant { id: "msg_zztall2".into(), completed: Some(10).into(), parts: answer.into(), ..Default::default() }));
 }
 
 fn live_tool_part(k: usize, status: ToolStatus) -> Part {
@@ -104,6 +162,18 @@ fn open(s: &mut App, tx: &mut Play<App>) {
             tx.after(3.9, |s, tx| flip(s, tx));
         }
         2 => add_live_long_group(s, &id),
+        3 => {
+            add_tall_group(s, &id);
+            tx.after(0.8, |s, tx| flip(s, tx));
+            tx.after(2.2, |s, tx| flip(s, tx));
+        }
+        4 | 6 => {
+            add_settled_group(s, &id, if *s.fixture_run.variant == 6 { 400 } else { TOOLS });
+            tx.after(0.6, |s, tx| flip(s, tx));
+            tx.after(if *s.fixture_run.variant == 6 { 1.6 } else { 0.95 }, |s, tx| scroll(s, tx));
+            tx.after(2.8, |s, tx| flip(s, tx));
+        }
+        5 => tool_group_drip::open(s, tx, &id),
         _ => {
             add_long_group(s, &id);
             tx.after(0.6, |s, tx| flip(s, tx));
@@ -113,16 +183,25 @@ fn open(s: &mut App, tx: &mut Play<App>) {
     }
 }
 
-/// Opens or shuts the group, as a press on its header does.
+/// Opens or shuts the group, as a press on its header does. Variants 3–6 call
+/// [`session_view::turns::press_group`] directly to exercise the lazy backward height estimator.
 fn flip(s: &mut App, tx: &mut Tx) {
-    let count = if *s.fixture_run.variant >= 1 { LIVE_TOOLS } else { TOOLS };
+    match *s.fixture_run.variant {
+        3 => return crate::turns::press_group(s, tx, &sid(s), TALL_GROUP),
+        4..=6 => return crate::turns::press_group(s, tx, &sid(s), GROUP),
+        _ => {}
+    }
+    let count = if matches!(*s.fixture_run.variant, 1 | 2) { LIVE_TOOLS } else { TOOLS };
     crate::disclosure::toggle_group_rows(GROUP.into(), count as f32 * 32.0, count)(s, tx);
 }
 
-/// Scrolls the open group's twentieth step to the middle of the timeline, under its stuck header.
+/// Scrolls into the open group under its stuck header (picking a mounted tail step while rising).
 fn scroll(s: &mut App, tx: &mut Tx) {
-    if s.timeline_fx.expanded.contains(GROUP) {
-        tx.scroll_key_to("tool-call_fold_20", 160.0);
+    let (v, (group, stem, count)) = (*s.fixture_run.variant, match *s.fixture_run.variant { 3 => (TALL_GROUP, "call_tall_", TALL_TOOLS), 6 => (GROUP, "call_fold_", 400), _ => (GROUP, "call_fold_", TOOLS) });
+    if s.timeline_fx.expanded.contains(group) {
+        let idx = s.timeline_fx.expanded.opening_tail_skip(group).map_or(20, |skip| (skip + 4).min(count - 1));
+        let kind = match v { 3 if idx % 8 == 7 => "reads", 1 | 2 | 5 if idx % 6 == 1 => "reads", 1 | 2 | 5 if idx % 6 == 5 => "skills", 0 | 4 | 6 if matches!(idx % 7, 0 | 4) => "reads", _ => "step" };
+        tx.scroll_key_to(crate::turns::group_step_path(group, &format!("{kind}-{stem}{idx:02}")), 160.0);
     }
 }
 
@@ -135,6 +214,12 @@ const EXEC_SHEET_VARIANTS: &[(&str, usize)] = &[
     ("Long independent scroll", 3),
     ("Failed error", 4),
     ("Running", 5),
+    ("Minified allSettled", 6),
+    ("Text, one call, Code open", 7),
+    ("Logs only", 8),
+    ("Failed call, Calls open", 9),
+    ("Large array (virtualized)", 10),
+    ("Long text (virtualized)", 11),
 ];
 
 const EXEC_SHEET_KEYS: &[Trigger] = &[replay(|s, _| execute_sheet_variant(s, *s.fixture_run.variant))];
@@ -151,23 +236,31 @@ rune_register::register!(crate::stories::STORY_LIST: crate::stories::Story = [
 const ROW_KEYS: &[Trigger] = &[
     replay(open_rows),
     Trigger { key: 'o', label: "Open or shut the Shell", run: |s, tx| press(s, tx, SHELL) },
-    Trigger { key: 'e', label: "Open or shut the Execute", run: |s, tx| press(s, tx, EXECUTE) },
+    Trigger { key: 'e', label: "Open or shut Execute output", run: |s, tx| press(s, tx, EXECUTE) },
 ];
 
 const SHELL: &str = "call_shell_tour";
 const EXECUTE: &str = "call_execute_tour";
 
 fn open_rows(s: &mut App, tx: &mut Play<App>) {
+    // The tour's completed Execute returns four lines of JSON. Keep the
+    // call intact so the real Output disclosure is mounted on every replay.
+    s.settings.new_code_mode_timeline = Some(false);
     tour(s, Some("c-call_shell_tour"), &[]);
+    let dir = s.session(crate::stories::fixture_ids::TOUR).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
+    crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    crate::disclosure::set_open(s, &session_view::tools::sub_key(EXECUTE, "output"), false);
+    crate::disclosure::set_open(s, &session_view::tools::key(SHELL), false);
     tx.after(0.6, |s, tx| press(s, tx, SHELL));
     tx.after(1.5, |s, tx| press(s, tx, EXECUTE));
     tx.after(2.4, |s, tx| press(s, tx, EXECUTE));
     tx.after(3.3, |s, tx| press(s, tx, SHELL));
 }
 
-/// Opens or shuts tool `id` (both shut by default in Compact), as a press on its row does.
+/// Press the same disclosure as the Shell trigger or Execute's Output row.
 fn press(s: &mut App, tx: &mut Tx, id: &str) {
-    crate::disclosure::toggle(session_view::tools::key(id), format!("tool-{id}"))(s, tx);
+    let key = if id == EXECUTE { session_view::tools::sub_key(id, "output") } else { session_view::tools::key(id) };
+    crate::disclosure::toggle(key, format!("tool-{id}"))(s, tx);
 }
 
 const ROW_KNOBS: &[rune_knobs::Group] = &[rune_knobs::Group::new("Tool rows", "stage", &[crate::disclosure::FOLD_SPEED, crate::disclosure::FOLD_FEATHER])];
@@ -255,6 +348,7 @@ fn codemode_scene(s: &mut App, full_codemode: bool, separate: bool) {
     let session = crate::stories::sid(s);
     let dir = s.session(&session).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
     crate::session::meta::flags::set_fixture(s, dir, "full_codemode", full_codemode);
+    s.settings.new_code_mode_timeline = Some(false);
     if separate {
         s.settings.timeline_detail = session_view::detail::PRESETS[0].2;
     }
@@ -395,6 +489,7 @@ rune_register::register!(crate::stories::scenes::SCENE_LIST: crate::stories::sce
     ("tools-execute-code-long", |s| execute_sheet_variant(s, 3)),
     ("tools-execute-code-error", |s| execute_sheet_variant(s, 4)),
     ("tools-execute-code-running", |s| execute_sheet_variant(s, 5)),
+    ("tools-execute-code-minified", |s| execute_sheet_variant(s, 6)),
     ("tools-shell-long", |s| {
         tour(s, Some("c-call_shell_tour"), &["tool:call_shell_tour"]);
         long_command(s);
@@ -411,6 +506,7 @@ rune_register::register!(crate::stories::scenes::SCENE_LIST: crate::stories::sce
     ("codemode-script-cards", codemode_script_cards_scene),
     ("codemode-waiting-shell", codemode_waiting_shell_scene),
     ("codemode-flattened-experiment", codemode_flattened_experiment_scene),
+    ("explored-stream-expand", explored_stream::scene),
 ]);
 
 fn codemode_flattened_scene(s: &mut App) {
@@ -488,6 +584,7 @@ fn codemode_script_cards_scene(s: &mut App) {
     tour(s, None, &[]);
     let dir = s.session(sid).map(|i| i.directory.clone()).filter(|d| !d.is_empty());
     crate::session::meta::flags::set_fixture(s, dir, "full_codemode", true);
+    s.settings.new_code_mode_timeline = Some(false);
     let Some(t) = s.transcripts.get_mut(sid) else { return };
     let patch_a = "--- a/src/config.ts\n+++ b/src/config.ts\n@@ -1,2 +1,3 @@\n export const timeout = 5000;\n+export const retries = 3;\n export const host = \"api\";\n";
     let patch_b = "--- a/src/client.ts\n+++ b/src/client.ts\n@@ -1,2 +1,2 @@\n-export const mode = \"old\";\n+export const mode = \"next\";\n export const ready = true;\n";
@@ -629,91 +726,5 @@ fn codemode_flattened_experiment_scene(s: &mut App) {
     ];
     s.timeline_fx.expanded.insert("c-call_cm_exp:call:0".into());
 }
-fn execute_sheet_variant(s: &mut App, variant: usize) {
-    use serde_json::json;
-    let sid = crate::stories::fixture_ids::TOUR;
-    let open = format!("execute-details:{sid}:call_execute_tour");
-    tour(s, Some("c-call_shell_tour"), &[&open]);
-    if variant == 0 {
-        return;
-    }
-    let Some(t) = s.transcripts.get_mut(sid) else { return };
-    for m in &mut t.messages {
-        let Message::Assistant(a) = m else { continue };
-        a.parts.update_each(|_, part| {
-            let Part::Tool(t) = part else { return false };
-            if &*t.id != "call_execute_tour" {
-                return false;
-            }
-            let (next_status, input, metadata) = match variant {
-                1 => (
-                    ToolStatus::Completed,
-                    json!({ "code": "const res = await fetch(\"https://kiln.example.com/health\");\nreturn res.status;" }),
-                    json!({ "output": "200" }),
-                ),
-                2 => (
-                    ToolStatus::Completed,
-                    json!({
-                        "code": "const r = await tools.shell({ workdir: \"/workspace/kiln\", command: `curl -s -o /dev/null -w \"%{http_code}\\\\n\" https://kiln.example.com/health; curl -s -o /dev/null -w \"%{http_code}\\\\n\" https://kiln.example.com/v1/artifacts/latest` });\nreturn r.output;"
-                    }),
-                    json!({ "output": "200\n200" }),
-                ),
-                3 => {
-                    let mut code_lines = vec![
-                        "const env = await tools.read({ path: \"ci/toolchain.env\" });".to_owned(),
-                        "const crates = await tools.read({ path: \"crates\" });".to_owned(),
-                        "const targets = [".to_owned(),
-                    ];
-                    for target in [
-                        "aarch64-apple-darwin",
-                        "x86_64-apple-darwin",
-                        "x86_64-unknown-linux-gnu",
-                        "aarch64-unknown-linux-gnu",
-                        "x86_64-pc-windows-msvc",
-                        "aarch64-pc-windows-msvc",
-                        "wasm32-unknown-unknown",
-                        "wasm32-wasip2",
-                    ] {
-                        code_lines.push(format!("  \"{target}\","));
-                    }
-                    code_lines.extend([
-                        "];".to_owned(),
-                        "const report = targets.map((triple, idx) => ({".to_owned(),
-                        "  triple,".to_owned(),
-                        "  tier: idx < 5 ? 1 : 2,".to_owned(),
-                        "  cached: true,".to_owned(),
-                        "}));".to_owned(),
-                        "return { toolchain: \"2026.1\", crates: crates.entries, report };".to_owned(),
-                    ]);
-                    let out = serde_json::to_string_pretty(&json!({
-                        "toolchain": "2026.1",
-                        "ok": true,
-                        "crates": [
-                            "kiln-core", "kiln-graph", "kiln-cache", "kiln-cli", "kiln-plugin-rust",
-                            "kiln-plugin-go", "kiln-plugin-swift", "kiln-plugin-node", "kiln-plugin-python", "kiln-plugin-zig"
-                        ],
-                        "checks": { "arch": "ok", "dialogSize": "ok", "cursorAllow": "ok", "locales": 62 }
-                    }))
-                    .unwrap_or_default();
-                    (ToolStatus::Completed, json!({ "code": code_lines.join("\n") }), json!({ "output": out }))
-                }
-                4 => (
-                    ToolStatus::Error,
-                    json!({ "code": "const manifest = JSON.parse(await Bun.file(\"ci/release-manifest.json\").text());\nreturn manifest.artifacts.map((a) => a.sha256);" }),
-                    json!({
-                        "error": true,
-                        "output": "Error: ENOENT: no such file or directory, open 'ci/release-manifest.json'\n    at async <anonymous> (codemode.js:1:29)"
-                    }),
-                ),
-                _ => (
-                    ToolStatus::Running,
-                    json!({ "code": "const check = await tools.shell({ command: \"./scripts/release.sh --verify-signatures\" });\nreturn { exitCode: check.exitCode, seconds: check.wallTimeSeconds };" }),
-                    json!({}),
-                ),
-            };
-            t.status = next_status;
-            t.payload = ToolPayload::new(&t.name, input, metadata);
-            true
-        });
-    }
-}
+#[path = "tool_group/execute_sheet.rs"] mod execute_sheet;
+use execute_sheet::execute_sheet_variant;

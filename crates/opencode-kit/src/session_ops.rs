@@ -3,9 +3,10 @@
 
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::Value;
 
-use crate::client::{Prompt, Server, encode_component, export_filename};
+use crate::client::{Inline, Prepared, Prompt, Server, encode_component, export_filename};
 use crate::model::{self, Delivery, ModelRef, Pending, SessionInfo};
 use crate::wire_error::{WireError, WireKind};
 
@@ -13,16 +14,35 @@ use crate::wire_error::{WireError, WireKind};
 const REVERT_TIMEOUT: Duration = Duration::from_secs(30);
 /// `FORK_TIMEOUT_MS = 30_000` (`packages/app/src/session/fork.ts`).
 const FORK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default HTTP GET timeout matching `Server::get` (`client.rs`).
+const SESSION_GET_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Serialize)]
+struct ShellBody<'a> {
+    command: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ExportPayload<'a> {
+    info: &'a Value,
+    messages: &'a [Value],
+}
+
+#[derive(Serialize)]
+struct FormReplyBody<'a> {
+    answer: &'a Value,
+}
 
 impl Server {
     /// Runs `command` in the session's directory; the server reports it as `shell.*` events.
     /// Blocks until the command finishes (`packages/app/src/composer/submit.ts`), with no 15 s cap.
     pub fn shell(&self, session: &str, id: Option<&str>, command: &str) -> Result<(), WireError> {
-        let mut body = serde_json::json!({ "command": command });
-        if let Some(id) = id {
-            body["id"] = id.into();
-        }
-        self.write_raw("POST", &format!("/api/session/{session}/shell"), Some(body.to_string().into_bytes()), None).map(|_| ())
+        let path = format!("/api/session/{session}/shell");
+        let body = serde_json::to_vec(&ShellBody { command, id })
+            .map_err(|e| WireError::new("POST", &path, WireKind::Other(e.to_string())))?;
+        self.write_raw("POST", &path, Some(body), None).map(|_| ())
     }
 
     /// `session.update` with a title: the body is `{"title": …}` and nothing else.
@@ -113,7 +133,18 @@ impl Server {
 
     /// Pre-work for sending `prompt` from a staged revert (`composer/submit.ts`): switches agent,
     /// commits the staged revert, and switches model synchronously on the session lane.
-    pub(crate) fn prepare_from_revert(&self, session: &str, prompt: &Prompt) -> Result<(), WireError> {
+    pub(crate) fn prepare_from_revert(&self, session: &str, prompt: &Prompt) -> Result<Prepared, WireError> {
+        // The reverted message may be the last reference to its media. Read it before
+        // committing so the replacement carries its own bytes, like a fresh paste.
+        let mut restored = std::borrow::Cow::Borrowed(prompt);
+        for (index, file) in prompt.files.iter().enumerate() {
+            let Some(hash) = model::media_hash(&file.uri) else { continue };
+            restored.to_mut().files[index].inline = Some(Inline {
+                mime: file.mime.clone().unwrap_or_else(|| "application/octet-stream".into()),
+                bytes: self.media(hash)?.into(),
+            });
+        }
+        let request = self.prepare(session, &restored);
         if prompt.delivery != Some(Delivery::Queue)
             && let Some(agent) = &prompt.agent
         {
@@ -125,19 +156,14 @@ impl Server {
         {
             self.switch_model(session, m)?;
         }
-        Ok(())
+        Ok(request)
     }
 
     /// Sends `prompt` from a staged revert (`composer/submit.ts`): switches agent, commits the
     /// staged revert, switches model, then sends the prompt or command.
     pub fn send_from_revert(&self, session: &str, prompt: &Prompt) -> Result<Option<String>, WireError> {
-        self.prepare_from_revert(session, prompt)?;
-        if prompt.command.is_some() {
-            return self.write_bytes(&format!("/api/session/{session}/command"), prompt.command_body().to_string().into_bytes(), crate::client::Expect::Command).map(|_| None);
-        }
-        let prompt = self.with_mentions(None, session, prompt);
-        let v = self.write_bytes(&format!("/api/session/{session}/prompt"), prompt.body_bytes(), crate::client::Expect::Prompt(prompt.id.as_deref()))?;
-        Ok(v["data"]["id"].as_str().map(str::to_owned))
+        let request = self.prepare_from_revert(session, prompt)?;
+        self.post_prepared(session, prompt, request)
     }
 
     /// `session.compact` (`packages/app/src/session/commands/use-session-commands.tsx:256-261`,
@@ -161,8 +187,12 @@ impl Server {
     /// screenshot-heavy page exceeds `MESSAGE_INLINE_LIMIT` (32 MiB), without sending
     /// `X-OpenCode-Capabilities: experimental-media-uri` so exports stay self-contained.
     pub fn export_session(&self, session: &str) -> Result<(String, String), WireError> {
-        let v = self.get_json(&format!("/api/session/{session}"), None, Duration::from_secs(60)).map(|(v, _)| v)?;
-        let info = v.get("data").unwrap_or(&v).clone();
+        let mut v = self.get_json(&format!("/api/session/{session}"), None, Duration::from_secs(60)).map(|(v, _)| v)?;
+        let info = if let Some(data) = v.as_object_mut().and_then(|m| m.remove("data")) {
+            data
+        } else {
+            v
+        };
         let mut messages = Vec::new();
         let mut cursor: Option<String> = None;
         let mut cursor_retried = false;
@@ -202,7 +232,7 @@ impl Server {
             }
         }
         let name = export_filename(&info, session);
-        let json = serde_json::to_string_pretty(&serde_json::json!({ "info": info, "messages": messages }))
+        let json = serde_json::to_string_pretty(&ExportPayload { info: &info, messages: &messages })
             .map_err(|e| WireError::new("GET", &format!("/api/session/{session}/message"), WireKind::Other(e.to_string())))?;
         Ok((name, json))
     }
@@ -224,7 +254,8 @@ impl Server {
     /// with percent-encoded `directory` (`packages/client/src/solid/data.ts:2320-2352`).
     pub fn reply_form_in(&self, session: &str, form: &str, answer: Value, directory: Option<&str>) -> Result<(), WireError> {
         let path = format!("/api/session/{session}/form/{form}/reply");
-        let body = serde_json::json!({ "answer": answer }).to_string().into_bytes();
+        let body = serde_json::to_vec(&FormReplyBody { answer: &answer })
+            .map_err(|e| WireError::new("POST", &path, WireKind::Other(e.to_string())))?;
         self.write_form("POST", &path, Some(&body), session, directory)
     }
 
@@ -280,6 +311,43 @@ impl Server {
                 Some(parsed)
             })
             .collect())
+    }
+
+    /// Reads a session list (such as [`crate::client::SESSION_INDEX_PATH`]), streaming raw UTF-8
+    /// JSON bytes directly into `Vec<SessionInfo>` without building intermediate `Value` DOMs.
+    pub fn fetch_sessions(&self, path: &str) -> Result<Vec<SessionInfo>, WireError> {
+        self.get_json_within_with(path, SESSION_GET_TIMEOUT, SessionInfo::parse_sessions_bytes)
+    }
+
+    /// Reads one session (`GET /api/session/:id`), streaming raw UTF-8 JSON bytes directly into
+    /// [`SessionInfo`] without building an intermediate `Value` DOM.
+    pub fn fetch_session(&self, id: &str) -> Result<SessionInfo, WireError> {
+        let path = format!("/api/session/{}", encode_component(id));
+        self.get_json_within_with(&path, SESSION_GET_TIMEOUT, SessionInfo::parse_session_bytes)
+            .map(|opt| opt.unwrap_or_else(SessionInfo::empty_wire))
+    }
+
+    /// Every direct subagent session of `session`, newest first, in pages of 200 (Desktop's
+    /// `listChildren`), streaming each page directly without building intermediate `Value` DOMs.
+    pub fn fetch_children(&self, session: &str) -> Result<Vec<SessionInfo>, WireError> {
+        const PAGE: usize = 200;
+        let mut out = Vec::new();
+        let mut path = format!("/api/session?parentID={}&order=desc&limit={PAGE}", encode_component(session));
+        loop {
+            let (sessions, next) = self.get_json_within_with(
+                &path,
+                SESSION_GET_TIMEOUT,
+                SessionInfo::parse_sessions_page_bytes,
+            )?;
+            let full = sessions.len() >= PAGE;
+            out.extend(sessions);
+            match next {
+                Some(cursor) if full => {
+                    path = format!("/api/session?cursor={}&limit={PAGE}", encode_component(&cursor));
+                }
+                _ => return Ok(out),
+            }
+        }
     }
 }
 

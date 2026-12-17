@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bytes;
 pub mod copy;
 pub mod delete;
 pub mod export;
@@ -36,7 +37,7 @@ use opencode_ui::popup::{self, Menu};
 use rune::machine::Seq;
 use rune::{El, Key, KeyEvent, PointerPress, PopupAnchor, TextEdit, Tx};
 
-pub use delete::{ask_delete, ask_delete_on, cancel_delete, delete_session, poll_delete, send_delete, undelete};
+pub use delete::{ask_delete, ask_delete_on, cancel_delete, delete_session, poll_delete, send_delete, send_deletes, undelete};
 pub use export::{export_session_on, exporting};
 pub use host::{HostAction, HostDeliverer, MenuPick, Offered, SaveFileDone, SessionMarks, SessionMenuHost, TabSummary};
 pub use rename::{begin_rename, finish_rename, poll_rename, rename_session};
@@ -141,6 +142,16 @@ impl Menus {
         self.generating.has(server, session)
     }
 
+    /// Whether any in-flight delete on `server` references a session in `gone`.
+    pub fn has_sent_delete(&self, server: &ServerKey, gone: &[String]) -> bool {
+        self.sent.has_match(server, gone)
+    }
+
+    /// Drops matching `(server, gone)` sessions from in-flight deletes.
+    pub fn prune_sent_deletes(&mut self, server: &ServerKey, gone: &[String]) {
+        self.sent.prune(server, gone);
+    }
+
     /// Whether `t`'s title is being edited.
     pub fn renames(&self, t: &Target) -> bool {
         matches!(&self.rename, rename::Edit::Arming { target, .. } | rename::Edit::Editing { target, .. } if target == t)
@@ -179,10 +190,6 @@ impl Menus {
         self.preferences_generation
     }
 
-    /// Whether any sent deletes are still awaiting a server reply.
-    pub fn has_pending_deletes(&self) -> bool {
-        !self.sent.is_empty()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,6 +213,25 @@ pub enum Line {
 
 fn item(id: &'static str, title: impl Into<String>, enabled: bool) -> Line {
     Line::Item(Item { id, title: title.into(), enabled, danger: false })
+}
+
+fn mute_line(server: &ServerKey, id: &str) -> Line {
+    let muted = preferences::muted(server, id);
+    item(
+        "mute-toggle",
+        if muted { opencode_i18n::t!("sidebar.recent.unmute") } else { opencode_i18n::t!("sidebar.recent.mute") },
+        true,
+    )
+}
+
+/// Mute or Unmute session audio, once one of the session's browser pages made sound.
+fn audio_line(host: &dyn SessionMenuHost, server: &ServerKey, id: &str) -> Option<Line> {
+    let muted = host.browser_audio(server, id)?;
+    Some(item(
+        "audio-toggle",
+        if muted { opencode_i18n::t!("rune.browser.audio.unmuteSession") } else { opencode_i18n::t!("rune.browser.audio.muteSession") },
+        true,
+    ))
 }
 
 /// A word with Desktop's trailing ellipsis for an item that asks first ("Delete…").
@@ -278,7 +304,7 @@ pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
                 let sep = (!extra.is_empty()).then_some(Line::Sep);
                 return extra.into_iter().chain(sep).chain(close).collect();
             }
-            // `tab-nav.tsx:667-695` (opencode#66576, opencode#67748): Rename, Regenerate title, extras, Mark read/unread, ---, Copy >, Export..., ---, Close..., ---, Delete...
+            // `tab-nav.tsx:667-695` (opencode#66576, opencode#67748): Rename, Regenerate title, extras, Mark read/unread, Mute/Unmute, ---, Copy >, Export..., ---, Close..., ---, Delete...
             let regenerating = host.menus().generating(&t.server, &t.id);
             let copy_sub = copy::submenu(host, &t.server, &t.id);
             [
@@ -288,6 +314,8 @@ pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
             .into_iter()
             .chain(extra)
             .chain(read_item)
+            .chain((!t.id.is_empty()).then(|| mute_line(&t.server, &t.id)))
+            .chain(audio_line(host, &t.server, &t.id))
             .chain([Line::Sep])
             .chain(copy_sub)
             .chain([item("export", asks(opencode_i18n::t!("common.export")), known && !exporting(host, &t.server, &t.id))])
@@ -312,7 +340,7 @@ pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
         }
         Spot::Row => {
             // `home/sessions/view.tsx:924-942`, `project-session-row.tsx:214-230` (opencode#66576, opencode#67748):
-            // Rename, Regenerate title, Mark read/unread, ---, Copy >, Export..., ---, Delete...
+            // Rename, Regenerate title, Mark read/unread, Mute/Unmute, ---, Copy >, Export..., ---, Delete...
             let regenerating = host.menus().generating(&t.server, &t.id);
             let subagent = known.is_some_and(|i| i.parent.is_some());
             let copy_sub = copy::submenu(host, &t.server, &t.id);
@@ -322,14 +350,16 @@ pub fn lines(host: &dyn SessionMenuHost, t: &Target) -> Vec<Line> {
             ]
             .into_iter()
             .chain(read_item)
-                .chain([Line::Sep])
-                .chain(copy_sub)
-                .chain([
-                    item("export", asks(opencode_i18n::t!("common.export")), !exporting(host, &t.server, &t.id)),
-                    Line::Sep,
-                    item("delete", asks(opencode_i18n::t!("common.delete")), true),
-                ])
-                .collect()
+            .chain((!t.id.is_empty()).then(|| mute_line(&t.server, &t.id)))
+            .chain(audio_line(host, &t.server, &t.id))
+            .chain([Line::Sep])
+            .chain(copy_sub)
+            .chain([
+                item("export", asks(opencode_i18n::t!("common.export")), !exporting(host, &t.server, &t.id)),
+                Line::Sep,
+                item("delete", asks(opencode_i18n::t!("common.delete")), true),
+            ])
+            .collect()
         }
     }
 }
@@ -385,27 +415,6 @@ fn open_with(host: &mut dyn SessionMenuHost, t: Target, at: PopupAnchor, dialog:
     let mut items = lines(host, &t);
     if !items.is_empty() {
         items.splice(0..0, lead);
-    }
-    let is_draft = t.tab(host).is_some_and(|x| x.is_draft);
-    if !is_draft && (dialog || t.spot == Spot::Tab) {
-        if host.navigation_prototype() {
-            let mut lead = host.pin_menu_extra(&t.server, &t.id);
-            if !lead.is_empty() {
-                lead.push(Line::Sep);
-                items.splice(0..0, lead);
-            }
-        } else if host.project_navigation() {
-            let pinned = host.is_session_pinned(&t.server, &t.id);
-            let muted = preferences::muted(&t.server, &t.id);
-            items.splice(
-                0..0,
-                [
-                    item("pin-toggle", if pinned { opencode_i18n::t!("sidebar.recent.unpin") } else { opencode_i18n::t!("sidebar.recent.pin") }, true),
-                    item("mute-toggle", if muted { opencode_i18n::t!("sidebar.recent.unmute") } else { opencode_i18n::t!("sidebar.recent.mute") }, true),
-                    Line::Sep,
-                ],
-            );
-        }
     }
     if items.is_empty() {
         return;
@@ -473,7 +482,11 @@ pub fn run(host: &mut dyn SessionMenuHost, t: &Target, id: &str, tx: &mut Tx) {
     match id {
         "open" => host.open_session(&t.server, &t.id, tx),
         "open-background" => host.open_session_in_background(&t.server, &t.id),
-        "pin-toggle" => host.toggle_session_pin(&t.server, &t.id),
+        "audio-toggle" => {
+            if let Some(muted) = host.browser_audio(&t.server, &t.id) {
+                host.set_browser_muted(&t.server, &t.id, !muted);
+            }
+        }
         "mute-toggle" => preferences::update(host, preferences::Kind::Muted, &t.server, &t.id, !preferences::muted(&t.server, &t.id)),
         "rename" => begin_rename(host, t),
         "regenerate-title" => generate_title::regenerate(host, &t.server, &t.id),

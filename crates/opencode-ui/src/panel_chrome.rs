@@ -45,20 +45,35 @@ fn sidebar_toggle_shell(p: &Pal, key: &'static str, open: bool, disabled: bool, 
     // `session-review-v2-sidebar-toggle`: 8 from the inline start, or from the inline end with
     // the sidebar on the end edge (`data-sidebar-side="end"`).
     let b = if end { el().pin(None, Some(9.5), Some(8.0), None) } else { el().absolute(8.0, 9.5) };
+    // Flatten disabled 50% opacity directly into fill + ink so neither unselected nor locked-open
+    // toggles allocate an isolated GPU `Disposition::Render` layer: transparent fills scale ink
+    // alpha directly, and filled toggles dim the fill and pre-blend `flat(icon, flat(fill, bg))`
+    // over `p.bg_base` at 50% (matching container `.opacity(0.5)`, including translucent theme fills).
+    let base_fill = if open { p.layer2 } else { Color::TRANSPARENT };
+    let (fill, ink) = if !disabled {
+        (base_fill, p.icon)
+    } else if base_fill.a == 0.0 {
+        (Color::TRANSPARENT, p.icon.alpha(p.icon.a * 0.5))
+    } else {
+        let flat_fill = crate::palette::flat(base_fill, p.bg_base);
+        (
+            base_fill.alpha(base_fill.a * 0.5),
+            crate::palette::over(p.bg_base, crate::palette::flat(p.icon, flat_fill), 0.5),
+        )
+    };
     let b = b
         .key(key)
         .size(36.0, 28.0)
         .radius(6.0)
         .center()
-        .fill(if open { p.layer2 } else { Color::TRANSPARENT })
+        .fill(fill)
         .role("button")
         .label_static(opencode_i18n::t!("ui.sessionReviewV2.toggleSidebar"))
         .help(opencode_i18n::t!("ui.sessionReviewV2.toggleSidebar"))
         .help_keys(crate::keymap::Bind::TreeToggle.keycaps())
-        .child(icon(&FILETREE, 16.0).color(p.icon));
-    // A disabled IconButton draws at half opacity, its expanded fill too.
+        .child(icon(&FILETREE, 16.0).color(ink));
     if disabled {
-        return b.opacity(0.5).inert();
+        return b.inert();
     }
     b
         .hover(if open { p.layer2 } else { p.hover })
@@ -171,17 +186,12 @@ pub fn filter_field<S: 'static>(
     filter_field_frame(p, hovered_key, edit.focused, input, clear_btn)
 }
 
-/// A tree row (`file-tree-v2-row`): a folder shows only its chevron, 1 px low, a file its
-/// `@pierre/trees` icon, in its type's colour on the selected row; the selected row takes the
-/// pressed overlay and the base text colour.
-pub fn tree_row(p: &Pal, name: &str, depth: u32, expanded: Option<bool>, file_glyph: Option<TreeIcon>, selected: bool) -> El {
-    tree_row_in(p, name, depth, expanded, file_glyph, selected, UI)
-}
-
 /// Files' workspace tree (`@pierre/trees` as Desktop styles it): 12 at 500.
 pub const PIERRE: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 
-/// [`tree_row`] with its name in `font`.
+/// A tree row (`file-tree-v2-row`) with its name in `font`: a folder shows only its chevron,
+/// 1 px low, a file its `@pierre/trees` icon, in its type's colour on the selected row; the
+/// selected row takes the pressed overlay and the base text colour.
 pub fn tree_row_in(p: &Pal, name: &str, depth: u32, expanded: Option<bool>, file_glyph: Option<TreeIcon>, selected: bool, font: TextStyle) -> El {
     let lead = match (expanded, file_glyph) {
         (Some(open), _) => icon(if open { &CHEVRON_DOWN } else { &CHEVRON_RIGHT }, 16.0)
@@ -215,7 +225,7 @@ pub fn tree_row_in(p: &Pal, name: &str, depth: u32, expanded: Option<bool>, file
                 .gap(6.0)
                 .center_y()
                 .child(lead)
-                .child(text(name.to_owned()).font(font).color(if selected { p.text } else { p.muted })),
+                .child(text(crate::one_line::one_line(name).into_owned()).font(font).color(if selected { p.text } else { p.muted })),
         )
         .child(el().grow(1.0))
 }

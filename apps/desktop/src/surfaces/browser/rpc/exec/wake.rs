@@ -359,17 +359,27 @@ pub(super) fn step_wake(
 /// Returns `true` when `host_id` is hibernated or waking so `WaitLoad` treats the navigation
 /// as a fresh engine tab load rather than settling on a prior wake's commit.
 pub(super) fn is_fresh_residency(app: &App, host_id: u64) -> bool {
-    app.workspace_panes
-        .browser
-        .host
-        .tab(host_id)
-        .is_some_and(|t| t.residency().is_hibernated() || t.residency().is_waking())
+    app.workspace_panes.browser.host.tab(host_id).is_some_and(|t| {
+        t.residency().is_hibernated()
+            || t.residency().is_waking()
+            || (!app.use_mock_browser() && t.has_engine_tab() && !t.engine_confirmed())
+    })
 }
 
 /// Reloads `host_id`, waking a hibernated tab at its saved URL (and avoiding a duplicate reload
-/// if the tab is already waking).
+/// if the tab is already waking or requeued for a respawning engine).
 pub(super) fn reload_or_wake(app: &mut App, host_id: u64, ignore_cache: bool) -> Result<(), Outcome> {
-    let residency = app.workspace_panes.browser.host.tab(host_id).map(|t| t.residency());
+    let (residency, unconfirmed) = app
+        .workspace_panes
+        .browser
+        .host
+        .tab(host_id)
+        .map_or((None, false), |t| {
+            (
+                Some(t.residency()),
+                !app.use_mock_browser() && t.has_engine_tab() && !t.engine_confirmed(),
+            )
+        });
     if matches!(residency, Some(browser_pane::TabResidency::Hibernated { .. })) {
         if !app.wake_browser_tab(host_id, false) {
             let reason = app
@@ -384,43 +394,91 @@ pub(super) fn reload_or_wake(app: &mut App, host_id: u64, ignore_cache: bool) ->
                 format!("Could not wake hibernated browser tab ({reason})."),
             ));
         }
-    } else if !matches!(residency, Some(browser_pane::TabResidency::Waking)) {
+    } else if !matches!(residency, Some(browser_pane::TabResidency::Waking)) && !unconfirmed {
+        let before_takeovers = super::super::agent_tabs::tab_user_takeovers(app, host_id);
         if ignore_cache {
             app.workspace_panes.browser.host.reload_ignore_cache(host_id);
         } else {
             app.workspace_panes.browser.host.reload(host_id);
         }
+        super::super::agent_tabs::note_agent_nav(app, host_id, before_takeovers);
     }
     Ok(())
+}
+
+fn has_active_tab_rpc(att: &SessionAttachment, tab_id: u64) -> bool {
+    att.active_commands.iter().any(|c| c.target_host_tab() == tab_id)
+        || att
+            .trace_recording
+            .as_ref()
+            .is_some_and(|r| r.host_id == tab_id && r.auto_stopped.is_none())
+        || att
+            .cpu_started
+            .get(&tab_id)
+            .is_some_and(|r| r.auto_stopped.is_none())
+        || att.heap_chunks.contains_key(&tab_id)
+}
+
+/// Returns `true` if `tab_id` itself currently has active agent RPC work or live trace/CPU/heap
+/// profiling, without consulting any server checkout's session state or ancestry.
+fn is_tab_rpc_busy(app: &App, tab_id: u64) -> bool {
+    let st = app.kernel.slots.untracked(&super::super::BROWSER_RPC);
+    st.active_trace_host == Some(tab_id)
+        || st.router.owners_of(tab_id).iter().any(|owner| {
+            st.sessions
+                .get(&owner.key)
+                .is_some_and(|att| att.generation == owner.generation && has_active_tab_rpc(att, tab_id))
+        })
+}
+
+/// Whether `sid` or any descendant sub-agent on `srv` is currently busy (active or parked),
+/// mirroring `App::subtree_busy` without swapping checkouts.
+fn session_or_subtree_busy_on(
+    app: &App,
+    active_srv: &opencode_kit::servers::ServerKey,
+    srv: &opencode_kit::servers::ServerKey,
+    sid: &str,
+) -> bool {
+    if srv == active_srv {
+        return app.session_busy(sid) || app.subtree_busy(sid);
+    }
+    if super::super::reconcile::parked_session_busy(app, srv, sid) {
+        return true;
+    }
+    crate::servers::runtime::with_parked_browser_rpc_data(app, srv, |_, running, inboxes, pending, _| {
+        let descends = |x: &str| x != sid && crate::session_state::ancestors_any_on(app, srv, x, |a| a == sid);
+        if running.iter().any(|x| descends(x))
+            || inboxes.iter().any(|(x, inbox)| super::super::comes_back::inbox_has_work(inbox) && descends(x))
+        {
+            return true;
+        }
+        let is_perm = |p: &opencode_kit::model::Pending| matches!(p, opencode_kit::model::Pending::Permission { .. });
+        pending.iter().any(is_perm) && {
+            let root = crate::session_state::tab_root_of(app, srv, sid);
+            pending.iter().any(|p| is_perm(p) && crate::session_state::tab_root_of(app, srv, p.session()) == root)
+        }
+    })
+    .unwrap_or(false)
 }
 
 /// Returns `true` if `tab_id` or its owning session currently has active agent RPC work,
 /// live trace/CPU/heap profiling, or a busy agent turn (O(1) via `EventRouter`).
 pub fn is_tab_or_session_busy(app: &App, tab_id: u64) -> bool {
-    if let Some(sid) = app.browser_tab_session(tab_id)
-        && (app.session_busy(sid) || app.subtree_busy(sid))
+    let active_srv = crate::servers::runtime::active(app);
+    if let Some((srv, sid)) = app.browser_tab_owner(tab_id)
+        && session_or_subtree_busy_on(app, active_srv, srv, sid)
     {
         return true;
     }
-    let st = app.kernel.slots.get(&super::super::BROWSER_RPC);
-    if st.active_trace_host == Some(tab_id) {
+    if is_tab_rpc_busy(app, tab_id) {
         return true;
     }
+    let st = app.kernel.slots.untracked(&super::super::BROWSER_RPC);
     st.router.owners_of(tab_id).iter().any(|owner| {
         st.sessions.get(&owner.key).is_some_and(|att| {
             att.generation == owner.generation
-                && (att.active_commands.iter().any(|c| c.target_host_tab() == tab_id)
-                    || att
-                        .trace_recording
-                        .as_ref()
-                        .is_some_and(|r| r.host_id == tab_id && r.auto_stopped.is_none())
-                    || att
-                        .cpu_started
-                        .get(&tab_id)
-                        .is_some_and(|r| r.auto_stopped.is_none())
-                    || att.heap_chunks.contains_key(&tab_id)
-                    || (att.host_to_wire.contains_key(&tab_id)
-                        && (app.session_busy(&att.session_id) || app.subtree_busy(&att.session_id))))
+                && att.host_to_wire.contains_key(&tab_id)
+                && session_or_subtree_busy_on(app, active_srv, &att.server_key, &att.session_id)
         })
     })
 }
@@ -452,6 +510,35 @@ pub fn on_tab_hibernated(app: &mut App, host_id: u64) {
             }
             att.bump_generation(host_id);
             st.router.mark_sync_dirty(owner.key);
+        }
+    }
+}
+
+/// Immediately drops any live or stashed desktop captures owned by closed tab `host_id` to
+/// `0 B` and offloads their `Vec<u8>` buffers via `opencode_ui::drop_off_ui`. Scans
+/// `st.sessions` directly in addition to `preserved_captures` so captures restored before
+/// `sync_tabs` registers `host_to_wire` / `router` are never stranded.
+pub fn on_tab_closed(app: &mut App, host_id: u64) {
+    let has_work = {
+        let st = app.kernel.slots.untracked(&super::super::BROWSER_RPC);
+        st.agent_tabs.tracks_tab(host_id)
+            || st.preserved_captures.values().any(|e| e.captures.contains_key(&host_id))
+            || st.sessions.values().any(|a| a.captures.contains_key(&host_id))
+    };
+    if !has_work {
+        return;
+    }
+    let st = app.kernel.slots.get_mut(&super::super::BROWSER_RPC);
+    st.agent_tabs.forget_tab(host_id);
+    let _ = super::super::session::drop_tab_from_preserved(&mut st.preserved_captures, host_id);
+    for att in st.sessions.values_mut() {
+        if let Some(dropped) = att.captures.remove(&host_id) {
+            super::super::session::offload_files(dropped);
+            att.capture_lru.retain(|(h, _)| *h != host_id);
+            if att.captures.is_empty() {
+                att.captures.shrink_to_fit();
+                att.capture_lru.shrink_to_fit();
+            }
         }
     }
 }

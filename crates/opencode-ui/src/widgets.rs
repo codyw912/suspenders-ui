@@ -4,7 +4,7 @@
 
 use rune::{Color, El, Icon, TextStyle, Transition, col, el, icon, row, text};
 use rune_kit::{Badge, Button, ButtonVariant};
-use rune_theme_opencode::provider_icons;
+use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal, kit};
 
 pub use crate::dialog::DialogSize;
@@ -22,7 +22,7 @@ pub const LABEL: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04
 /// some letters too (`Check now` 69.375 against 69.281).
 #[allow(deprecated)]
 pub fn button(label: impl Into<String>, variant: ButtonVariant) -> Button {
-    let label = label.into();
+    let label: String = label.into();
     Button::new(label.clone())
         .variant(variant)
         .size(rune_kit::ButtonSize::Normal)
@@ -35,6 +35,43 @@ pub fn button(label: impl Into<String>, variant: ButtonVariant) -> Button {
 /// one: it keeps the arrow (`button.css:232`). The control takes the pointer so the cursor shows.
 pub fn not_allowed(control: El, disabled: bool) -> El {
     if disabled { control.hit().cursor(rune::Cursor::NotAllowed) } else { control }
+}
+
+/// Stable layout key for a file card and its lightbox's return flight.
+pub fn file_diagram_key(id: u64) -> String {
+    format!("file-diagram-{id}")
+}
+
+/// Keep the drawing mounted while its lightbox is open. A wide diagram scrolls under
+/// the column's edges instead of shrinking its labels below the minimum scale.
+pub fn diagram_frame(card: El) -> El {
+    let scroll = el().key("diagram-scroll").w_full().scroll_x().scroll_edge_fade(16.0).child(card);
+    el().w_full().opacity_motion(crate::style::INSTANT).child(scroll)
+}
+
+/// Let the gesture arena reject drags and scrolls. Only keyboard and accessibility
+/// activation go through `on_press`; a pointer press must not also open the lightbox.
+pub fn zoomable<S: 'static>(p: &Pal, card: El, open: impl Fn(&mut S, &mut rune::Tx) + Clone + 'static) -> El {
+    let tap = open.clone();
+    card.role("button")
+        .focusable(true)
+        .focus_default(p)
+        .cursor(rune::Cursor::ZoomIn)
+        .on_gesture_arena(
+            |arena| {
+                arena.add(rune::TapRecognizer::new());
+            },
+            move |s: &mut S, out, tx| {
+                if matches!(out.output, rune::RecognizerOutput::Tap { .. }) {
+                    tap(s, tx);
+                }
+            },
+        )
+        .on_press(move |s: &mut S, tx: &mut rune::Tx| {
+            if tx.press_point().is_none() {
+                open(s, tx);
+            }
+        })
 }
 
 pub fn badge(p: &Pal, label: impl Into<String>) -> El {
@@ -78,7 +115,7 @@ pub fn provider_mark(id: &str, color: Color) -> El {
         return icon(&crate::provider_mark::GOOGLE_AI_PLAN, 16.0).color(color);
     }
     let bare = id.strip_prefix("console-").unwrap_or(id);
-    let mark = [id, bare].into_iter().filter(|i| *i != "synthetic").find_map(provider_icons::named);
+    let mark = [id, bare].into_iter().filter(|i| *i != "synthetic").find_map(crate::provider_mark::named);
     match mark {
         Some(m) => icon(m, 16.0).color(color),
         None => icon(&crate::provider_mark::CUSTOM, 16.0),
@@ -90,10 +127,14 @@ pub fn overlay(p: &Pal, e: El) -> El {
     e.elevate(p.overlay)
 }
 
-/// The window a dialog clamps its size to, in zoomed points.
+/// The window a dialog clamps its size to, in zoomed points, clear of phone safe-area insets
+/// and any open on-screen keyboard.
 pub fn dialog_window<S: 'static>(cx: &rune::Cx<S>, zoom: f32) -> [f32; 2] {
     let zoom = zoom.max(0.5);
-    cx.layout_size("zoom").unwrap_or([1280.0 / zoom, 820.0 / zoom])
+    let [win_w, win_h] = cx.layout_size("zoom").unwrap_or([1280.0 / zoom, 820.0 / zoom]);
+    let [top, right, bottom, left] = crate::style::safe_area();
+    let bottom = bottom.max(crate::style::keyboard_inset());
+    [(win_w - left - right).max(0.0), (win_h - top - bottom).max(0.0)]
 }
 
 /// How a dialog's height follows its content (`<Dialog fit anchored>`).
@@ -144,13 +185,24 @@ pub fn danger_surface(p: &Pal, button: El) -> El {
 
 /// A dialog's scrim and centring layer; the card's modal callback handles outside presses.
 pub fn modal(key: &str, p: &Pal, dialog: El, top: Option<f32>) -> Vec<El> {
-    let scrim = el().key(format!("{key}-scrim")).absolute(0.0, 0.0).w_full().h_full().fill(p.scrim).transition(crate::dialog::scrim_transition()).enter_in_instant();
-    let layer = col().key(format!("{key}-modal")).w_full().items_center().transition(crate::dialog::transition()).enter_in_instant();
+    let [safe_top, safe_right, safe_bottom, safe_left] = crate::style::safe_area();
+    let scrim = el().key(format!("{key}-scrim"));
+    let scrim = if safe_top + safe_right + safe_bottom + safe_left > 0.0 {
+        scrim.pin(Some(-safe_left), Some(-safe_top), Some(-safe_right), Some(-safe_bottom))
+    } else {
+        scrim.absolute(0.0, 0.0).w_full().h_full()
+    }
+    .fill(p.scrim)
+    .transition(crate::dialog::scrim_transition())
+    .enter_in_instant();
+    let layer = col().key(format!("{key}-modal")).items_center().transition(crate::dialog::transition()).enter_in_instant();
     // Presence belongs to the parent: Rune's rides_parent suppresses child presence tracks.
     // Anchored layers hug the card so the scale origin stays at the dialog's centre.
+    let kb_above_safe = (crate::style::keyboard_inset() - safe_bottom).max(0.0);
     let layer = match top {
-        Some(t) => layer.absolute(0.0, t),
-        None => layer.absolute(0.0, 0.0).h_full().center(),
+        Some(t) => layer.w_full().absolute(0.0, t),
+        None if kb_above_safe > 0.0 => layer.pin(Some(0.0), Some(0.0), Some(0.0), Some(kb_above_safe)).center(),
+        None => layer.w_full().absolute(0.0, 0.0).h_full().center(),
     };
     vec![scrim, layer.child(dialog.transition(Transition::none()).escape_band(rune::EscapeBand::MODAL)).raise()]
 }

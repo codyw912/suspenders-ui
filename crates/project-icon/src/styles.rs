@@ -2,85 +2,107 @@
 //! built from the palette's avatar colours, and drawn on the CPU into a rounded tile at the
 //! device size it shows at.
 
-use rune::Color;
+use std::collections::HashMap;
+
+use rune::{Color, Image};
 
 use crate::Palette;
 use crate::pixels::Buf;
 
-/// The mark for projects without an image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Style {
+/// Declares [`Style`] with its order, names and families, one line per style.
+macro_rules! styles {
+    ($($(#[$doc:meta])* $style:ident = $name:literal => $family:ident,)*) => {
+        /// The mark for projects without an image.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Style {
+            $($(#[$doc])* $style,)*
+        }
+
+        impl Style {
+            pub const ALL: [Style; 35] = [$(Style::$style),*];
+            pub const NAMES: [&str; 35] = [$($name),*];
+
+            pub fn family(self) -> Family {
+                match self {
+                    $(Style::$style => Family::$family,)*
+                }
+            }
+        }
+    };
+}
+
+styles! {
     /// Desktop's look: the first letter on the avatar colour (gray unless one is chosen), lit
     /// from above.
-    Desktop,
+    Desktop = "Desktop" => Gradient,
     /// A two-stop diagonal blend between neighbouring avatar hues.
-    Gradient,
+    Gradient = "Gradient" => Gradient,
     /// Soft colour waves on a gently folded, lit plane (Desktop's experimental generated mark).
-    Mesh,
+    Mesh = "Mesh" => Gradient,
     /// Three hues swept around a point.
-    Conic,
+    Conic = "Conic" => Gradient,
     /// A diagonal blend under coarse film grain.
-    Grain,
+    Grain = "Grain" => Gradient,
     /// Soft blobs of neighbouring hues on the avatar colour.
-    Blob,
+    Blob = "Blob" => Gradient,
     /// The first letter on a diagonal blend.
-    Monogram,
+    Monogram = "Monogram" => Gradient,
     /// One small geometric shape on the avatar colour.
-    Glyph,
+    Glyph = "Glyph" => Geometric,
     /// A mirrored 3×3 pattern on the avatar colour.
-    Quilt,
+    Quilt = "Quilt" => Geometric,
     /// Concentric rings from a corner.
-    Rings,
+    Rings = "Rings" => Geometric,
     /// A slanted band across the avatar colour.
-    Band,
+    Band = "Band" => Geometric,
     /// A low sun on a horizon.
-    Horizon,
+    Horizon = "Horizon" => Geometric,
     /// A mirrored 5×5 pixel sprite on a bright tile, snapped to whole device pixels.
-    Pixel,
+    Pixel = "Pixel" => Pixel,
     /// A wobbly blob with a white die-cut edge and a hard shadow, like a laptop sticker.
-    Sticker,
+    Sticker = "Sticker" => Playful,
     /// A heavy first letter with a hard offset shadow, halftone dots when it's big.
-    Pop,
+    Pop = "Pop" => Playful,
     /// Four Bauhaus blocks: quarter circles, discs and triangles in red, yellow, blue and ink.
-    Bauhaus,
+    Bauhaus = "Bauhaus" => Geometric,
     /// A glossy two-hue ball with a highlight and a contact shadow.
-    Orb,
+    Orb = "Orb" => Gradient,
     /// A hand-drawn wave, zigzag or loop and a dot on a bright tile.
-    Squiggle,
+    Squiggle = "Squiggle" => Playful,
     /// A mirrored little invader with eyes, on whole device pixels.
-    Sprite,
+    Sprite = "Sprite" => Pixel,
     /// A 1-bit ordered-dither (Bayer) glow in a dark and a light tone of the hue.
-    Dither,
+    Dither = "Dither" => Pixel,
     /// The first letter in a 5×7 bitmap font, with a hard drop shadow.
-    Bitmap,
+    Bitmap = "Bitmap" => Pixel,
     /// Quarter-circle Truchet tiles, 3×3.
-    Truchet,
+    Truchet = "Truchet" => Geometric,
     /// A tiny face from seeded eyes and mouth.
-    Face,
+    Face = "Face" => Playful,
     /// Lopsided lava-lamp metaballs.
-    Lava,
+    Lava = "Lava" => Playful,
     /// A glowing tube shape on a dark tile, with scan lines.
-    Neon,
+    Neon = "Neon" => Playful,
     /// A Tamagotchi-style critter: seeded body, ears or antennae, eyes, mouth and feet.
-    Critter,
+    Critter = "Critter" => Pixel,
     /// A mushroom, ghost, slime or robot in PICO-8 colours.
-    Monster,
+    Monster = "Monster" => Pixel,
     /// A potion, gem, heart or sword in NES colours.
-    Loot,
+    Loot = "Loot" => Pixel,
     /// A critter in the Game Boy's four greens, on a dithered ground.
-    GameBoy,
+    GameBoy = "GameBoy" => Pixel,
     /// A space invader in CGA cyan and magenta on black.
-    Cga,
+    Cga = "CGA" => Pixel,
     /// Two initials in a 3×5 pixel font, light on the hue, with a pixel shadow.
-    Duo,
+    Duo = "Duo" => Pixel,
     /// A bold 5×7 initial in the hue with an ink outline, on a pale tile.
-    Chunky,
+    Chunky = "Chunky" => Pixel,
     /// A 1-bit dithered landscape: sky, sun and hills in two tones of the hue.
-    Dusk,
+    Dusk = "Dusk" => Pixel,
     /// An 8×8 Bayer-dithered blend between two PICO-8 colours.
-    Blend,
+    Blend = "Blend" => Pixel,
     /// Error-diffused (Floyd–Steinberg) 1-bit grain of a seeded glow.
-    Static,
+    Static = "Static" => Pixel,
 }
 
 /// A group of styles in the playground.
@@ -110,79 +132,8 @@ impl Family {
 }
 
 impl Style {
-    pub const ALL: [Style; 35] = [
-        Style::Desktop,
-        Style::Gradient,
-        Style::Mesh,
-        Style::Conic,
-        Style::Grain,
-        Style::Blob,
-        Style::Monogram,
-        Style::Glyph,
-        Style::Quilt,
-        Style::Rings,
-        Style::Band,
-        Style::Horizon,
-        Style::Pixel,
-        Style::Sticker,
-        Style::Pop,
-        Style::Bauhaus,
-        Style::Orb,
-        Style::Squiggle,
-        Style::Sprite,
-        Style::Dither,
-        Style::Bitmap,
-        Style::Truchet,
-        Style::Face,
-        Style::Lava,
-        Style::Neon,
-        Style::Critter,
-        Style::Monster,
-        Style::Loot,
-        Style::GameBoy,
-        Style::Cga,
-        Style::Duo,
-        Style::Chunky,
-        Style::Dusk,
-        Style::Blend,
-        Style::Static,
-    ];
-
-    pub const NAMES: [&str; 35] = [
-        "Desktop", "Gradient", "Mesh", "Conic", "Grain", "Blob", "Monogram", "Glyph", "Quilt", "Rings", "Band", "Horizon", "Pixel", "Sticker", "Pop", "Bauhaus", "Orb",
-        "Squiggle", "Sprite", "Dither", "Bitmap", "Truchet", "Face", "Lava", "Neon",
-        "Critter", "Monster", "Loot", "GameBoy", "CGA", "Duo", "Chunky", "Dusk", "Blend", "Static",
-    ];
-
-    pub fn family(self) -> Family {
-        match self {
-            Style::Desktop | Style::Gradient | Style::Mesh | Style::Conic | Style::Grain | Style::Blob | Style::Monogram | Style::Orb => Family::Gradient,
-            Style::Glyph | Style::Quilt | Style::Rings | Style::Band | Style::Horizon | Style::Bauhaus | Style::Truchet => Family::Geometric,
-            Style::Pixel
-            | Style::Sprite
-            | Style::Dither
-            | Style::Bitmap
-            | Style::Critter
-            | Style::Monster
-            | Style::Loot
-            | Style::GameBoy
-            | Style::Cga
-            | Style::Duo
-            | Style::Chunky
-            | Style::Dusk
-            | Style::Blend
-            | Style::Static => Family::Pixel,
-            Style::Sticker | Style::Pop | Style::Squiggle | Style::Face | Style::Lava | Style::Neon => Family::Playful,
-        }
-    }
-
     pub fn name(self) -> &'static str {
         Self::NAMES[self as usize]
-    }
-
-    /// A style by name, ignoring case.
-    pub fn from_name(name: &str) -> Option<Style> {
-        Self::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name))
     }
 
     /// Drawn with a letter on top.
@@ -217,8 +168,16 @@ impl Look {
     }
 }
 
+fn fnv_step(seed: u64, b: &[u8]) -> u64 {
+    b.iter().fold(seed, |h, &c| (h ^ c as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
 pub(crate) fn fnv(b: &[u8]) -> u64 {
-    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x0100_0000_01b3))
+    fnv_step(0xcbf2_9ce4_8422_2325u64, b)
+}
+
+pub(crate) fn fnv_pair(a: &[u8], b: &[u8]) -> u64 {
+    fnv_step(fnv(a), b)
 }
 
 pub(crate) fn hash(s: &str) -> u64 {
@@ -301,7 +260,7 @@ pub(crate) fn draw(p: &Palette, seed: &str, variant: usize, look: &Look, size_pt
         return crate::sprites::draw(p, seed, variant, look, px);
     }
     if look.style == Style::Desktop {
-        return desktop(p, variant, size_pt, px, true);
+        return desktop(p, variant, size_pt, px);
     }
     let h = hash(seed);
     let dir = if h >> 8 & 1 == 0 { 1 } else { -1 };
@@ -384,7 +343,8 @@ pub(crate) fn draw(p: &Palette, seed: &str, variant: usize, look: &Look, size_pt
                     let k = 13 * i as u32;
                     let (bx, by) = (0.1 + 0.8 * unit(h, k), 0.1 + 0.8 * unit(h, k + 7));
                     let r = 0.32 + 0.2 * unit(h, (k + 29) % 48);
-                    let t = (-((u - bx).powi(2) + (v - by).powi(2)) / (r * r)).exp();
+                    let (du, dv) = (u - bx, v - by);
+                    let t = (-(du * du + dv * dv) / (r * r)).exp();
                     col = lerp(col, ink, 0.8 * t);
                 }
                 col
@@ -461,11 +421,11 @@ pub(crate) fn draw(p: &Palette, seed: &str, variant: usize, look: &Look, size_pt
 /// Desktop's letter tile (`project-avatar.css`): the avatar colour under a white sheen fading
 /// from `alpha-light-16` at the top to nothing at the bottom, inside a half-point inset ring of
 /// its border colour. Mixed and antialiased in sRGB, as the browser composites them.
-fn desktop(p: &Palette, variant: usize, size_pt: f32, px: u32, ringed: bool) -> Vec<u8> {
+fn desktop(p: &Palette, variant: usize, size_pt: f32, px: u32) -> Vec<u8> {
     let srgb = |c: Color| [c.r, c.g, c.b].map(crate::pixels::enc);
     let (bg, border) = (srgb(p.avatars[variant].0), srgb(p.avatars[variant].1));
     let sheen = 0x29 as f32 / 255.0;
-    let ring = if ringed { 0.5 / size_pt } else { 0.0 };
+    let ring = 0.5 / size_pt;
     let n = 4;
     let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut out = Vec::with_capacity((px * px * 4) as usize);
@@ -492,12 +452,6 @@ fn desktop(p: &Palette, variant: usize, size_pt: f32, px: u32, ringed: bool) -> 
         }
     }
     out
-}
-
-/// Desktop's letter tile without its ring, for a tile whose ring is drawn over what it holds,
-/// so the ring is drawn once.
-pub(crate) fn desktop_body(p: &Palette, variant: usize, size_pt: f32, px: u32) -> Vec<u8> {
-    desktop(p, variant, size_pt, px, false)
 }
 
 /// One of eight small shapes, centred, in 16 pt tile points: 1 inside, 0 outside.
@@ -535,4 +489,185 @@ fn quilt(h: u64, x: f32, y: f32) -> f32 {
     let (fx, fy) = (gx.fract(), gy.fract());
     let gap = 0.08;
     if fx < gap || fx > 1.0 - gap || fy < gap || fy > 1.0 - gap { 0.0 } else { 1.0 }
+}
+
+/// Seed identity for a rasterized mark tile in [`crate::Icons::marks`].
+#[derive(Hash, PartialEq, Eq)]
+pub(crate) enum MarkSeed {
+    /// Single-character `Style::Desktop` monogram initial (zero heap allocation on lookup).
+    Initial(char),
+    /// Project name/id seed for procedural styles (`Gradient`, `Mesh`, `Pixel`, ...).
+    Seed(String),
+}
+
+/// Cache key for a rasterized mark tile in [`crate::Icons::marks`].
+#[derive(Hash, PartialEq, Eq)]
+pub(crate) struct MarkKey {
+    pub(crate) seed: MarkSeed,
+    pub(crate) dark: bool,
+    /// Chosen avatar colour (`0..8`) or neutral (`8`).
+    pub(crate) variant: usize,
+    /// Tile interior side in device pixels.
+    pub(crate) px: u32,
+    /// Symmetric shadow apron in device pixels (`canvas = px + 2 * pad_px`).
+    pub(crate) pad_px: u32,
+    /// Canonicalized `size_pt.to_bits()` so `0.5 pt` rims, grain, and shadows never collide.
+    pub(crate) pt_bits: u32,
+    /// Look `(style, saturation_q, grain_q)`.
+    pub(crate) look: (Style, i32, i32),
+    /// 64-bit hash of every palette colour consumed by this tile.
+    pub(crate) palette_hash: u64,
+}
+
+struct MarkEntry {
+    last_used: u64,
+    bytes: usize,
+    image: Image,
+}
+
+/// Bounded LRU cache of rasterized mark tiles (strictly capped by [`crate::MAX_MARKS`] and
+/// [`crate::MAX_MARKS_BYTES`]).
+#[derive(Default)]
+pub(crate) struct Marks {
+    entries: HashMap<MarkKey, MarkEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+fn entry_bytes(img: &Image, canvas_px: u32) -> usize {
+    let base = (canvas_px as usize).saturating_mul(canvas_px as usize).saturating_mul(4);
+    let mip_reserve = base.saturating_add(base / 3).saturating_add(16);
+    img.decoded_bytes().max(mip_reserve)
+}
+
+impl Marks {
+    pub(crate) fn touch(&mut self, key: &MarkKey) -> Option<Image> {
+        let (image, grew) = {
+            let entry = self.entries.get_mut(key)?;
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            let actual = entry.image.decoded_bytes();
+            let grew = actual > entry.bytes;
+            if grew {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes).saturating_add(actual);
+                entry.bytes = actual;
+            }
+            (entry.image.clone(), grew)
+        };
+        if grew && self.total_bytes > crate::MAX_MARKS_BYTES {
+            self.evict_lru(crate::MAX_MARKS, crate::MAX_MARKS_BYTES * 3 / 4);
+            if self.total_bytes > crate::MAX_MARKS_BYTES {
+                self.entries.clear();
+                self.total_bytes = 0;
+            }
+            self.shrink_excess();
+        }
+        Some(image)
+    }
+
+    pub(crate) fn insert(&mut self, key: MarkKey, image: Image, canvas_px: u32) {
+        let incoming = entry_bytes(&image, canvas_px);
+        if incoming > crate::MAX_MARKS_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        if !self.entries.is_empty()
+            && (self.entries.len() >= crate::MAX_MARKS
+                || self.total_bytes.saturating_add(incoming) > crate::MAX_MARKS_BYTES)
+        {
+            let target_len = if self.entries.len() >= crate::MAX_MARKS {
+                crate::MAX_MARKS * 3 / 4
+            } else {
+                self.entries.len()
+            };
+            let byte_goal = if self.total_bytes.saturating_add(incoming) > crate::MAX_MARKS_BYTES {
+                (crate::MAX_MARKS_BYTES * 3 / 4).saturating_sub(incoming)
+            } else {
+                crate::MAX_MARKS_BYTES.saturating_sub(incoming)
+            };
+            self.evict_lru(target_len, byte_goal);
+            if self.entries.len() >= crate::MAX_MARKS
+                || self.total_bytes.saturating_add(incoming) > crate::MAX_MARKS_BYTES
+            {
+                self.entries.clear();
+                self.total_bytes = 0;
+            }
+            self.shrink_excess();
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(incoming);
+        self.entries.insert(key, MarkEntry { last_used: self.tick, bytes: incoming, image });
+    }
+
+    pub(crate) fn trim(&mut self, max_entries: usize, max_bytes: usize) {
+        if self.entries.len() > max_entries || self.total_bytes > max_bytes {
+            self.evict_lru(max_entries, max_bytes);
+        }
+        self.shrink_excess();
+    }
+
+    fn evict_lru(&mut self, max_entries: usize, max_bytes: usize) {
+        let mut ages: Vec<(u64, usize)> = self.entries.values().map(|e| (e.last_used, e.bytes)).collect();
+        ages.sort_unstable_by_key(|&(t, _)| t);
+        let mut rem_len = ages.len();
+        let mut rem_bytes = self.total_bytes;
+        let mut cutoff: Option<u64> = None;
+        for &(t, b) in &ages {
+            if rem_len <= max_entries && rem_bytes <= max_bytes {
+                break;
+            }
+            cutoff = Some(t);
+            rem_len -= 1;
+            rem_bytes = rem_bytes.saturating_sub(b);
+        }
+        if let Some(cut) = cutoff {
+            self.entries.retain(|_, e| e.last_used > cut);
+            self.total_bytes = self.entries.values().map(|e| e.bytes).sum();
+        }
+    }
+
+    fn shrink_excess(&mut self) {
+        if self.entries.capacity() > self.entries.len().saturating_mul(2).saturating_add(32) {
+            self.entries.shrink_to(self.entries.len().max(32));
+        }
+    }
+
+    pub(crate) fn estimated_bytes(&self, add_image: &mut impl FnMut(&Image) -> usize) -> usize {
+        let mut total = self
+            .entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<MarkKey>() + std::mem::size_of::<MarkEntry>() + 1);
+        for (k, entry) in &self.entries {
+            let seed_bytes = match &k.seed {
+                MarkSeed::Initial(_) => 0,
+                MarkSeed::Seed(s) => s.capacity(),
+            };
+            total = total.saturating_add(seed_bytes).saturating_add(add_image(&entry.image));
+        }
+        total
+    }
+}
+
+fn mix_color(mut h: u64, c: Color) -> u64 {
+    for v in [c.r, c.g, c.b, c.a] {
+        let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+        h = (h ^ u64::from(bits)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn desktop_palette_hash(pal: &Palette, chosen: Option<usize>) -> u64 {
+    let Some(v) = chosen else { return 0 };
+    mix_color(mix_color(0xcbf2_9ce4_8422_2325u64, pal.avatars[v].0), pal.fg)
+}
+
+pub(crate) fn procedural_palette_hash(pal: &Palette, seed: &str, variant: usize) -> u64 {
+    let dir = if hash(seed) >> 8 & 1 == 0 { 1 } else { -1 };
+    let h = mix_color(0xcbf2_9ce4_8422_2325u64, pal.avatars[variant].0);
+    let h = mix_color(h, pal.avatars[variant].1);
+    let h = mix_color(h, pal.avatars[around(variant, dir)].0);
+    let h = mix_color(h, pal.avatars[around(variant, 2 * dir)].0);
+    mix_color(h, pal.fg)
 }

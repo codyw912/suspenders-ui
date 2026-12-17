@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use crate::SessionPane;
 use crate::host::PanelsHost;
+use crate::resize::DragAxis;
 use crate::state::{
     BOTTOM_DEFAULT_H, SPLIT_DEFAULT_RATIO, SessionSideState, all_panels, bottom_open,
     live_new_tabs, shown_new_tab,
@@ -52,14 +53,8 @@ const ROW_GAP: f32 = 8.0;
 pub enum CompactDrag {
     #[default]
     Idle,
-    Armed {
-        session_id: String,
-        panel_key: String,
-    },
-    Promoted {
-        session_id: String,
-        panel_key: String,
-    },
+    Armed { session_id: String, panel_key: String },
+    Promoted { session_id: String, panel_key: String },
 }
 
 /// Events delivered to [`CompactDrag::step`].
@@ -100,11 +95,7 @@ impl CompactDrag {
     }
 
     fn forget_session(&mut self, session_id: &str) {
-        let matches = match self {
-            Self::Idle => false,
-            Self::Armed { session_id: s, .. } | Self::Promoted { session_id: s, .. } => s == session_id,
-        };
-        if matches {
+        if matches!(self, Self::Armed { session_id: s, .. } | Self::Promoted { session_id: s, .. } if s == session_id) {
             *self = Self::Idle;
         }
     }
@@ -116,12 +107,6 @@ pub struct CompactState {
     pub active: HashSet<(String, String)>,
     pub bottom_drag: CompactDrag,
     pub chat_drag: CompactDrag,
-}
-
-/// Whether `key` in `session_id` has a stored transient compact (tape) override.
-pub fn is_panel_compact(host: &dyn PanelsHost, session_id: &str, key: &str) -> bool {
-    let active = &host.side().compact.active;
-    !active.is_empty() && active.iter().any(|(s, k)| s == session_id && k == key)
 }
 
 /// Sets or clears `key`'s transient compact (tape) override for `session_id`.
@@ -149,12 +134,13 @@ pub fn forget_session_compact(host: &mut dyn PanelsHost, session_id: &str) {
 
 /// Whether `pane` currently holds exactly one stored tab and zero live New tab entries for `sid`.
 pub fn is_sole_tab_in_pane(host: &dyn PanelsHost, sid: &str, pane: SessionPane, active: &str) -> bool {
-    let side = host.side();
-    let Some(st) = side.sessions.get(sid) else {
-        return false;
-    };
+    let Some(st) = host.side().sessions.get(sid) else { return false };
     let tabs = &st.tab_state.tabs;
-    let count = tabs.all.iter().filter(|k| session_tab_pane(tabs, k) == pane).count();
+    let count = tabs
+        .all
+        .iter()
+        .filter(|k| host.side_tab_on_active_server(k) && session_tab_pane(tabs, k) == pane)
+        .count();
     count == 1 && live_new_tabs(host, sid, pane, Some(active)).is_empty()
 }
 
@@ -181,12 +167,12 @@ pub fn active_compact_in_pane(host: &dyn PanelsHost, pane: SessionPane) -> Optio
     }
     let st = side.sessions.get(sid)?;
     let tabs = &st.tab_state.tabs;
-    let active = session_pane_tab(tabs, pane)?;
+    let active = session_pane_tab(tabs, pane).filter(|k| host.side_tab_on_active_server(k))?;
     if shown_new_tab(host, sid, pane, Some(active)).is_some() {
         return None;
     }
     if pane == SessionPane::Side {
-        let has_split = tabs.all.iter().any(|k| session_tab_pane(tabs, k) == SessionPane::Split)
+        let has_split = tabs.all.iter().any(|k| host.side_tab_on_active_server(k) && session_tab_pane(tabs, k) == SessionPane::Split)
             || side.adding.iter().any(|n| n.session_id == sid && n.pane == SessionPane::Split);
         if has_split || !is_sole_tab_in_pane(host, sid, SessionPane::Side, active) {
             return None;
@@ -204,19 +190,16 @@ pub fn active_compact_in_pane(host: &dyn PanelsHost, pane: SessionPane) -> Optio
 /// when a sibling closes.
 pub fn is_panel_compact_eligible(host: &dyn PanelsHost, sid: &str, key: &str) -> bool {
     let side = host.side();
-    let Some(st) = side.sessions.get(sid) else {
-        return false;
-    };
+    let Some(st) = side.sessions.get(sid) else { return false };
     let tabs = &st.tab_state.tabs;
-    if !tabs.all.iter().any(|k| k == key) {
+    if !host.side_tab_on_active_server(key) || !tabs.all.iter().any(|k| k == key) {
         return false;
     }
-    let pane = session_tab_pane(tabs, key);
-    match pane {
+    match session_tab_pane(tabs, key) {
         SessionPane::Split => false,
         SessionPane::Bottom => true,
         SessionPane::Side => {
-            let has_split = tabs.all.iter().any(|k| session_tab_pane(tabs, k) == SessionPane::Split)
+            let has_split = tabs.all.iter().any(|k| host.side_tab_on_active_server(k) && session_tab_pane(tabs, k) == SessionPane::Split)
                 || side.adding.iter().any(|n| n.session_id == sid && n.pane == SessionPane::Split);
             !has_split && is_sole_tab_in_pane(host, sid, SessionPane::Side, key)
         }
@@ -231,17 +214,44 @@ pub fn side_bar_hidden(host: &dyn PanelsHost) -> bool {
 }
 
 /// `sessionPanelWidthMax`: the widest the chat panel gets in `available` (the row less its gap).
+///
+/// When `available` cannot satisfy both the chat floor (`SESSION_FIT_W` / `SESSION_MIN_W`) and
+/// `SIDE_PANE_MIN_W` (for example on a narrow desktop window or when a docked `window.right` panel
+/// shrinks `window-main`), both panes share `available` proportionally (matching
+/// `split_drag::ratio_bounds`) so the side panel never collapses to `0 pt`.
 pub fn session_width_max(available: f32, split: bool, resized: bool) -> f32 {
-    if resized {
-        return SESSION_MIN_W.max(available - SIDE_PANE_MIN_W);
+    if !available.is_finite() || available <= 0.0 {
+        return 0.0;
     }
-    let pane = if split { REVIEW_FIT_SPLIT_W } else { REVIEW_FIT_W };
-    SESSION_FIT_W.max(available - pane)
+    let chat_floor = if resized { SESSION_MIN_W } else { SESSION_FIT_W };
+    let min_total = chat_floor + SIDE_PANE_MIN_W;
+    if available < min_total {
+        return available * (chat_floor / min_total);
+    }
+    let pane = if resized {
+        SIDE_PANE_MIN_W
+    } else if split {
+        REVIEW_FIT_SPLIT_W
+    } else {
+        REVIEW_FIT_W
+    };
+    chat_floor.max(available - pane)
 }
 
 /// `clampSessionPanelWidth`: a stored width, raised to the minimum and kept below the maximum.
 pub fn clamp_session_width(width: f32, available: f32, split: bool, resized: bool) -> f32 {
-    width.max(SESSION_MIN_W).min(session_width_max(available, split, resized))
+    if !available.is_finite() || available <= 0.0 {
+        return 0.0;
+    }
+    let max_w = session_width_max(available, split, resized);
+    let min_w = SESSION_MIN_W.min(max_w);
+    width.max(min_w).min(max_w)
+}
+
+/// Outer `side-region` slot width (`w + ROW_GAP` when open with positive width, else `0.0`).
+#[inline]
+pub fn side_slot_width(w: f32) -> f32 {
+    if w.is_finite() && w > 0.0 { w + ROW_GAP } else { 0.0 }
 }
 
 /// The session row's width less the gap between its panes (`available` in `screen-layout.ts`),
@@ -250,13 +260,10 @@ pub fn session_row_available(host: &dyn PanelsHost, zoomed_w: f32) -> f32 {
     (zoomed_w - host.sidebar_shown_w() - ROW_INSET * 2.0 - ROW_GAP).max(0.0)
 }
 
-/// Coarse 32 pt floor-bucket step for active horizontal divider drags (matches
-/// `plugin_host::ui::panels::RESIZE_BUCKET_PX`). Outer wrapper widths track the pointer at 1 px
-/// so Taffy flex reflows text softly every frame; inner panel body rebuilds step per 32 pt bucket
-/// and snap exact on `Phase::Up`.
+/// Coarse drag step for plugins that consume dimensions and for terminal grid updates.
 pub(crate) const DRAG_BUCKET_PX: f32 = 32.0;
 
-pub(crate) fn quantize_bucket(v: f32) -> f32 {
+pub fn quantize_bucket(v: f32) -> f32 {
     if !v.is_finite() || v <= 0.0 {
         0.0
     } else {
@@ -267,36 +274,28 @@ pub(crate) fn quantize_bucket(v: f32) -> f32 {
 /// Whether `exact` moved into a different 32 pt bucket than `slot`'s held drag size (or `slot`
 /// has not yet been seeded, so one commit is needed to sync inner body dimensions).
 pub fn drag_bucket_crossed(slot: &std::cell::Cell<Option<f32>>, exact: f32) -> bool {
-    match slot.get() {
-        Some(held) => quantize_bucket(held).to_bits() != quantize_bucket(exact).to_bits(),
-        None => true,
-    }
+    slot.get().is_none_or(|held| quantize_bucket(held).to_bits() != quantize_bucket(exact).to_bits())
 }
 
 /// Holds the starting exact dimension while dragging: when `bucket_step` is `false`, keeps the
 /// exact drag-start dimension across the entire drag (0 view rebuilds); when `bucket_step` is
 /// `true`, steps on 32 pt bucket boundaries. Bypasses/clears while compact and snaps exact idle.
-pub(crate) fn quantize_drag_w(
+pub fn quantize_drag_w(
     slot: &std::cell::Cell<Option<f32>>,
     exact: f32,
     resizing: bool,
     compact: bool,
     bucket_step: bool,
 ) -> f32 {
-    if compact {
-        slot.set(None);
-        return exact;
-    }
-    if !resizing {
-        slot.set(Some(exact));
+    if compact || !resizing {
+        slot.set((!compact).then_some(exact));
         return exact;
     }
     if !bucket_step {
-        if let Some(held) = slot.get() {
-            return held;
-        }
-        slot.set(Some(exact));
-        return exact;
+        return slot.get().unwrap_or_else(|| {
+            slot.set(Some(exact));
+            exact
+        });
     }
     let q_exact = quantize_bucket(exact);
     if let Some(held) = slot.get()
@@ -310,13 +309,7 @@ pub(crate) fn quantize_drag_w(
 
 /// The width the routed session stores for its chat panel, and whether the user dragged it.
 fn stored_session_width(host: &dyn PanelsHost) -> (f32, bool) {
-    let side = host.side();
-    let live = side
-        .chat_resize
-        .dragging()
-        .then(|| host.panel_session_id().and_then(|id| side.live_drag.get(crate::resize::DragAxis::Chat, host.panel_root(id))))
-        .flatten();
-    let stored = live.unwrap_or_else(|| routed_side(host).and_then(|st| st.session_width));
+    let stored = live_or_stored(host, host.side().chat_resize.dragging(), DragAxis::Chat, |st| st.session_width);
     (stored.unwrap_or(SESSION_DEFAULT_W), stored.is_some())
 }
 
@@ -330,6 +323,10 @@ pub fn side_wide(host: &dyn PanelsHost) -> bool {
 pub fn chat_width(host: &dyn PanelsHost, zoomed_w: f32) -> f32 {
     let avail = session_row_available(host, zoomed_w);
     if active_compact_in_pane(host, SessionPane::Side).is_some() {
+        let min_total = SESSION_MIN_W + COMPACT_SIDE_W;
+        if avail < min_total {
+            return avail * (SESSION_MIN_W / min_total);
+        }
         return (avail - COMPACT_SIDE_W).max(SESSION_MIN_W).min(avail);
     }
     let (width, resized) = stored_session_width(host);
@@ -339,9 +336,6 @@ pub fn chat_width(host: &dyn PanelsHost, zoomed_w: f32) -> f32 {
 /// The side region's open width: what the chat panel leaves of the row.
 pub fn side_width(host: &dyn PanelsHost, zoomed_w: f32) -> f32 {
     let avail = session_row_available(host, zoomed_w);
-    if active_compact_in_pane(host, SessionPane::Side).is_some() {
-        return COMPACT_SIDE_W.min((avail - SESSION_MIN_W).max(0.0)).max(0.0);
-    }
     (avail - chat_width(host, zoomed_w)).max(0.0)
 }
 
@@ -354,34 +348,24 @@ fn routed_side(host: &dyn PanelsHost) -> Option<&SessionSideState> {
     host.panel_session_id().and_then(|id| host.side().sessions.get(id))
 }
 
+/// The live value of a drag on `axis` while `dragging`, else what the routed session stores.
+fn live_or_stored(host: &dyn PanelsHost, dragging: bool, axis: DragAxis, stored: impl FnOnce(&SessionSideState) -> Option<f32>) -> Option<f32> {
+    let live = dragging.then(|| host.panel_session_id().and_then(|id| host.side().live_drag.get(axis, host.panel_root(id))));
+    // A live drag's `Some(None)` (cleared) wins over the stored value.
+    live.flatten().unwrap_or_else(|| routed_side(host).and_then(stored))
+}
+
 /// The side pane's share of the side region's height while a pane splits below it.
 pub fn split_ratio(host: &dyn PanelsHost) -> f32 {
-    let side = host.side();
-    let live = side
-        .split_resize
-        .dragging()
-        .then(|| host.panel_session_id().and_then(|id| side.live_drag.get(crate::resize::DragAxis::Split, host.panel_root(id))))
-        .flatten();
-    live.unwrap_or_else(|| routed_side(host).and_then(|st| st.split_ratio))
-        .unwrap_or(SPLIT_DEFAULT_RATIO)
+    live_or_stored(host, host.side().split_resize.dragging(), DragAxis::Split, |st| st.split_ratio).unwrap_or(SPLIT_DEFAULT_RATIO)
 }
 
 /// The bottom pane's effective height (chromeless `46 pt` when sole compact tab, `80.5 pt` when
 /// compact with sibling tabs keeping the strip visible, else stored/default).
 pub fn bottom_height(host: &dyn PanelsHost) -> f32 {
     if let Some((sid, active)) = active_compact_in_pane(host, SessionPane::Bottom) {
-        return if is_sole_tab_in_pane(host, &sid, SessionPane::Bottom, &active) {
-            COMPACT_BOTTOM_H
-        } else {
-            COMPACT_BOTTOM_WITH_BAR_H
-        };
+        let sole = is_sole_tab_in_pane(host, &sid, SessionPane::Bottom, &active);
+        return if sole { COMPACT_BOTTOM_H } else { COMPACT_BOTTOM_WITH_BAR_H };
     }
-    let side = host.side();
-    let live = side
-        .bottom_resize
-        .dragging()
-        .then(|| host.panel_session_id().and_then(|id| side.live_drag.get(crate::resize::DragAxis::Bottom, host.panel_root(id))))
-        .flatten();
-    live.unwrap_or_else(|| routed_side(host).and_then(|st| st.bottom_height))
-        .unwrap_or(BOTTOM_DEFAULT_H)
+    live_or_stored(host, host.side().bottom_resize.dragging(), DragAxis::Bottom, |st| st.bottom_height).unwrap_or(BOTTOM_DEFAULT_H)
 }

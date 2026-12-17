@@ -8,15 +8,16 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::mpsc::Receiver;
 
 use opencode_kit::client::Incoming;
-use opencode_kit::model::Project;
+use opencode_kit::model::{Model, Project};
 use opencode_kit::servers::ServerKey;
 use rune::Tracked;
 use rune::machine::Attempt;
+use rustc_hash::FxHashMap;
 
 use super::snap::{self, Snap};
 use crate::windows::peer;
@@ -34,11 +35,21 @@ pub(super) enum Listing {
 }
 
 /// What ties a window's half to its server's listing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Meta {
     pub(super) listing: Listing,
     pub(super) base: String,
     pub(super) auth: Option<String>,
+}
+
+impl std::fmt::Debug for Meta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Meta")
+            .field("listing", &self.listing)
+            .field("base", &opencode_kit::servers::redact_url_userinfo(&self.base))
+            .field("auth", &self.auth.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,6 +70,42 @@ fn swap_tracked<T>(a: &mut Tracked<T>, b: &mut Tracked<T>) {
     std::mem::swap(a, b);
 }
 
+/// 1-item peekable `Receiver<Incoming>` so parked server halves can test inbox readiness in O(1)
+/// without swapping checkouts or dropping a reply before `incoming::poll` drains it.
+pub struct InboxRx {
+    rx: Receiver<Incoming>,
+    peeked: RefCell<Option<Incoming>>,
+}
+
+impl InboxRx {
+    #[inline]
+    pub fn new(rx: Receiver<Incoming>) -> Self {
+        Self { rx, peeked: RefCell::new(None) }
+    }
+
+    /// Non-destructive O(1) readiness probe (peeks at most 1 queued reply into `self.peeked`).
+    pub fn has_pending(&self) -> bool {
+        if self.peeked.borrow().is_some() {
+            return true;
+        }
+        if let Ok(item) = self.rx.try_recv() {
+            *self.peeked.borrow_mut() = Some(item);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pops the next queued reply, returning any previously peeked item first.
+    #[inline]
+    pub fn try_recv(&self) -> Option<Incoming> {
+        if let Some(item) = self.peeked.borrow_mut().take() {
+            return Some(item);
+        }
+        self.rx.try_recv().ok()
+    }
+}
+
 /// A window's own part of one server, checked out while working against it. All ten reactive
 /// fields keep their own whole `Tracked` cells (like `ServerData`) so temporary `with_server`
 /// swaps preserve `(id, version)` with zero `Tracked` bumps, while `jobs` holds the untracked
@@ -68,7 +115,7 @@ pub struct Half {
     pub(super) source: Tracked<Source>,
     /// Its file reader, in-flight reads and cached pictures belong to this server.
     pub(super) media: Tracked<crate::attachments::MediaStore>,
-    pub(super) inbox: Tracked<Option<Receiver<Incoming>>>,
+    pub(super) inbox: Tracked<Option<InboxRx>>,
     pub(super) pages: Tracked<crate::session_pages::State>,
     pub(super) opening: Tracked<Option<crate::session_pages::Opening>>,
     pub(super) store: Tracked<Box<peer::Link>>,
@@ -80,6 +127,8 @@ pub struct Half {
     pub(super) pickers: Tracked<crate::pickers::PickerCatalog>,
     /// Its folders' git branches (the inbox's, the new-session page's).
     pub(super) branches: Tracked<crate::inbox_model::Branches>,
+    /// Per-server worktree inventory, managed worktrees, last-used worktree, and branch picker.
+    pub(super) new_worktree: Tracked<crate::new_worktree::NewWorktree>,
 }
 
 impl Half {
@@ -104,30 +153,91 @@ impl Half {
         swap_tracked(&mut self.closed, &mut s.project_state.closed);
         swap_tracked(&mut self.branches, &mut s.sidebar_inbox.branches);
         swap_tracked(&mut self.pickers, &mut s.composer_ext.pickers.catalog);
+        s.kernel.slots.swap_tracked(&crate::new_worktree::NEW_WORKTREE, &mut self.new_worktree);
         #[cfg(not(target_arch = "wasm32"))]
         bump_half_rpc_ver();
     }
 
-    /// Bumps all swapped-out whole `Tracked` cells on a permanent switch (`enter`, `switch`) so
-    /// view `region`s that read the previous server rebuild, including all 10 outgoing `ServerData`
-    /// cells for both unjoined (`local`) and joined (`peer.vault`) servers. Also parks the
-    /// outgoing server's `MediaStore` (closes any open lightbox and trims to the parked warm floor,
-    /// bumping `self.media` via `DerefMut`).
-    pub(super) fn touch_tracked(&mut self) {
-        Tracked::touch(&self.source);
+    /// Parks the outgoing server's half on a permanent switch (`enter`, `switch`): parks its
+    /// `MediaStore` (closing any open lightbox and trimming to the parked warm floor), clears any
+    /// non-empty inactive picker LRU cache, and bumps `HALF_RPC_VER`.
+    ///
+    /// Leaves unchanged swapped-out `Half` (11 cells) and `ServerData` (10 cells) `Tracked`
+    /// versions untouched so cold per-session memos (`session-content-*`, `timeline-fade-*`,
+    /// `session-pills-*`, and virtual row memos) remain valid when returning to this server; each
+    /// server owns distinct `Tracked::id`s and `s.checkout.touch()` invalidates active views.
+    pub(super) fn park_outgoing(&mut self) {
         self.media.park();
-        Tracked::touch(&self.inbox);
-        Tracked::touch(&self.pages);
-        Tracked::touch(&self.opening);
-        Tracked::touch(&self.store);
-        Tracked::untracked(&self.store).touch_server_data();
-        Tracked::touch(&self.request_reads);
-        Tracked::touch(&self.used);
-        Tracked::touch(&self.closed);
-        Tracked::touch(&self.pickers);
-        Tracked::touch(&self.branches);
+        if Tracked::untracked(&self.pickers).has_inactive_lru() {
+            self.pickers.clear_inactive_lru();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         bump_half_rpc_ver();
+    }
+
+    /// Unified non-swapping O(1) tri-state readiness probe for a parked server half in window `s`,
+    /// covering every `.per_server` system, `Link`'s own peer stream, snapshot staleness, and all
+    /// pending deadlines (returning `ReadyNow`, earliest `DueAt`, or `Idle` with zero duplicate checks).
+    pub(super) fn parked_readiness(
+        &self,
+        s: &App,
+        key: &ServerKey,
+        now: f64,
+        now_ms: i64,
+        now_inst: rune::time::Instant,
+    ) -> crate::tick::ParkedReadiness {
+        use crate::tick::ParkedReadiness;
+        let store = Tracked::untracked(&self.store);
+        if peer::has_pending_events(store)
+            || Tracked::untracked(&self.inbox).as_ref().is_some_and(InboxRx::has_pending)
+            || Tracked::untracked(&self.opening).is_some()
+            || crate::incoming::has_backlog(s, key)
+        {
+            return ParkedReadiness::ReadyNow;
+        }
+        let source = Tracked::untracked(&self.source);
+        let server_base = match source {
+            Source::Live { server, .. } => Some(server.base.as_str()),
+            _ => None,
+        };
+        let (server_data_r, waiting_for_link) = store.parked_server_data_readiness(server_base, now, now_ms, now_inst);
+        let mut out = self.jobs.parked_readiness(now, now_inst)
+            .merge(crate::launch::parked_readiness(s, key, now, now_inst))
+            .merge(crate::session_viewed::parked_readiness(key, now_ms, now_inst))
+            .merge(crate::queue::parked_readiness(s, key, now, now_inst))
+            .merge(server_data_r)
+            .merge(crate::inbox_model::parked_archived_readiness(s, key, source, now, now_inst));
+        if out.is_ready() { return out; }
+        out = out.merge(s.services.session_states.parked_readiness(key.as_str(), now, now_inst, |sid| store.has_session_untracked(sid)));
+        if out.is_ready() { return out; }
+        let routed = match Tracked::untracked(&s.route) {
+            crate::Route::Session { server, id } if server == key => Some(id.as_str()),
+            _ => None,
+        };
+        let link_down = crate::reconnect::link_of(s, key.as_str()) != opencode_kit::servers::link::Link::Online;
+        let stall_suppressed = waiting_for_link || link_down;
+        let cells = store.parked_vault_cells();
+        let parked_fp = cells.map(|c| crate::session_pages::cold_pack::ParkedFingerprint {
+            active_server_ver: s.checkout.version(),
+            running_ver: c.running.1,
+            sessions_ver: c.sessions_structural(s),
+            transcripts_len: c.transcripts_len,
+            unpack_seq: c.unpack_seq,
+            turn_or_tool_settled_seq: c.turn_or_tool_settled_seq,
+        });
+        out = out.merge(Tracked::untracked(&self.pages).parked_readiness(parked_fp, routed, stall_suppressed, now_inst));
+        if out.is_ready() { return out; }
+        if let Some(cells) = cells {
+            if snap::is_parked_stale(s, key, &cells) {
+                return ParkedReadiness::ReadyNow;
+            }
+            let source_cell = (Tracked::id(&self.source), Tracked::version(&self.source));
+            let rr_cell = (Tracked::id(&self.request_reads), Tracked::version(&self.request_reads));
+            out = out.merge(crate::session_status::parked_readiness(
+                s, key, source, Tracked::untracked(&self.request_reads), &cells, source_cell, rr_cell, now, now_inst,
+            ));
+        }
+        out
     }
 }
 
@@ -152,8 +262,9 @@ pub(super) struct CheckoutSlot {
 #[derive(Default)]
 pub struct CheckoutState {
     /// Each tab's mark and project on a server the window isn't checked out on, as of its last
-    /// checkout; of a draft's tab, its project alone.
-    pub(super) snaps: HashMap<(ServerKey, String), Snap>,
+    /// checkout; of a draft's tab, its project alone. Keyed by the app's own server keys and
+    /// session ids, so Fx.
+    pub(super) snaps: FxHashMap<(ServerKey, String), Snap>,
     pub(super) snap_stamps: snap::Stamps,
     pub boot: Boot,
     pub(super) synced: u64,
@@ -221,6 +332,12 @@ impl Checkout {
         Tracked::untracked(&self.state)
     }
 
+    pub(crate) fn parked_stop_timeout(&self, now_ms: i64) -> Option<f64> {
+        self.slot.parked.iter()
+            .filter_map(|(_, _, half)| Tracked::untracked(&half.store).next_stop_timeout(now_ms))
+            .reduce(f64::min)
+    }
+
     pub(crate) fn read_menu(&self, server: &ServerKey, id: &str) -> Option<bool> {
         self.state.snaps.get(&(server.clone(), id.to_owned()))?.read_menu
     }
@@ -230,10 +347,127 @@ impl Checkout {
         self.state.snaps.get(&(server.clone(), id.to_owned())).and_then(|s| s.status)
     }
 
+    /// Whether tab `id`'s session family was actively busy on `server` as of its last snapshot
+    /// (untracked, independent of foreground `Attention` badge hiding).
+    pub fn snap_busy(&self, server: &ServerKey, id: &str) -> bool {
+        self.state_untracked().snaps.get(&(server.clone(), id.to_owned())).is_some_and(|s| s.busy)
+    }
+
+    /// Whether tab `id`'s session (or its root) was archived on `server` as of its last snapshot
+    /// (untracked). Returns `None` when no snapshot exists or the session or its root was absent
+    /// from the server's list.
+    pub fn snap_archived(&self, server: &ServerKey, id: &str) -> Option<bool> {
+        self.state_untracked()
+            .snaps
+            .get(&(server.clone(), id.to_owned()))
+            .and_then(|s| s.archived)
+    }
+
+    /// Unresolved root ancestor ID for tab `id` on `server` when its root was absent from the
+    /// server's list at snapshot time (untracked), for `sidebar_inbox.archives` fallback.
+    pub fn snap_missing_root(&self, server: &ServerKey, id: &str) -> Option<&str> {
+        self.state_untracked()
+            .snaps
+            .get(&(server.clone(), id.to_owned()))
+            .and_then(|s| s.missing_root.as_deref())
+    }
+
     /// Tab `id`'s project on `server` (its session's, else its folder's), as of when the window
     /// last worked against it.
     pub fn project(&self, server: &ServerKey, id: &str) -> Option<&Project> {
-        self.state.snaps.get(&(server.clone(), id.to_owned())).and_then(|s| s.project.as_ref())
+        self.state.snaps.get(&(server.clone(), id.to_owned())).and_then(|s| s.project.as_deref())
+    }
+
+    /// Looks up project `id` on a parked `server` without swapping checkouts.
+    pub(crate) fn parked_project(&self, server: &ServerKey, id: &str) -> Option<Project> {
+        let _ = &*self.state;
+        self.slot
+            .parked
+            .iter()
+            .find(|(k, ..)| k == server)
+            .and_then(|(_, _, half)| {
+                Tracked::untracked(&half.store)
+                    .with_home_data(|projects, _, _, _, _| projects.iter().find(|p| p.id == id).cloned())
+                    .flatten()
+            })
+    }
+
+    /// Resolves a session's project on a parked `server` by id, exact/worktree directory, or
+    /// longest containing project root without swapping checkouts.
+    pub(crate) fn parked_project_for_dir(&self, server: &ServerKey, project_id: Option<&str>, directory: &str) -> Option<Project> {
+        let _ = &*self.state;
+        let (_, _, half) = self.slot.parked.iter().find(|(k, ..)| k == server)?;
+        let nw = Tracked::untracked(&half.new_worktree);
+        let dir = opencode_kit::path::trim(directory.trim());
+        let pid = project_id.unwrap_or("");
+        Tracked::untracked(&half.store)
+            .with_home_data(|projects, _, _, _, _| {
+                if !dir.is_empty() {
+                    let at = |p: &&Project| {
+                        opencode_kit::path::same(opencode_kit::path::trim(&p.directory), dir)
+                            || nw.has_listed_worktree(&p.id, dir)
+                            || opencode_kit::project::with_project_scope(server.as_str(), || {
+                                opencode_kit::project::project_has_sandbox(&p.id, dir)
+                            })
+                    };
+                    if let Some(p) = (!pid.is_empty()).then(|| projects.iter().find(|p| p.id == pid)).flatten().filter(&at).or_else(|| projects.iter().find(&at)) {
+                        return Some(p.clone());
+                    }
+                }
+                if !pid.is_empty() && pid != "global"
+                    && let Some(p) = projects.iter().find(|p| p.id == pid)
+                {
+                    return Some(p.clone());
+                }
+                projects
+                    .iter()
+                    .filter(|p| p.id != "global" && opencode_kit::path::contains(&p.directory, dir))
+                    .max_by_key(|p| p.directory.len())
+                    .cloned()
+            })
+            .flatten()
+    }
+
+    /// Visits parked server `key`'s navigation data inputs without swapping or subscribing.
+    pub(crate) fn with_parked_nav<R>(
+        &self,
+        key: &ServerKey,
+        f: impl FnOnce(&peer::Link, &[String], &crate::inbox_model::Branches, &crate::new_worktree::NewWorktree, (u64, u64)) -> R,
+    ) -> Option<R> {
+        let (_, _, half) = self.slot.parked.iter().find(|(k, ..)| k == key)?;
+        Some(f(
+            Tracked::untracked(&half.store).as_ref(),
+            Tracked::untracked(&half.closed),
+            Tracked::untracked(&half.branches),
+            Tracked::untracked(&half.new_worktree),
+            (Tracked::id(&half.new_worktree), Tracked::version(&half.new_worktree)),
+        ))
+    }
+
+    /// Order-independent untracked stamp of every parked server's navigation-visible inputs
+    /// (`0` when no parked servers exist).
+    pub(crate) fn parked_nav_stamp(&self, s: &App) -> u64 {
+        if self.slot.parked.is_empty() { return 0; }
+        use std::hash::{Hash, Hasher};
+        let mut xor = 0u64;
+        for (key, _, half) in &self.slot.parked {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let cells = Tracked::untracked(&half.store).parked_vault_cells().map(|c| {
+                (c.sessions_structural(s), c.projects, c.recent_page, c.running, c.requests, c.pending, c.inboxes)
+            });
+            (
+                key,
+                (Tracked::id(&half.source), Tracked::version(&half.source)),
+                (Tracked::id(&half.closed), Tracked::version(&half.closed)),
+                Tracked::untracked(&half.branches).version(),
+                s.working_jobs_version(key),
+                (Tracked::id(&half.new_worktree), Tracked::version(&half.new_worktree)),
+                cells,
+            )
+                .hash(&mut h);
+            xor ^= h.finish();
+        }
+        xor
     }
 
     /// Whether `server` had tab `id`'s session when the window last worked against it.
@@ -247,20 +481,93 @@ impl Checkout {
         self.keys_untracked()
     }
 
+    pub(crate) fn active_untracked(&self) -> &ServerKey {
+        &self.slot.active
+    }
+
+    /// Resolves `server` to the matching checkout key (`active` or `parked`), matching equivalent
+    /// `wasm32` peer aliases without swapping checkouts.
+    pub(crate) fn resolve_server(&self, server: &ServerKey) -> Option<ServerKey> {
+        if super::runtime::same_peer_key(&self.slot.active, server) {
+            return Some(self.slot.active.clone());
+        }
+        self.slot.parked.iter().find(|(k, ..)| super::runtime::same_peer_key(k, server)).map(|(k, ..)| k.clone())
+    }
+
+    /// Models cached on parked `server`, registering tracked reads on `state` and that half's
+    /// picker catalog without swapping checkouts.
+    pub(crate) fn parked_models(&self, server: &ServerKey) -> Option<&[Model]> {
+        let _ = &*self.state;
+        let (_, _, half) = self.slot.parked.iter().find(|(k, ..)| super::runtime::same_peer_key(k, server))?;
+        Some(&half.pickers.models)
+    }
+
     pub(super) fn keys_untracked(&self) -> Vec<ServerKey> {
         std::iter::once(self.slot.active.clone()).chain(self.slot.parked.iter().map(|(k, ..)| k.clone())).collect()
     }
 
-    /// Visits every parked server's `(store, pages, pickers)` without swapping or subscribing.
+    pub(crate) fn keys_untracked_ref(&self) -> impl Iterator<Item = &ServerKey> {
+        std::iter::once(&self.slot.active).chain(self.slot.parked.iter().map(|(k, ..)| k))
+    }
+
+    /// Whether parked server `key` has a connected live request queue (untracked).
+    pub(crate) fn is_parked_live(&self, key: &ServerKey) -> bool {
+        self.slot.parked.iter().find(|(k, ..)| k == key).is_some_and(|(_, _, half)| {
+            matches!(Tracked::untracked(&half.source), Source::Live { requests: Some(_), .. })
+        })
+    }
+
+    /// Pushes `Tracked::id` of each parked server's `sessions` cell matching `keep_server`
+    /// (untracked, without swapping).
+    pub(crate) fn collect_parked_session_cell_ids(
+        &self,
+        keep_server: impl Fn(&ServerKey) -> bool,
+        out: &mut Vec<u64>,
+    ) {
+        for (key, _, half) in &self.slot.parked {
+            if keep_server(key)
+                && let Some(cell_id) = Tracked::untracked(&half.store).sessions_cell_id()
+                && !out.contains(&cell_id)
+            {
+                out.push(cell_id);
+            }
+        }
+    }
+
+    /// Visits every parked server's `(store, pages, pickers, branches)` without swapping or subscribing.
     pub(crate) fn for_each_parked(
         &self,
-        mut f: impl FnMut(&peer::Link, &crate::session_pages::State, &crate::pickers::PickerCatalog),
+        mut f: impl FnMut(&peer::Link, &crate::session_pages::State, &crate::pickers::PickerCatalog, &crate::inbox_model::Branches),
     ) {
         for (_, _, half) in &self.slot.parked {
             f(
                 Tracked::untracked(&half.store).as_ref(),
                 Tracked::untracked(&half.pages),
                 Tracked::untracked(&half.pickers),
+                Tracked::untracked(&half.branches),
+            );
+        }
+    }
+
+    /// Visits every parked server half's `(media, used, closed, new_worktree)` without swapping or subscribing.
+    #[cfg(feature = "perf-monitor")]
+    pub(crate) fn for_each_parked_extras(
+        &self,
+        mut f: impl FnMut(
+            &crate::attachments::MediaStore,
+            (&[String], usize),
+            (&[String], usize),
+            &crate::new_worktree::NewWorktree,
+        ),
+    ) {
+        for (_, _, half) in &self.slot.parked {
+            let used = Tracked::untracked(&half.used);
+            let closed = Tracked::untracked(&half.closed);
+            f(
+                Tracked::untracked(&half.media),
+                (used.as_slice(), used.capacity()),
+                (closed.as_slice(), closed.capacity()),
+                Tracked::untracked(&half.new_worktree),
             );
         }
     }
@@ -281,6 +588,7 @@ impl Checkout {
                 key,
                 &meta.base,
                 Tracked::untracked(&half.used),
+                Tracked::version(&half.new_worktree),
                 Tracked::untracked(&half.store).home_data_stamp(),
             )
                 .hash(&mut eh);
@@ -309,6 +617,23 @@ impl Checkout {
         xor
     }
 
+    /// Whether any parked server currently has running sessions, queued steering/compaction inbox
+    /// work, or in-flight requests (untracked, zero checkout swaps).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_parked_active_work(&self) -> bool {
+        self.slot.parked.iter().any(|(_, _, half)| {
+            Tracked::untracked(&half.store)
+                .with_browser_rpc_data(|_, running, inboxes, _, requests| {
+                    !running.is_empty()
+                        || !requests.is_empty()
+                        || inboxes
+                            .values()
+                            .any(|i| i.steering().next().is_some() || i.compaction.is_some())
+                })
+                .unwrap_or(false)
+        })
+    }
+
     /// Order-independent untracked stamp of every parked server's handle, listing, `sessions`, and
     /// `running` versions (`0` when no parked servers exist). O(1) cached on quiet frames, zero SipHash.
     #[cfg(not(target_arch = "wasm32"))]
@@ -324,6 +649,46 @@ impl Checkout {
         let stamp = self.compute_parked_browser_rpc_stamp();
         self.parked_rpc_cache.set((pv, hv, cv, stamp));
         stamp
+    }
+
+    /// Untracked check whether any parked server half has in-flight or unmerged `session_pages` work.
+    pub(crate) fn has_parked_page_work_in_flight(&self) -> bool {
+        self.slot
+            .parked
+            .iter()
+            .any(|(_, _, half)| Tracked::untracked(&half.pages).has_in_flight_work())
+    }
+
+    /// Approximate heap bytes owned by `CheckoutState::snaps` without touching `Tracked` cells,
+    /// deduplicating shared `Project` handles via `seen_bytes`.
+    #[cfg(feature = "perf-monitor")]
+    pub(crate) fn snaps_estimated_bytes(&self, seen_bytes: &mut std::collections::HashSet<usize>) -> usize {
+        let snaps = &self.state_untracked().snaps;
+        let mut total = snaps
+            .capacity()
+            .saturating_mul(size_of::<(ServerKey, String)>() + size_of::<Snap>() + 1);
+        for ((_, id), snap) in snaps {
+            total = total.saturating_add(id.capacity());
+            if let Some(root) = &snap.missing_root {
+                total = total.saturating_add(root.len());
+            }
+            if let Some(proj) = &snap.project
+                && seen_bytes.insert(std::sync::Arc::as_ptr(proj).addr())
+            {
+                total = total
+                    .saturating_add(size_of::<Project>())
+                    .saturating_add(crate::inbox_model::project_heap_bytes(proj, seen_bytes));
+            }
+        }
+        total
+    }
+
+    /// Approximate heap bytes owned by parked server halves' `RequestReads` tables.
+    #[cfg(feature = "perf-monitor")]
+    pub(crate) fn parked_request_reads_bytes(&self) -> usize {
+        self.slot.parked.iter().fold(0usize, |acc, (_, _, half)| {
+            acc.saturating_add(Tracked::untracked(&half.request_reads).estimated_bytes())
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]

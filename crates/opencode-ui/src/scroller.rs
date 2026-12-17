@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Color, El, ScrollSpec, Tx, col};
+use rune::{Color, El, KeyboardDismissMode, ScrollSpec, Tx, col};
 use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use crate::palette::{Pal, kit};
@@ -50,9 +50,106 @@ pub const GUTTER: f32 = 8.0;
 /// The width [`Bar::Tree`]'s bar keeps at the tree's end (`--trees-scrollbar-gutter`).
 pub const TREE_GUTTER: f32 = 6.0;
 
+/// Hard upper bound on cached [`Bar::Native`] container measurements so dynamic per-message,
+/// per-tool, and per-file scroll keys never grow unboundedly across long sessions.
+const FITS_CAP: usize = 512;
+/// Target entry count retained when evicting past [`FITS_CAP`] (amortizes eviction cost).
+const FITS_EVICT_TO: usize = FITS_CAP - 64;
+/// Most-recently-used measurements kept by [`trim_fits`] during maintenance / rest sweeps.
+const FITS_TRIM_KEEP: usize = 128;
+
+#[derive(Default)]
+struct FitsCache {
+    entries: HashMap<Rc<str>, ([f32; 2], u64)>,
+    tick: u64,
+}
+
+impl FitsCache {
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn is_overflowing_touch(&mut self, key: &str) -> bool {
+        let tick = self.next_tick();
+        if let Some((fit, last)) = self.entries.get_mut(key) {
+            *last = tick;
+            overflowing(*fit)
+        } else {
+            false
+        }
+    }
+
+    fn evict_to(&mut self, keep: usize) {
+        if self.entries.len() <= keep {
+            return;
+        }
+        if keep == 0 {
+            self.entries.clear();
+            return;
+        }
+        let mut ticks: Vec<u64> = self.entries.values().map(|&(_, t)| t).collect();
+        let cut = self.entries.len() - keep;
+        let (_, &mut threshold, _) = ticks.select_nth_unstable(cut);
+        self.entries.retain(|_, (_, t)| *t >= threshold);
+        if self.entries.len() > keep {
+            let drop_n = self.entries.len() - keep;
+            let drop_keys: Vec<Rc<str>> = self
+                .entries
+                .iter()
+                .filter(|&(_, &(_, t))| t == threshold)
+                .take(drop_n)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in drop_keys {
+                self.entries.remove(&k);
+            }
+        }
+    }
+
+    fn insert_expect(&mut self, key: Rc<str>) {
+        let tick = self.next_tick();
+        if let Some((_, last)) = self.entries.get_mut(&key) {
+            *last = tick;
+            return;
+        }
+        if self.entries.len() >= FITS_CAP {
+            self.evict_to(FITS_EVICT_TO);
+        }
+        self.entries.insert(key, ([1.0, f32::INFINITY], tick));
+    }
+
+    fn measure(&mut self, key: &Rc<str>, slot: usize, height: f32) -> bool {
+        let tick = self.next_tick();
+        if let Some((fit, last)) = self.entries.get_mut(key) {
+            *last = tick;
+            let was = overflowing(*fit);
+            fit[slot] = height;
+            return was != overflowing(*fit);
+        }
+        if self.entries.len() >= FITS_CAP {
+            self.evict_to(FITS_EVICT_TO);
+        }
+        let mut fit = [0.0; 2];
+        fit[slot] = height;
+        self.entries.insert(key.clone(), (fit, tick));
+        overflowing(fit)
+    }
+
+    fn trim(&mut self) {
+        self.evict_to(FITS_TRIM_KEEP);
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries = HashMap::new();
+        } else if self.entries.capacity() > self.entries.len().saturating_mul(2).saturating_add(16) {
+            self.entries.shrink_to(self.entries.len());
+        }
+    }
+}
+
 thread_local! {
     /// Each [`Bar::Native`] container's last measured viewport and content heights, by key.
-    static FITS: RefCell<HashMap<Rc<str>, [f32; 2]>> = RefCell::default();
+    static FITS: RefCell<FitsCache> = RefCell::default();
     /// The view's device pixels to a point, as of [`set_device_scale`].
     static SCALE: Cell<f32> = const { Cell::new(0.0) };
 }
@@ -99,15 +196,24 @@ pub fn native_bar(p: &Pal) -> ScrollBarStyle {
 /// The gutter [`Bar::Native`] container `key` takes from its content's width now ([`GUTTER`] while it
 /// overflows, as of its last layout), for content laid out at a set width.
 pub fn gutter(key: &str) -> f32 {
-    if FITS.with_borrow(|f| f.get(key).is_some_and(|fit| overflowing(*fit))) { GUTTER } else { 0.0 }
+    if FITS.with_borrow_mut(|f| f.is_overflowing_touch(key)) { GUTTER } else { 0.0 }
 }
 
 /// The [`Bar::Native`] containers whose content overflows now, by key, sorted: what a launch
 /// hands to [`expect_overflow`] next time.
 pub fn overflowing_keys() -> Vec<String> {
-    let mut keys: Vec<String> = FITS.with_borrow(|f| f.iter().filter(|(_, fit)| overflowing(**fit)).map(|(key, _)| key.to_string()).collect());
-    keys.sort();
+    let mut keys: Vec<String> = FITS.with_borrow(|f| {
+        f.entries.iter().filter(|&(_, &(fit, _))| overflowing(fit)).map(|(key, _)| key.to_string()).collect()
+    });
+    // Map keys are unique, so an unstable sort gives the same order without its scratch buffer.
+    keys.sort_unstable();
     keys
+}
+
+/// Evicts oldest dynamic scroll-container measurements and shrinks the thread-local cache on
+/// maintenance / rest sweeps while keeping the most recently active containers warm.
+pub fn trim_fits() {
+    FITS.with_borrow_mut(FitsCache::trim);
 }
 
 /// Before a view's first frame: the [`Bar::Native`] containers `keys` overflowed when the app
@@ -120,7 +226,7 @@ pub fn expect_overflow(keys: impl IntoIterator<Item = String>) {
         for key in keys {
             // A viewport of any height and content past it: each height, as it's measured,
             // replaces its half, and neither alone says it fits.
-            f.entry(Rc::from(key)).or_insert([1.0, f32::INFINITY]);
+            f.insert_expect(Rc::from(key));
         }
     });
 }
@@ -134,12 +240,22 @@ pub struct Scroller {
     always: bool,
     both_axes: bool,
     h_track_start: f32,
+    keyboard_dismiss: Option<KeyboardDismissMode>,
 }
 
 /// A vertical scroll container keyed `key`, with `scrollbar.css`'s bar unless [`Scroller::bar`]
 /// says otherwise.
 pub fn scroller(key: impl Into<String>) -> Scroller {
-    Scroller { key: Rc::from(key.into()), spec: ScrollSpec { stick_bottom: false }, bar: Bar::Native, stable: false, always: false, both_axes: false, h_track_start: 0.0 }
+    Scroller {
+        key: Rc::from(key.into()),
+        spec: ScrollSpec { stick_bottom: false },
+        bar: Bar::Native,
+        stable: false,
+        always: false,
+        both_axes: false,
+        h_track_start: 0.0,
+        keyboard_dismiss: None,
+    }
 }
 
 impl Scroller {
@@ -184,19 +300,43 @@ impl Scroller {
         self
     }
 
-    /// No bar, as Desktop hides it ([`Bar::Hidden`]), for a view without a palette.
-    pub fn hidden(self, viewport: El, content: El) -> El {
+    /// Sets how touch scroll drags over this viewport interact with an open software keyboard
+    /// ([`El::keyboard_dismiss_mode`]).
+    pub fn keyboard_dismiss_mode(mut self, mode: KeyboardDismissMode) -> Self {
+        self.keyboard_dismiss = Some(mode);
+        self
+    }
+
+    /// Dismisses an open software keyboard as soon as a touch scroll drag begins on this viewport
+    /// ([`KeyboardDismissMode::OnDrag`] when [`crate::style::touch_controls`] is true).
+    pub fn dismiss_keyboard_on_drag(mut self) -> Self {
+        self.keyboard_dismiss = Some(if crate::style::touch_controls() {
+            KeyboardDismissMode::OnDrag
+        } else {
+            KeyboardDismissMode::None
+        });
+        self
+    }
+
+    fn prepare_viewport(&self, viewport: El) -> El {
         let viewport = viewport.key(self.key.to_string()).scroll(self.spec);
         let viewport = if self.both_axes { viewport.scroll_xy() } else { viewport };
-        viewport.child(content)
+        match self.keyboard_dismiss {
+            Some(mode) => viewport.keyboard_dismiss_mode(mode),
+            None => viewport,
+        }
+    }
+
+    /// No bar, as Desktop hides it ([`Bar::Hidden`]), for a view without a palette.
+    pub fn hidden(self, viewport: El, content: El) -> El {
+        self.prepare_viewport(viewport).child(content)
     }
 
     /// `viewport` (sized and styled, its fades and handlers set; the key and the scroll are set
     /// here) scrolling `content`. A bar wraps the viewport in an area that takes its size and
     /// place, so set everything on `viewport` first.
     pub fn build<S: 'static>(self, p: &Pal, viewport: El, content: El) -> El {
-        let viewport = viewport.key(self.key.to_string()).scroll(self.spec);
-        let viewport = if self.both_axes { viewport.scroll_xy() } else { viewport };
+        let viewport = self.prepare_viewport(viewport);
         let h_start = self.h_track_start;
         let attach = |el: El, style: ScrollBarStyle| {
             let style = if self.always { style.always_visible() } else { style };
@@ -241,7 +381,7 @@ fn native<S: 'static>(bar: ScrollBarStyle, h_start: f32, key: Rc<str>, stable: b
     if stable {
         return attach(viewport.child(col().w_full().pr(GUTTER).child(content)));
     }
-    let overflows = FITS.with_borrow(|f| f.get(&key).is_some_and(|fit| overflowing(*fit)));
+    let overflows = FITS.with_borrow_mut(|f| f.is_overflowing_touch(&key));
     attach(
         viewport
             .on_layout_tx(measure::<S>(key.clone(), 0))
@@ -253,12 +393,7 @@ fn native<S: 'static>(bar: ScrollBarStyle, h_start: f32, key: Rc<str>, stable: b
 /// doesn't change whether it overflows is live only (inside a viewport, that's every scroll frame).
 fn measure<S: 'static>(key: Rc<str>, slot: usize) -> impl Fn(&mut S, [f32; 4], &mut Tx) + 'static {
     move |_, r, tx| {
-        let flipped = FITS.with_borrow_mut(|f| {
-            let fit = f.entry(key.clone()).or_insert([0.0; 2]);
-            let was = overflowing(*fit);
-            fit[slot] = r[3];
-            was != overflowing(*fit)
-        });
+        let flipped = FITS.with_borrow_mut(|f| f.measure(&key, slot, r[3]));
         if !flipped {
             tx.live_only();
         }

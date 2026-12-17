@@ -1,8 +1,16 @@
 //! The servers the app knows, as plain values (`runtime/server/registry.tsx`, `persistence.ts`):
 //! each [`ServerConn`]'s key, endpoint and credentials, which of them is this computer's, the
-//! names lists show, and how the provided and saved lists merge into the ones Home shows.
+//! names lists show, and how saved HTTP servers serialize.
 
+use std::collections::HashSet;
+
+use opencode_kit::json::__serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use opencode_kit::json::lenient::{
+    KeyStr, StrictIgnored, StrictLenientBool, StrictLenientString, lenient_arms, strict_drain_map,
+    strict_drain_seq,
+};
 use opencode_kit::servers::key::{ServerKey, normalize_server_url};
+use opencode_kit::servers::redact_url_userinfo;
 pub use opencode_kit::servers::{HttpBase, loopback_origin};
 use serde_json::{Value, json};
 
@@ -50,14 +58,18 @@ impl ServerConn {
 
     pub fn display_name(&self) -> Option<&str> {
         match self {
-            ServerConn::Sidecar { display_name, .. } | ServerConn::Http { display_name, .. } | ServerConn::Plugin { display_name, .. } => display_name.as_deref(),
+            ServerConn::Sidecar { display_name, .. } | ServerConn::Http { display_name, .. } | ServerConn::Plugin { display_name, .. } => {
+                display_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
         }
     }
 
     /// The badge a row shows beside the name (`WSL`, `SSH`).
     pub fn label(&self) -> Option<&str> {
         match self {
-            ServerConn::Sidecar { label, .. } | ServerConn::Http { label, .. } | ServerConn::Plugin { label, .. } => label.as_deref(),
+            ServerConn::Sidecar { label, .. } | ServerConn::Http { label, .. } | ServerConn::Plugin { label, .. } => {
+                label.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
         }
     }
 
@@ -66,15 +78,24 @@ impl ServerConn {
         matches!(self, ServerConn::Plugin { managed: true, .. })
     }
 
-    /// `ServerConnection.local(conn, ownUrl)` (`registry.tsx:216-227`): the sidecar, or an HTTP
-    /// server on the same loopback port as the app's own. Other loopback ports may be a WSL
-    /// server, a tunnel or a container with its own filesystem, so they aren't.
+    /// Whether this connection is the app's own local ("This computer") server: a built-in
+    /// sidecar whose endpoint is empty (fixture) or loopback. False when `--server` or
+    /// `OPENCODE_SERVER_URL` binds the primary slot to a remote host.
+    pub fn is_local_builtin(&self) -> bool {
+        matches!(self, ServerConn::Sidecar { http, .. } if http.url.is_empty() || loopback_origin(&http.url).is_some())
+    }
+
+    /// `ServerConnection.local(conn, ownUrl)` (`registry.tsx:216-227`): the local sidecar, or an
+    /// HTTP server on the same loopback endpoint as the app's own. A primary slot pointed at a
+    /// remote host (`--server`, `OPENCODE_SERVER_URL`) is never local; other loopback ports or
+    /// subpaths may be a WSL server, a tunnel or a container with its own filesystem, so they
+    /// aren't.
     pub fn local(&self, own_url: Option<&str>) -> bool {
-        if self.builtin() {
+        if self.is_local_builtin() {
             return true;
         }
         let (ServerConn::Http { http, .. }, Some(own)) = (self, own_url) else { return false };
-        loopback_origin(&http.url).is_some_and(|origin| Some(origin) == loopback_origin(own))
+        same_loopback_endpoint(&http.url, own)
     }
 
     /// `serverCredentials` (`runtime/server/machine.ts:96-103`).
@@ -92,19 +113,57 @@ impl ServerConn {
 /// credentials need a new one; the sidecar and contributed servers move their transport in place
 /// (`controller` is empty). `auth` is what health checks probe; None while a plugin server isn't
 /// ready.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Credentials {
     pub controller: String,
     pub auth: Option<String>,
 }
 
-/// `serverName` (`registry.tsx:21-27`): the custom name, else the address without its scheme.
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("controller", &if self.controller.is_empty() { "" } else { "[REDACTED]" })
+            .field("auth", &self.auth.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Whether two server URLs share the same loopback origin and post-authority suffix (path, query,
+/// and fragment), keeping distinct subpaths on one loopback port isolated.
+pub(crate) fn same_loopback_endpoint(a: &str, b: &str) -> bool {
+    let (Some(na), Some(nb)) = (normalize_server_url(a), normalize_server_url(b)) else {
+        return false;
+    };
+    fn suffix(url: &str) -> &str {
+        let Some((_, rest)) = url.split_once("://") else { return "" };
+        rest.find(['/', '?', '#']).map_or("", |i| &rest[i..])
+    }
+    suffix(&na) == suffix(&nb)
+        && loopback_origin(&na).is_some_and(|origin| Some(origin) == loopback_origin(&nb))
+}
+
+/// `serverName` (`registry.tsx:21-27`): the custom name, else the redacted address (or key)
+/// without its scheme.
 pub fn server_name(conn: &ServerConn, ignore_display_name: bool) -> String {
-    if let Some(name) = conn.display_name().filter(|_| !ignore_display_name) {
+    if !ignore_display_name
+        && let Some(name) = conn.display_name()
+    {
         return name.to_owned();
     }
-    let url = conn.http().map(|h| h.url.as_str()).unwrap_or("");
-    url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_owned()
+    let key;
+    let raw = match conn.http() {
+        Some(h) => h.url.as_str(),
+        None => {
+            key = conn.key();
+            key.as_str()
+        }
+    };
+    let redacted = redact_url_userinfo(raw);
+    let stripped: &str = match redacted.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => rest,
+        _ => &redacted,
+    };
+    stripped.trim_end_matches('/').to_owned()
 }
 
 /// What switchers and titles call a server (`serverLabel`, `registry.tsx:29-39`, and
@@ -115,7 +174,7 @@ pub fn server_label(conn: &ServerConn, current: bool, hostname: Option<&str>, th
         return name.to_owned();
     }
     if current {
-        return hostname.filter(|h| !h.is_empty()).unwrap_or(this_computer).to_owned();
+        return hostname.map(str::trim).filter(|h| !h.is_empty()).unwrap_or(this_computer).to_owned();
     }
     server_name(conn, false)
 }
@@ -132,54 +191,6 @@ pub fn server_hint(current: bool, label: &str, this_computer: &str) -> Option<St
     (current && label != this_computer).then(|| this_computer.to_owned())
 }
 
-/// `resolveServerList` (`registry.tsx:101-124`): the provided servers (the sidecar, then the
-/// plugins'), each overlaid by a saved server with its key, then the other saved servers.
-pub fn resolve_server_list(provided: &[ServerConn], stored: &[ServerConn]) -> Vec<ServerConn> {
-    let mut list: Vec<ServerConn> = Vec::new();
-    for conn in provided {
-        match list.iter_mut().find(|c| c.key() == conn.key()) {
-            Some(slot) => *slot = conn.clone(),
-            None => list.push(conn.clone()),
-        }
-    }
-    for conn in stored {
-        match list.iter_mut().find(|c| c.key() == conn.key()) {
-            Some(slot) => *slot = overlay(slot, conn),
-            None => list.push(conn.clone()),
-        }
-    }
-    list
-}
-
-/// `{ ...existing, ...conn, http: { ...http(existing), ...conn.http } }`: the saved server's
-/// fields win, a missing password keeps the provided one.
-fn overlay(existing: &ServerConn, stored: &ServerConn) -> ServerConn {
-    let ServerConn::Http { http, auth_token, display_name, label } = stored else { return stored.clone() };
-    let base = existing.http().cloned().unwrap_or_default();
-    let http = HttpBase { url: http.url.clone(), password: http.password.clone().or(base.password) };
-    let display_name = display_name.clone().or_else(|| existing.display_name().map(str::to_owned));
-    let label = label.clone().or_else(|| existing.label().map(str::to_owned));
-    ServerConn::Http { http, auth_token: *auth_token, display_name, label }
-}
-
-/// `canRemoveServer` (`registry.tsx:126-134`): only a saved HTTP server no source provides.
-pub fn can_remove_server(key: &ServerKey, provided: &[ServerConn], stored: &[ServerConn]) -> bool {
-    if provided.iter().any(|c| c.key() == *key) {
-        return false;
-    }
-    stored.iter().any(|c| matches!(c, ServerConn::Http { http, .. } if http.url == key.as_str()))
-}
-
-/// `resolveVisibleServers` (`registry.tsx:136-149`): the servers not hidden; when every one is,
-/// the built-in (else the first) shows anyway, as Home always lists one.
-pub fn resolve_visible_servers(servers: &[ServerConn], hidden: impl Fn(&ServerKey) -> bool) -> Vec<ServerConn> {
-    let visible: Vec<ServerConn> = servers.iter().filter(|c| !hidden(&c.key())).cloned().collect();
-    if !visible.is_empty() || servers.is_empty() {
-        return visible;
-    }
-    vec![servers.iter().find(|c| c.builtin()).unwrap_or(&servers[0]).clone()]
-}
-
 /// A saved HTTP server as `server.list` keeps it (`ServerHttp`, `persistence.ts:11-30`): a bare
 /// address and a bare `{ url, password }` from older builds read as one too.
 pub fn http_from_json(v: &Value) -> Option<ServerConn> {
@@ -187,17 +198,26 @@ pub fn http_from_json(v: &Value) -> Option<ServerConn> {
         return ServerConn::http_server(url);
     }
     let text = |v: &Value| v.as_str().map(str::to_owned);
+    let nonempty = |v: &Value| v.as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
     let http = if v.get("http").is_some() { &v["http"] } else { v };
     let url = normalize_server_url(http["url"].as_str()?)?;
-    let http = HttpBase { url, password: text(&http["password"]) };
+    let http = HttpBase { url, username: nonempty(&http["username"]), password: text(&http["password"]) };
     Some(ServerConn::Http { http, auth_token: v["authToken"].as_bool(), display_name: text(&v["displayName"]), label: text(&v["label"]) })
 }
 
 /// The inverse of [`http_from_json`] for an HTTP server; None for the others, which no file keeps.
 pub fn http_to_json(conn: &ServerConn) -> Option<Value> {
     let ServerConn::Http { http, auth_token, display_name, label } = conn else { return None };
-    let mut base = json!({ "url": http.url });
-    if let Some(p) = &http.password {
+    Some(saved_http_json(&http.url, http.username.as_deref(), http.password.as_deref(), display_name.as_deref(), label.as_deref(), *auth_token))
+}
+
+/// The saved HTTP record shared by the desktop list and the connection registry.
+pub fn saved_http_json(url: &str, username: Option<&str>, password: Option<&str>, display_name: Option<&str>, label: Option<&str>, auth_token: Option<bool>) -> Value {
+    let mut base = json!({ "url": url });
+    if let Some(u) = username.map(str::trim).filter(|u| !u.is_empty()) {
+        base["username"] = json!(u);
+    }
+    if let Some(p) = password {
         base["password"] = json!(p);
     }
     let mut v = json!({ "type": "http", "http": base });
@@ -210,5 +230,170 @@ pub fn http_to_json(conn: &ServerConn) -> Option<Value> {
     if let Some(l) = label {
         v["label"] = json!(l);
     }
-    Some(v)
+    v
+}
+
+#[derive(Default)]
+struct WireHttpBase {
+    url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+struct StrictOptHttpBase(Option<WireHttpBase>);
+
+impl<'de> Deserialize<'de> for StrictOptHttpBase {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            lenient_arms!(StrictOptHttpBase, StrictOptHttpBase(None));
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                strict_drain_seq(seq)?;
+                Ok(StrictOptHttpBase(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut base = WireHttpBase::default();
+                while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
+                    match &*key {
+                        "url" => base.url = map.next_value::<StrictLenientString>()?.0,
+                        "username" => base.username = map.next_value::<StrictLenientString>()?.0,
+                        "password" => base.password = map.next_value::<StrictLenientString>()?.0,
+                        _ => {
+                            map.next_value::<StrictIgnored>()?;
+                        }
+                    }
+                }
+                Ok(StrictOptHttpBase(Some(base)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct WireHttpServer(Option<ServerConn>);
+
+impl<'de> Deserialize<'de> for WireHttpServer {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = WireHttpServer;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("any JSON") }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(WireHttpServer(None)) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(WireHttpServer(None)) }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(WireHttpServer(None)) }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(WireHttpServer(None)) }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(WireHttpServer(None)) }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(WireHttpServer(None)) }
+            fn visit_str<E: de::Error>(self, url: &str) -> Result<Self::Value, E> {
+                Ok(WireHttpServer(ServerConn::http_server(url)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                strict_drain_seq(seq)?;
+                Ok(WireHttpServer(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut has_http_key = false;
+                let mut nested_http = None;
+                let mut top_base = WireHttpBase::default();
+                let mut auth_token = None;
+                let mut display_name = None;
+                let mut label = None;
+                while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
+                    match &*key {
+                        "http" => {
+                            has_http_key = true;
+                            nested_http = map.next_value::<StrictOptHttpBase>()?.0;
+                        }
+                        "url" => top_base.url = map.next_value::<StrictLenientString>()?.0,
+                        "username" => top_base.username = map.next_value::<StrictLenientString>()?.0,
+                        "password" => top_base.password = map.next_value::<StrictLenientString>()?.0,
+                        "authToken" => auth_token = map.next_value::<StrictLenientBool>()?.0,
+                        "displayName" => display_name = map.next_value::<StrictLenientString>()?.0,
+                        "label" => label = map.next_value::<StrictLenientString>()?.0,
+                        _ => {
+                            map.next_value::<StrictIgnored>()?;
+                        }
+                    }
+                }
+                let base = if has_http_key {
+                    let Some(nested) = nested_http else {
+                        return Ok(WireHttpServer(None));
+                    };
+                    nested
+                } else {
+                    top_base
+                };
+                let Some(url) = base.url.as_deref().and_then(normalize_server_url) else {
+                    return Ok(WireHttpServer(None));
+                };
+                let username = base
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned);
+                let http = HttpBase { url, username, password: base.password };
+                Ok(WireHttpServer(Some(ServerConn::Http { http, auth_token, display_name, label })))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct WireServerList(Vec<ServerConn>);
+
+impl<'de> Deserialize<'de> for WireServerList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            lenient_arms!(WireServerList, WireServerList(Vec::new()));
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                strict_drain_map(map)?;
+                Ok(WireServerList(Vec::new()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                let mut seen = HashSet::new();
+                while let Some(WireHttpServer(conn)) = seq.next_element::<WireHttpServer>()? {
+                    if let Some(conn) = conn
+                        && seen.insert(conn.key())
+                    {
+                        out.push(conn);
+                    }
+                }
+                Ok(WireServerList(out))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Streams `opencode.global.dat`'s `"server"` row directly into saved HTTP [`ServerConn`] entries
+/// from its `"list"` array without building an intermediate `serde_json::Value` DOM.
+pub fn parse_server_list_str(raw: &str) -> Vec<ServerConn> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        lenient_arms!(Vec<ServerConn>, Vec::new());
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            strict_drain_seq(seq)?;
+            Ok(Vec::new())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut list = Vec::new();
+            while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
+                if &*key == "list" {
+                    list = map.next_value::<WireServerList>()?.0;
+                } else {
+                    map.next_value::<StrictIgnored>()?;
+                }
+            }
+            Ok(list)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw);
+    match de.deserialize_any(V) {
+        Ok(list) if de.end().is_ok() => list,
+        _ => Vec::new(),
+    }
 }

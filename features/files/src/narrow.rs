@@ -96,7 +96,6 @@ pub fn view<H: FilesHost + PopupHost + 'static>(
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(p.bg_base)
         .child(header::<H>(p, sid, &opened, selected.as_deref().filter(|_| !browsing)))
         .child(col().key("narrow-files-body").w_full().grow(1.0).min_h(0.0).child(body))
 }
@@ -155,7 +154,7 @@ fn header<H: FilesHost + 'static>(p: &Pal, sid: &str, opened: &[String], selecte
                             .center_y()
                             .min_w(0.0)
                             .child(
-                                text(name)
+                                text(opencode_ui::one_line::one_line(&name).into_owned())
                                     .font(TAB)
                                     .color(if on { p.text } else { p.muted })
                                     .group_color(p.text)

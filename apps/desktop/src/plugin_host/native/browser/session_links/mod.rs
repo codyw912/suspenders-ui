@@ -9,9 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
 use opencode_kit::model::Message;
-use opencode_plugin_runtime::js::{
-    Data, HostCtx, JsError, JsResult, Val, arg_str, arg_val, data_to_val, map, method,
-};
+use opencode_plugin_runtime::js::{Data, HostCtx, JsResult, Val, arg_str, arg_val, data_to_val, map};
 use url::Url;
 
 use self::classify::{
@@ -19,7 +17,7 @@ use self::classify::{
     message_tail_len, normalize_local_host, session_link_key,
 };
 use super::github_pr;
-use super::{Dep, cx, scope, with_app};
+use super::{App, Dep, builtin_method, cx, with_app};
 
 const DEFAULT_LIMIT: usize = 8;
 const MAX_CACHED_SESSIONS: usize = 50;
@@ -45,9 +43,46 @@ struct SessionLinksCache {
     entries: HashMap<String, CachedSession>,
 }
 
+static CACHE: OnceLock<Mutex<SessionLinksCache>> = OnceLock::new();
+
 fn cache() -> &'static Mutex<SessionLinksCache> {
-    static CACHE: OnceLock<Mutex<SessionLinksCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(SessionLinksCache::default()))
+}
+
+/// Non-blocking approximate heap bytes retained by the browser New Tab session-links cache.
+#[cfg(feature = "perf-monitor")]
+pub(crate) fn estimated_bytes() -> usize {
+    let Some(lock) = CACHE.get() else { return 0 };
+    let Ok(guard) = lock.try_lock() else { return 0 };
+    let cap = guard.entries.capacity();
+    let table = if cap == 0 {
+        0
+    } else {
+        let raw = cap.saturating_mul(8).saturating_add(6).saturating_div(7).max(4);
+        raw.checked_next_power_of_two()
+            .unwrap_or(raw)
+            .saturating_mul(size_of::<(String, CachedSession)>().saturating_add(1))
+            .saturating_add(16)
+    };
+    let mut total = guard
+        .order
+        .iter()
+        .fold(guard.order.capacity().saturating_mul(size_of::<String>()), |acc, k| {
+            acc.saturating_add(k.capacity())
+        })
+        .saturating_add(table);
+    for (k, entry) in &guard.entries {
+        total = total
+            .saturating_add(k.capacity())
+            .saturating_add(entry.last_message_id.as_ref().map_or(0, String::capacity))
+            .saturating_add(entry.links.capacity().saturating_mul(size_of::<CachedLink>()));
+        for link in &entry.links {
+            total = total
+                .saturating_add(link.url.capacity())
+                .saturating_add(link.label.as_ref().map_or(0, String::capacity));
+        }
+    }
+    total
 }
 
 struct VisitInput {
@@ -57,12 +92,11 @@ struct VisitInput {
     session: Option<String>,
 }
 
-fn require_builtin_browser(ctx: &HostCtx<'_>, what: &str) -> JsResult<()> {
-    let cap = scope::TabScope::capture(ctx);
-    if cap.is_builtin_browser && cap.tool_sid.is_none() && cap.in_flight.is_empty() {
-        return Ok(());
+fn server_url(app: &App) -> Option<&str> {
+    match &*app.source {
+        crate::Source::Live { server, .. } => Some(server.base.as_str()),
+        crate::Source::Fixture => None,
     }
-    Err(JsError::runtime(format!("{what} is restricted to the built-in browser.")))
 }
 
 fn cold_slice(messages: &[Message]) -> &[Message] {
@@ -86,25 +120,24 @@ fn cold_slice(messages: &[Message]) -> &[Message] {
 }
 
 fn sync_cached_links(session_key: &str, messages: &[Message], opts: &Options<'_>) -> Vec<CachedLink> {
+    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     if messages.is_empty() {
-        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
         return guard.entries.get(session_key).map(|e| e.links.clone()).unwrap_or_default();
     }
     let last_id = messages.last().map(|m| m.id().to_owned());
     let tail_len = message_tail_len(messages.last());
-    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = guard.entries.get(session_key)
-        && existing.last_message_id == last_id
-        && existing.last_tail_len == tail_len
+    if let Some(prev) = guard.entries.get(session_key)
+        && prev.last_message_id == last_id
+        && prev.last_tail_len == tail_len
     {
-        return existing.links.clone();
+        return prev.links.clone();
     }
     let existing = guard.entries.get(session_key).cloned();
     let slice = match existing.as_ref().and_then(|e| e.last_message_id.as_deref()) {
-        Some(prev_id) => match messages.iter().position(|m| m.id() == prev_id) {
-            Some(idx) => &messages[idx..],
-            None => cold_slice(messages),
-        },
+        Some(prev_id) => messages
+            .iter()
+            .position(|m| m.id() == prev_id)
+            .map_or_else(|| cold_slice(messages), |idx| &messages[idx..]),
         None => cold_slice(messages),
     };
     let mut order: Vec<String> = Vec::new();
@@ -147,26 +180,19 @@ fn sync_cached_links(session_key: &str, messages: &[Message], opts: &Options<'_>
 }
 
 fn pick_title(detail: &str, candidates: &[Option<&str>]) -> String {
-    let norm_detail = detail.trim_end_matches('/').to_ascii_lowercase();
+    let norm_detail = detail.trim_end_matches('/');
     for cand in candidates.iter().flatten() {
         let trimmed = cand.trim();
-        if trimmed.is_empty() {
-            continue;
+        if !trimmed.is_empty() && !bare(trimmed).trim_end_matches('/').eq_ignore_ascii_case(norm_detail) {
+            return trimmed.to_owned();
         }
-        if bare(trimmed).trim_end_matches('/').to_ascii_lowercase() == norm_detail {
-            continue;
-        }
-        return trimmed.to_owned();
     }
     String::new()
 }
 
 fn opt_str_field(ctx: &HostCtx<'_>, obj: Val, key: opencode_plugin_runtime::js::Key) -> Option<String> {
     let v = ctx.obj_get(obj, key)?;
-    if v.is_nullish() {
-        return None;
-    }
-    ctx.as_str(v).filter(|s| !s.is_empty())
+    if v.is_nullish() { None } else { ctx.as_str(v).filter(|s| !s.is_empty()) }
 }
 
 fn parse_visits(ctx: &mut HostCtx<'_>, val: Val) -> Vec<VisitInput> {
@@ -176,10 +202,8 @@ fn parse_visits(ctx: &mut HostCtx<'_>, val: Val) -> Vec<VisitInput> {
     let Some(len) = ctx.array_len(val) else {
         return Vec::new();
     };
-    let k_url = ctx.key("url");
-    let k_title = ctx.key("title");
-    let k_icon = ctx.key("icon");
-    let k_session = ctx.key("session");
+    let (k_url, k_title, k_icon, k_session) =
+        (ctx.key("url"), ctx.key("title"), ctx.key("icon"), ctx.key("session"));
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         let Some(entry) = ctx.array_get(val, i) else { continue };
@@ -189,10 +213,12 @@ fn parse_visits(ctx: &mut HostCtx<'_>, val: Val) -> Vec<VisitInput> {
         let Some(url) = opt_str_field(ctx, entry, k_url) else {
             continue;
         };
-        let title = opt_str_field(ctx, entry, k_title).unwrap_or_default();
-        let icon = opt_str_field(ctx, entry, k_icon);
-        let session = opt_str_field(ctx, entry, k_session);
-        out.push(VisitInput { url, title, icon, session });
+        out.push(VisitInput {
+            url,
+            title: opt_str_field(ctx, entry, k_title).unwrap_or_default(),
+            icon: opt_str_field(ctx, entry, k_icon),
+            session: opt_str_field(ctx, entry, k_session),
+        });
     }
     out
 }
@@ -200,20 +226,12 @@ fn parse_visits(ctx: &mut HostCtx<'_>, val: Val) -> Vec<VisitInput> {
 /// Attaches `Browser.SessionLinks(sid, visits)` and `Browser.SessionLinkKey(url)` for the
 /// built-in browser plugin.
 pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
-    method(ctx, obj, "SessionLinkKey", |ctx, args| {
-        require_builtin_browser(ctx, "Browser.SessionLinkKey")?;
+    builtin_method(ctx, obj, "SessionLinkKey", |ctx, args, what| {
         let url = arg_str(ctx, args, 0)?;
-        let key = with_app("Browser.SessionLinkKey", |app| {
-            let server_url = match &*app.source {
-                crate::Source::Live { server, .. } => Some(server.base.as_str()),
-                crate::Source::Fixture => None,
-            };
-            Ok(session_link_key(&url, server_url))
-        })?;
+        let key = with_app(what, |app| Ok(session_link_key(&url, server_url(app))))?;
         Ok(ctx.new_str(&key))
     });
-    method(ctx, obj, "SessionLinks", |ctx, args| {
-        require_builtin_browser(ctx, "Browser.SessionLinks")?;
+    builtin_method(ctx, obj, "SessionLinks", |ctx, args, what| {
         let sid = arg_str(ctx, args, 0)?;
         let visits_val = arg_val(args, 1);
         cx::read(Dep::Browser);
@@ -221,20 +239,16 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
             cx::read(Dep::Session(sid.clone()));
         }
         let visits = parse_visits(ctx, visits_val);
-        let rows: Vec<Data> = with_app("Browser.SessionLinks", |app| {
+        let rows: Vec<Data> = with_app(what, |app| {
             if sid.is_empty() {
                 return Ok(Vec::new());
             }
             let active_server = crate::servers::runtime::active(app);
-            let builtin_server = active_server.is_sidecar();
-            let server_url = match &*app.source {
-                crate::Source::Live { server, .. } => Some(server.base.clone()),
-                crate::Source::Fixture => None,
-            };
+            let builtin_server = crate::servers::runtime::is_local_sidecar(active_server);
             let session_key = format!("{}:{sid}", active_server.as_str());
             let opts = Options {
                 session_id: &sid,
-                server_url: server_url.as_deref(),
+                server_url: server_url(app),
                 builtin_server,
             };
             let messages: &[Message] = rune::Tracked::untracked(&app.transcripts)
@@ -256,10 +270,7 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
                 let prev = cands.remove(&c.key);
                 order.retain(|k| k != &c.key);
                 order.push(c.key.clone());
-                let (pl, pt, pi) = match prev {
-                    Some(p) => (p.label, p.tab_title, p.tab_icon),
-                    None => (None, None, None),
-                };
+                let (pl, pt, pi) = prev.map_or((None, None, None), |p| (p.label, p.tab_title, p.tab_icon));
                 cands.insert(
                     c.key.clone(),
                     Cand {
@@ -282,7 +293,7 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
                     record(&v.url, None, (!v.title.is_empty()).then(|| v.title.clone()), v.icon.clone());
                 }
             }
-            if let Some(tab_ids) = app.workspace_panes.browser.session_tabs.get(&sid) {
+            if let Some(tab_ids) = app.workspace_panes.browser.tabs_for(active_server, &sid) {
                 for &tid in tab_ids {
                     if let Some(tab) = app.workspace_panes.browser.host.tab(tid) {
                         record(
@@ -311,7 +322,7 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
             let (gh, rest): (Vec<Cand>, Vec<Cand>) = newest.into_iter().partition(|c| c.base.kind == LinkKind::GitHub);
             let live = app.live();
             let waker = (*app.waker).clone();
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity((gh.len() + rest.len()).min(DEFAULT_LIMIT));
             for item in gh.into_iter().chain(rest).take(DEFAULT_LIMIT) {
                 let pr_info = if item.base.kind == LinkKind::GitHub {
                     if live {
@@ -342,7 +353,9 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
                     .or(item.tab_icon)
                     .or(origin_icon)
                     .unwrap_or_default();
-                let mut fields = vec![
+                // The seven row fields plus the two a pull request adds.
+                let mut fields = Vec::with_capacity(9);
+                fields.extend([
                     ("url", Data::String(item.base.url)),
                     ("key", Data::String(item.base.key)),
                     ("kind", Data::String(item.base.kind.as_str().into())),
@@ -350,7 +363,7 @@ pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
                     ("detail", Data::String(item.base.detail)),
                     ("icon", Data::String(icon)),
                     ("fallbackIcon", Data::String(item.base.fallback_icon.into())),
-                ];
+                ]);
                 if let Some(pr) = pr_info {
                     fields.push(("prStatus", Data::String(pr.status.as_str().into())));
                     if let Some(pr_title) = pr.title {

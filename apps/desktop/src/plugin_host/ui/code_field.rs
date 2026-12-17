@@ -2,11 +2,11 @@
 //! its own module so `ui/nodes.rs` stays concise and focused.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use opencode_plugin_runtime::ui_nodes::dir;
 use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text};
 use rune_psychoscript::NodeArgs;
+use rustc_hash::FxHashMap;
 
 use crate::App;
 use crate::palette::{kit, pal};
@@ -14,11 +14,26 @@ use crate::plugin_host::{input_changed, key_pressed};
 
 thread_local! {
     /// Small bounded cache mapping logical line count -> formatted gutter string.
-    static GUTTER_CACHE: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::new());
+    static GUTTER_CACHE: RefCell<FxHashMap<usize, String>> = RefCell::new(FxHashMap::default());
+}
+
+/// Approximate UI-thread heap bytes retained in `GUTTER_CACHE`.
+#[cfg(feature = "perf-monitor")]
+pub(crate) fn estimated_bytes() -> usize {
+    GUTTER_CACHE.with(|cell| {
+        cell.try_borrow().map_or(0, |map| {
+            let table = map
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(usize, String)>() + 1);
+            map.values()
+                .fold(table, |acc, s| acc.saturating_add(s.capacity()))
+        })
+    })
 }
 
 fn gutter_numbers(lines: usize) -> (String, usize) {
-    let digits = lines.to_string().len().max(2);
+    // Decimal digit count without formatting `lines` into a throwaway `String`.
+    let digits = (lines.max(1).ilog10() as usize + 1).max(2);
     let cached = GUTTER_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if let Some(s) = map.get(&lines) {

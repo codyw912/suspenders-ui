@@ -5,12 +5,17 @@
 //
 // Pure HTTP client: when an older server returns 404/501, shows an upgrade prompt.
 
-const UPGRADE_SERVER_ERR = "Context breakdown requires a newer OpenCode server. Upgrade your server and retry.";
+const UPGRADE_SERVER_ERR = "error.upgradeServer";
+const ERR_PREVIEW_UNAVAILABLE = "error.previewUnavailable";
+const ERR_VERBATIM_UNAVAILABLE = "error.verbatimUnavailable";
+const ERR_TOOLS_UNAVAILABLE = "error.toolsUnavailable";
+const ERROR_KEYS = new Set([UPGRADE_SERVER_ERR, ERR_PREVIEW_UNAVAILABLE, ERR_VERBATIM_UNAVAILABLE, ERR_TOOLS_UNAVAILABLE]);
 const CATS = ["compaction", "codemode", "files", "shell", "agents", "media", "skills", "agents_global", "agents_local", "mcp", "cm_catalog", "baseline", "reasoning", "chat", "notices"];
 const CAT_SET = new Set(CATS);
 const MAX_TEXT = 120000;
 const MAX_IMG_BYTES = 4 * 1024 * 1024;
-const ENCRYPTED_THINKING = "(Encrypted provider thinking \u2014 no readable text.)";
+const ENCRYPTED_THINKING = "\u0000__ctx:encryptedThinking__";
+const TRUNCATED_MARK = "\n\n\u0000__ctx:truncated__";
 const NON_IMG_MIME_RE = /^(application\/pdf|pdf|audio|video)/i;
 const NON_IMG_EXT_RE = /\.(pdf|mp3|wav|m4a|ogg|flac|mp4|webm|mov)$/i;
 const REF_PREFIX_RE = /^ref:\s*/i;
@@ -19,6 +24,7 @@ const IMG_PREFIX_RE = /^image\//;
 // Bounded caches: active + recent sessions stay warm for instant tab switches without unbounded growth.
 const MAX_CACHED_SESSIONS = 6;
 const MAX_KNOWN_SEQ = 32;
+const BUSY_THROTTLE_MS = 500;
 // 1-entry cache for `usage?includeText=true` keyed by `${sessionID}:${throughSeq}`.
 let usageTextCache = null;
 let activeSid = "";
@@ -26,6 +32,7 @@ let snapRevSeq = 0;
 const knownSeq = Object.create(null);
 const knownSeqOrder = [];
 const dbOrder = [];
+const fetchCtrl = Object.create(null);
 
 function moveToBack(order, key) {
     const idx = order.indexOf(key);
@@ -58,12 +65,17 @@ function touchDbSession(dbStates, sid) {
     for (let i = 0; i < dbOrder.length && dbOrder.length > MAX_CACHED_SESSIONS; ) {
         const old = dbOrder[i];
         const entry = dbStates[old];
-        if (old === sid || (entry && entry.kind === "loading")) {
+        const ctrl = fetchCtrl[old];
+        if (old === sid || (entry && entry.kind === "loading") || (ctrl && ctrl.inFlight)) {
             i += 1;
             continue;
         }
         dbOrder.splice(i, 1);
         delete dbStates[old];
+        if (ctrl) {
+            clearFetchTimer(ctrl);
+            delete fetchCtrl[old];
+        }
         if (usageTextCache && usageTextCache.key.startsWith(`${old}:`)) {
             usageTextCache = null;
         }
@@ -76,7 +88,98 @@ const estSecTok = (s) => (s && s.length > 0 ? Math.max(1, Math.round(s.length / 
 function truncateText(str) {
     const s = String(str || "");
     const truncated = s.length > MAX_TEXT;
-    return { chars: s.length, truncated, text: truncated ? s.slice(0, MAX_TEXT) + "\n\n\u2026 (truncated)" : s };
+    return { chars: s.length, truncated, text: truncated ? s.slice(0, MAX_TEXT) + TRUNCATED_MARK : s };
+}
+
+function formatError(env, err) {
+    if (!err) return "";
+    return ERROR_KEYS.has(err) ? env.I18n.T(err) : String(err);
+}
+
+function formatBody(env, str) {
+    if (!str) return "";
+    if (str === ENCRYPTED_THINKING) return env.I18n.T("rawModal.encryptedThinking");
+    const hasMark = str.includes(TRUNCATED_MARK);
+    return hasMark ? str.split(TRUNCATED_MARK).join(`\n\n${env.I18n.T("rawModal.truncated")}`) : str;
+}
+
+const META_KEYS = Object.freeze({
+    "live server": "rawModal.meta.liveServer",
+    "thinking": "rawModal.meta.thinking",
+    "assistant message": "rawModal.meta.assistantMessage",
+    "inline skill": "rawModal.meta.inlineSkill",
+    "image attachment": "rawModal.meta.imageAttachment",
+    "media attachment": "rawModal.meta.mediaAttachment",
+    "pdf attachment": "rawModal.media.pdf",
+    "audio attachment": "rawModal.media.audio",
+    "video attachment": "rawModal.media.video",
+    "binary attachment": "rawModal.media.binary",
+    "native provider checkpoint": "rawModal.meta.nativeCheckpoint",
+    "stored recent context": "rawModal.meta.recentContext",
+    "compaction checkpoint summary": "rawModal.meta.compactionSummary",
+});
+const LIVE_PREFIX = "live server \u00b7 ";
+const SER_PREFIX = "serialized into <recent-context> (";
+
+const TOOL_DEFS_RE = /^Tool definitions \((\d+)\)$/;
+const TOOL_COUNT_RE = /^(\d+) tools?$/;
+const MODEL_SYS_RE = /^Model system prompt \((.+)\)$/;
+const AGENT_PROMPT_PREFIX = "Agent prompt: ";
+
+function isToolsEntry(it) {
+    return !!it && ((it.ref && it.ref.kind === "tools") || it.id === "tools" || it.wire === "tools.definitions[]");
+}
+
+function formatMeta(env, meta, ref) {
+    if (!meta) return "";
+    if (META_KEYS[meta]) return env.I18n.T(META_KEYS[meta]);
+    if (ref && ref.kind === "tools") {
+        const m = TOOL_COUNT_RE.exec(meta);
+        if (m) return env.I18n.T("rawModal.meta.toolCount", { count: Number(m[1]) });
+    }
+    if (meta.startsWith(LIVE_PREFIX)) {
+        return env.I18n.T("rawModal.meta.liveServerSource", { source: meta.slice(LIVE_PREFIX.length) });
+    }
+    if (meta.startsWith(SER_PREFIX) && meta.endsWith(")")) {
+        return env.I18n.T("rawModal.meta.serializedRecent", { type: meta.slice(SER_PREFIX.length, -1) });
+    }
+    return meta;
+}
+
+// Translates server-emitted structural labels (`packages/core/src/session/context-usage.ts`) only
+// when gated on `system` / `tools` refs so user-authored text is never rewritten.
+function formatStructuralLabel(env, raw, it) {
+    if (isToolsEntry(it)) {
+        const m = TOOL_DEFS_RE.exec(raw);
+        return m ? env.I18n.T("ledger.item.toolDefinitionsCount", { count: Number(m[1]) }) : raw;
+    }
+    const ref = it && it.ref;
+    if (ref && ref.kind === "system") {
+        const src = ref.source || "";
+        if (raw === "Base harness prompt" && (!src || src === "core/system")) {
+            return env.I18n.T("ledger.item.baseHarnessPrompt");
+        }
+        if (raw === "Model identity" && (!src || src === "plugin/identity")) {
+            return env.I18n.T("ledger.item.modelIdentity");
+        }
+        if (!src || src === "core/system-model") {
+            const m = MODEL_SYS_RE.exec(raw);
+            if (m) return env.I18n.T("ledger.item.modelSystemPrompt", { model: m[1] });
+        }
+        if ((!src || src.startsWith("agent/")) && raw.startsWith(AGENT_PROMPT_PREFIX)) {
+            return env.I18n.T("ledger.item.agentPrompt", { agent: raw.slice(AGENT_PROMPT_PREFIX.length) });
+        }
+    }
+    return raw;
+}
+
+function itemLabel(env, it) {
+    if (!it) return "";
+    if (it.labelKey) {
+        return it.labelCount != null ? env.I18n.T(it.labelKey, { count: it.labelCount }) : env.I18n.T(it.labelKey);
+    }
+    const raw = it.label || it.title || "";
+    return raw ? formatStructuralLabel(env, raw, it) : "";
 }
 
 function fmtTok(n) {
@@ -105,10 +208,18 @@ function fmtPct(ratio) {
     return p < 1 ? `${p.toFixed(1)}%` : `${Math.round(p)}%`;
 }
 
-function bucketLabel(b, fb, mediaInfo) {
+function bucketLabel(env, b, fb, mediaInfo) {
     if (!b) return fb || "";
-    if (b.id === "agents_global") return b.count > 1 ? `AGENTS.md (${b.count} global)` : "AGENTS.md (global)";
-    if (b.id === "agents_local") return b.count > 1 ? `AGENTS.md (${b.count} dirs)` : "AGENTS.md (project)";
+    if (b.id === "agents_global") {
+        return b.count > 1
+            ? env.I18n.T("category.agentsGlobalCount", { count: b.count })
+            : env.I18n.T("category.agentsGlobal");
+    }
+    if (b.id === "agents_local") {
+        return b.count > 1
+            ? env.I18n.T("category.agentsLocalCount", { count: b.count })
+            : env.I18n.T("category.agentsLocal");
+    }
     if (b.id === "media") {
         const mimes = mediaInfo && Array.isArray(mediaInfo.mimes) ? mediaInfo.mimes : [];
         let hasNonImg = false;
@@ -121,7 +232,7 @@ function bucketLabel(b, fb, mediaInfo) {
                 if (NON_IMG_EXT_RE.test(String((it && it.label) || ""))) { hasNonImg = true; break; }
             }
         }
-        return hasNonImg ? "Media" : "Images";
+        return env.I18n.T(hasNonImg ? "category.media" : "category.images");
     }
     return fb || b.id;
 }
@@ -151,7 +262,29 @@ function resolveLimit(win, session, models) {
     return catalog && catalog.contextLimit > 0 ? catalog.contextLimit : null;
 }
 
-function finalizeSnapshot(o, win, limit) {
+function computeContentSig(o, limit, compactionTrigger, reconcile, unattributedTok, buckets) {
+    const parts = [
+        `${o.sid}|${o.source}|${o.note || ""}|${o.measured}|${o.estTotal}|${limit || 0}|${compactionTrigger || 0}|${o.compacted ? 1 : 0}|${o.baseEstTok || 0}|${o.lastIn}|${o.lastRead}|${o.lastWrite}|${o.sessIn}|${o.sessRead}|${o.sessWrite}|${o.cacheMissCount}|${o.cacheStepCount}|${unattributedTok}|${reconcile.kind}|${reconcile.overPct || 0}`,
+        `${o.media.count}:${o.media.bytes}:${o.media.sampleDims.join(",")}:${o.media.mimes.join(",")}`,
+    ];
+    for (let i = 0; i < buckets.length; i++) {
+        const b = buckets[i];
+        parts.push(`B:${b.id}:${b.estTok}:${b.displayTok}:${b.count}:${b.inTok ?? ""}:${b.outTok ?? ""}:${b.items.length}`);
+        for (let j = 0; j < b.items.length; j++) {
+            const it = b.items[j];
+            const r = it.ref;
+            const rs = r ? `${r.kind || ""}:${r.messageID || ""}:${r.partID || ""}:${r.toolName || ""}:${r.source || ""}:${r.name || ""}:${r.index ?? ""}:${r.idx ?? ""}` : "";
+            parts.push(`I:${it.id || ""}:${it.label || ""}:${it.tokens}:${it.chars}:${it.inTok ?? ""}:${it.outTok ?? ""}:${rs}`);
+        }
+    }
+    for (let i = 0; i < o.steps.length; i++) {
+        const st = o.steps[i];
+        parts.push(`S:${st.index}:${st.prompt}:${st.delta}:${st.cacheRead}:${st.primaryCat}:${st.label}`);
+    }
+    return parts.join(";");
+}
+
+function finalizeSnapshot(o, win, limit, prevSnap) {
     const srvTrig = win ? num(win.compactionTrigger, 0) : 0;
     const srvRes = win ? num(win.reserve, 0) : 0;
     const compactionTrigger = srvTrig > 0 ? srvTrig : limit ? Math.max(1, limit - (srvRes > 0 ? srvRes : Math.max(16000, Math.round(limit * 0.15)))) : null;
@@ -168,6 +301,11 @@ function finalizeSnapshot(o, win, limit) {
     }
     buckets.sort((a, b) => b.estTok - a.estTok);
 
+    // Structural deduplication: reuse the previous snapshot (preserving `rev` and object identity)
+    // when `/context/usage` returned identical content, so all ~80 `view.Memo`s hit in O(1).
+    const contentSig = computeContentSig(o, limit, compactionTrigger, reconcile, unattributedTok, buckets);
+    if (prevSnap && prevSnap.contentSig === contentSig) return prevSnap;
+
     const lastDenom = o.lastIn + o.lastRead + o.lastWrite;
     const cachePct = lastDenom > 0 ? Math.round((o.lastRead / lastDenom) * 100) : (measured > 0 ? Math.round((o.lastRead / measured) * 100) : 0);
     const sessDenom = o.sessIn + o.sessRead + o.sessWrite;
@@ -181,16 +319,18 @@ function finalizeSnapshot(o, win, limit) {
         cacheMissCount: o.cacheMissCount, cacheStepCount: o.cacheStepCount,
         limit, compactionTrigger,
         usagePct: limit && measured > 0 ? Math.round((measured / limit) * 100) : null,
+        estPct: limit && limit > 0 && measured <= 0 && estTotal > 0 ? Math.round((estTotal / limit) * 100) : null,
         overflow: limit != null && measured > limit,
         compacted: !!o.compacted, baseEstTok: o.baseEstTok || 0,
         estTotal, reconcile, buckets, unattributedTok, media: o.media, steps: o.steps,
+        contentSig,
         rev: (snapRevSeq += 1),
         sig: `${o.sid}:${o.source}:${measured}:${estTotal}:${o.steps.length}:${o.media.count}:${limit || 0}`,
     };
 }
 
 // Direct single-pass mapping from slim `anomalyco/opencode#68429` `/context/usage` JSON.
-function snapshotFromServer(sid, srv, limit) {
+function snapshotFromServer(sid, srv, limit, prevSnap) {
     const byId = Object.create(null);
     const rawBuckets = [];
     const getOrCreate = (id) => {
@@ -241,7 +381,7 @@ function snapshotFromServer(sid, srv, limit) {
         const t = getOrCreate("baseline");
         t.estTok += num(s0.tokens, 0);
         t.count += 1;
-        t.items.unshift({ id: "srv-sys-base", cat: "baseline", label: s0.label || "Base & model system prompt", tokens: num(s0.tokens, 0), chars: num(s0.chars, 0), ref: { kind: "system", source: s0.source || "core/system", index: 0, name: s0.label || "" } });
+        t.items.unshift({ id: "srv-sys-base", cat: "baseline", label: s0.label || "Base & model system prompt", labelKey: s0.label ? undefined : "ledger.item.baseSystemPrompt", tokens: num(s0.tokens, 0), chars: num(s0.chars, 0), ref: { kind: "system", source: s0.source || "core/system", index: 0, name: s0.label || "" } });
     }
     let toolTokens = 0, toolChars = 0;
     for (const tl of toolArr) { toolTokens += num(tl && tl.tokens, 0); toolChars += num(tl && tl.chars, 0); }
@@ -249,7 +389,16 @@ function snapshotFromServer(sid, srv, limit) {
         const t = getOrCreate("cm_catalog");
         t.estTok += toolTokens;
         t.count += 1;
-        t.items.push({ id: "srv-tool-schemas", cat: "cm_catalog", label: `Native tool schemas (${toolArr.length || "core"})`, tokens: toolTokens, chars: toolChars, ref: { kind: "tools" } });
+        t.items.push({
+            id: "srv-tool-schemas",
+            cat: "cm_catalog",
+            label: `Native tool schemas (${toolArr.length || "core"})`,
+            labelKey: toolArr.length > 0 ? "ledger.item.nativeToolSchemasCount" : "ledger.item.nativeToolSchemasCore",
+            labelCount: toolArr.length > 0 ? toolArr.length : undefined,
+            tokens: toolTokens,
+            chars: toolChars,
+            ref: { kind: "tools" },
+        });
     }
 
     let bucketSum = 0;
@@ -293,8 +442,8 @@ function snapshotFromServer(sid, srv, limit) {
         lastIn, lastRead, lastWrite,
         sessIn: num(cs.input, lastIn), sessRead: num(cs.cacheRead, lastRead), sessWrite: num(cs.cacheWrite, lastWrite),
         cacheMissCount: num(c.misses, 0), cacheStepCount: steps.length,
-        compacted: !!srv.compacted,
-    }, w, limit);
+        compacted: !!srv.compacted, baseEstTok: estTotal,
+    }, w, limit, prevSnap);
 }
 
 function emptySnapshot(sid, source, note, lastIn, lastRead, lastWrite, limit) {
@@ -334,23 +483,114 @@ async function getUsageWithText(env, sid, seqHint) {
     return srv;
 }
 
-function startUsageFetch(env, dbStates, sid, key, prev) {
+function usageSigOf(session) {
+    const u = session && session.usage;
+    if (!u) return "";
+    return `${num(u.input, 0)}:${num(u.output, 0)}:${num(u.reasoning, 0)}:${num(u.cacheRead, 0)}:${num(u.cacheWrite, 0)}`;
+}
+
+function clearFetchTimer(ctrl) {
+    if (ctrl && ctrl.timer != null) {
+        clearTimeout(ctrl.timer);
+        ctrl.timer = null;
+    }
+}
+
+function getFetchCtrl(sid) {
+    let ctrl = fetchCtrl[sid];
+    if (!ctrl) {
+        ctrl = { inFlight: false, lastStartMs: 0, lastUsageSig: "", timer: null, pending: null };
+        fetchCtrl[sid] = ctrl;
+    }
+    return ctrl;
+}
+
+function armTrailingFetch(sid, ctrl, delayMs) {
+    if (ctrl.timer != null) return;
+    ctrl.timer = setTimeout(() => {
+        const c = fetchCtrl[sid];
+        if (c) c.timer = null;
+        flushUsageFetch(sid);
+    }, Math.max(1, delayMs));
+}
+
+function flushUsageFetch(sid) {
+    const ctrl = fetchCtrl[sid];
+    if (!ctrl || ctrl.inFlight || !ctrl.pending) return;
+    clearFetchTimer(ctrl);
+    const job = ctrl.pending;
+    ctrl.pending = null;
+    ctrl.inFlight = true;
+    ctrl.lastStartMs = Date.now();
+    ctrl.lastUsageSig = job.usageSig;
+
+    const { env, dbStates, key, fallbackLimit } = job;
+    const existing = dbStates[sid];
+    const hadError = !!(existing && existing.kind === "error");
+    const prev = existing
+        ? (existing.kind === "ready" ? { srv: existing.srv, _snap: existing._snap, _snapKey: existing._snapKey } : existing.prev)
+        : job.prev;
     dbStates[sid] = { kind: "loading", key, prev };
+
     task.spawn(async () => {
-        const commit = (next) => { const cur = dbStates[sid]; if (cur && cur.key === key) { dbStates[sid] = next; env.refresh(); } };
+        const commit = (next, skipRefresh) => {
+            const cur = dbStates[sid];
+            if (cur && cur.key === key) {
+                dbStates[sid] = next;
+                if (!skipRefresh) env.refresh();
+            }
+        };
         try {
             const srv = await tryServerGet(env, `/api/experimental/session/${sid}/context/usage`, 8);
             if (srv && Array.isArray(srv.buckets)) {
                 const cur = dbStates[sid];
-                if (!cur || cur.key !== key) return;
-                if (srv.throughSeq != null) recordSeq(sid, srv.throughSeq);
-                return commit({ kind: "ready", key, srv });
+                if (cur && cur.key === key) {
+                    if (srv.throughSeq != null) recordSeq(sid, srv.throughSeq);
+                    const limit = srv.window && num(srv.window.limit, 0) > 0 ? num(srv.window.limit, 0) : fallbackLimit;
+                    const prevSnap = prev && prev._snap ? prev._snap : null;
+                    const snap = snapshotFromServer(sid, srv, limit, prevSnap);
+                    const sKey = `${sid}:${limit || 0}`;
+                    const unchanged = !!(prevSnap && snap === prevSnap);
+                    commit({ kind: "ready", key, srv, _snap: snap, _snapKey: sKey }, unchanged && !hadError);
+                }
+            } else {
+                commit({ kind: "error", key, reason: UPGRADE_SERVER_ERR, prev }, false);
             }
-            commit({ kind: "error", key, reason: UPGRADE_SERVER_ERR, prev });
         } catch (e) {
-            commit({ kind: "error", key, reason: String(e), prev });
+            commit({ kind: "error", key, reason: String(e), prev }, false);
+        } finally {
+            const c = fetchCtrl[sid];
+            if (c) {
+                c.inFlight = false;
+                if (c.pending) {
+                    const p = c.pending;
+                    const immediate = !p.busy || p.usageSig !== c.lastUsageSig;
+                    const elapsed = Date.now() - c.lastStartMs;
+                    if (immediate || elapsed >= BUSY_THROTTLE_MS) {
+                        flushUsageFetch(sid);
+                    } else {
+                        armTrailingFetch(sid, c, BUSY_THROTTLE_MS - elapsed);
+                    }
+                }
+            }
         }
     });
+}
+
+// Coalesce `/context/usage` to at most 1 in-flight request per session, throttling trailing
+// refreshes to 500 ms while `session.busy` holds and flushing immediately when `busy` clears
+// or `session.usage` token totals change.
+function startUsageFetch(env, dbStates, sid, key, prev, fallbackLimit, busy, usageSig) {
+    const ctrl = getFetchCtrl(sid);
+    ctrl.pending = { env, dbStates, key, prev, fallbackLimit, busy, usageSig };
+    if (ctrl.inFlight) return;
+    const immediate = !prev || !busy || usageSig !== ctrl.lastUsageSig;
+    const elapsed = Date.now() - ctrl.lastStartMs;
+    if (immediate || elapsed >= BUSY_THROTTLE_MS) {
+        flushUsageFetch(sid);
+    } else {
+        armTrailingFetch(sid, ctrl, BUSY_THROTTLE_MS - elapsed);
+    }
 }
 
 let lastEmptyKey = "";
@@ -372,12 +612,22 @@ function cachedEmptySnapshot(sid, source, note, session, models) {
 function load(env, dbStates, sid, session) {
     touchDbSession(dbStates, sid);
     const key = `${sid}:${session ? session.messagesVersion : 0}`;
+    const busy = !!(session && session.busy);
+    const usageSig = usageSigOf(session);
     const cur = dbStates[sid];
     if (sid && (!cur || cur.key !== key)) {
         const prev = cur
             ? (cur.kind === "ready" ? { srv: cur.srv, _snap: cur._snap, _snapKey: cur._snapKey } : cur.prev)
             : null;
-        startUsageFetch(env, dbStates, sid, key, prev);
+        const fallbackLimit = prev && prev._snap && prev._snap.limit ? prev._snap.limit : resolveLimit(null, session, env.Models);
+        startUsageFetch(env, dbStates, sid, key, prev, fallbackLimit, busy, usageSig);
+    } else if (sid) {
+        const ctrl = fetchCtrl[sid];
+        if (ctrl && ctrl.pending && !ctrl.inFlight && (!busy || usageSig !== ctrl.lastUsageSig)) {
+            ctrl.pending.busy = busy;
+            ctrl.pending.usageSig = usageSig;
+            flushUsageFetch(sid);
+        }
     }
     const st = dbStates[sid];
     const entry = st && st.kind === "ready" ? st : st && st.prev;
@@ -385,7 +635,7 @@ function load(env, dbStates, sid, session) {
         const limit = resolveLimit(entry.srv.window, session, env.Models);
         const sKey = `${sid}:${limit || 0}`;
         if (entry._snap && entry._snapKey === sKey) return entry._snap;
-        const snap = snapshotFromServer(sid, entry.srv, limit);
+        const snap = snapshotFromServer(sid, entry.srv, limit, entry._snap);
         entry._snap = snap;
         entry._snapKey = sKey;
         return snap;
@@ -393,6 +643,27 @@ function load(env, dbStates, sid, session) {
     if (sid && st && st.kind === "loading") return cachedEmptySnapshot(sid, "loading", null, session, env.Models);
     if (sid && st && st.kind === "error") return cachedEmptySnapshot(sid, "error", st.reason || UPGRADE_SERVER_ERR, session, env.Models);
     return cachedEmptySnapshot(sid, "empty", null, session, env.Models);
+}
+
+function refreshError(dbStates, sid) {
+    const st = sid ? dbStates[sid] : null;
+    return st && st.kind === "error" ? (st.reason || UPGRADE_SERVER_ERR) : null;
+}
+
+function retry(dbStates, sid) {
+    if (!sid) return;
+    const cur = dbStates[sid];
+    if (cur && cur.kind === "error" && cur.prev) {
+        dbStates[sid] = { kind: "ready", key: "", ...cur.prev };
+    } else {
+        delete dbStates[sid];
+    }
+    const ctrl = fetchCtrl[sid];
+    if (ctrl) {
+        clearFetchTimer(ctrl);
+        ctrl.pending = null;
+        ctrl.lastStartMs = 0;
+    }
 }
 
 async function fetchRawIndex(env, sid) {
@@ -406,11 +677,14 @@ async function fetchRawIndex(env, sid) {
             totalChars += chars;
             totalEstTok += estTok;
             if (slot === "messages") { msgParts += 1; if (p.ref && p.ref.messageID) msgIds.add(p.ref.messageID); }
+            const ref = p.ref && typeof p.ref === "object" ? p.ref : null;
+            const rawTitle = String(p.title || "");
+            const keepFull = ref && (ref.kind === "system" || ref.kind === "tools");
             return {
                 idx: typeof p.index === "number" ? p.index : i, slot, wire: p.wire || "", role: p.role || "user",
-                cat: p.category || "baseline", title: String(p.title || "").slice(0, 56),
+                cat: p.category || "baseline", title: keepFull ? rawTitle : rawTitle.slice(0, 56),
                 chars, estTok, offsetTok: num(p.offsetTokens, 0),
-                ref: p.ref && typeof p.ref === "object" ? p.ref : null,
+                ref,
                 meta: p.meta || "", inlineText: typeof p.text === "string" ? p.text : undefined,
             };
         });
@@ -436,10 +710,10 @@ function createMediaCollector() {
         const uri = typeof entry.uri === "string" ? entry.uri : "";
         const raw = entry.data || (entry.media && entry.media.data) || (uri.startsWith("data:") ? uri : "");
         const s = typeof raw === "string" ? raw : "";
-        if (!s && uri.startsWith("media:")) { unresolved = true; if (mime.startsWith("image/")) return; }
+        if (!s && uri.startsWith("media:") && mime.startsWith("image/")) return;
         const b64Len = s.startsWith("data:") ? Math.max(0, s.length - s.indexOf(",") - 1) : s.length;
         const bytes = b64Len > 0 ? Math.round(b64Len * 0.75) : 0;
-        const name = String(entry.name || fallbackName || (mime.startsWith("image/") ? "image" : modOf(mime)));
+        const name = String(entry.name || fallbackName || "");
         if (mime.startsWith("image/")) {
             if (images.length >= 4 || bytes <= 0) return;
             const base = { name, mime, bytes, width: entry.width || 0, height: entry.height || 0 };
@@ -461,7 +735,7 @@ function formatToolPart(p, media) {
     const inpT = truncateText(inpRaw), outT = truncateText(outRaw);
     const sections = [
         { kind: "input", label: "Input", text: inpT.text, tokens: estSecTok(inpRaw) },
-        { kind: "output", label: "Output", text: outT.text || "(empty)", tokens: estSecTok(outRaw) },
+        { kind: "output", label: "Output", text: outT.text || "", tokens: estSecTok(outRaw) },
     ];
     let chars = inpT.chars + outT.chars, truncated = inpT.truncated || outT.truncated;
     if (errRaw) {
@@ -514,7 +788,7 @@ function formatCompaction(m, tag) {
 
 async function fetchItemText(env, sid, item, throughSeq) {
     if (item && typeof item.inlineText === "string") return { ok: true, meta: item.meta || "live server", ...truncateText(item.inlineText) };
-    if (!item || !item.ref) return { ok: false, error: "Preview unavailable for this item." };
+    if (!item || !item.ref) return { ok: false, error: ERR_PREVIEW_UNAVAILABLE };
     const ref = item.ref;
 
     // 1. Prompt-backed refs (`system`, `instruction`, `tools`).
@@ -528,7 +802,7 @@ async function fetchItemText(env, sid, item, throughSeq) {
     if (ref.kind === "instruction" && !ref.messageID) {
         const srv = await getUsageWithText(env, sid, throughSeq);
         const hit = findPromptEntry(srv && srv.prompt && Array.isArray(srv.prompt.system) ? srv.prompt.system : [], ref, item);
-        return hit && hit.text ? { ok: true, meta: `live server \u00b7 ${hit.source || "system"}`, ...truncateText(hit.text) } : { ok: false, error: "Verbatim text not returned by server for this item." };
+        return hit && hit.text ? { ok: true, meta: `live server \u00b7 ${hit.source || "system"}`, ...truncateText(hit.text) } : { ok: false, error: ERR_VERBATIM_UNAVAILABLE };
     }
     if (ref.kind === "tools") {
         const srv = await getUsageWithText(env, sid, throughSeq);
@@ -538,7 +812,7 @@ async function fetchItemText(env, sid, item, throughSeq) {
             const joined = (pick.length ? pick : tools).map((t) => `=== ${t.label || "tool"}${t.tokens ? ` (~${t.tokens} tok)` : ""} ===\n${t.text || JSON.stringify(t, null, 2)}`).join("\n\n");
             return { ok: true, meta: "live server \u00b7 tools.definitions[]", ...truncateText(joined) };
         }
-        return { ok: false, error: "Tool definitions are only available while the session workspace is mounted." };
+        return { ok: false, error: ERR_TOOLS_UNAVAILABLE };
     }
 
     // 2. Message-backed refs (`part`, `message`, `compaction`, `instruction` w/ messageID).
@@ -584,4 +858,4 @@ async function fetchItemText(env, sid, item, throughSeq) {
     return { ok: false, error: UPGRADE_SERVER_ERR };
 }
 
-module.exports = { load, fetchItemText, fetchRawIndex, fmtTok, fmtBytes, fmtPct, bucketLabel };
+module.exports = { load, refreshError, retry, fetchItemText, fetchRawIndex, fmtTok, fmtBytes, fmtPct, bucketLabel, formatError, formatBody, formatMeta, itemLabel };

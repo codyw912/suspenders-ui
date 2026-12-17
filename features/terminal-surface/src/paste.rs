@@ -66,21 +66,30 @@ pub fn without_last_break(text: &str) -> &str {
 
 /// The paste's lines as the question shows them: control characters as their pictures (`␛`, `␃`).
 fn shown(text: &str) -> (Vec<String>, usize) {
-    let lines: Vec<&str> = without_last_break(text).split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let picture = |c: char| match c {
         '\t' => ' ',
         c if (c as u32) < 0x20 => char::from_u32(0x2400 + c as u32).unwrap_or('?'),
         '\u{7f}' => '\u{2421}',
         c => c,
     };
-    let shown = lines.iter().take(SHOWN_LINES).map(|l| {
-        let mut s: String = l.chars().map(picture).take(SHOWN_CHARS).collect();
-        if l.chars().count() > SHOWN_CHARS {
-            s.push('…');
+    let mut shown = Vec::with_capacity(SHOWN_LINES);
+    let mut count = 0usize;
+    for line in without_last_break(text).split('\n') {
+        count += 1;
+        if shown.len() < SHOWN_LINES {
+            let l = line.strip_suffix('\r').unwrap_or(line);
+            let mut chars = l.chars();
+            let mut s = String::with_capacity(l.len().min(SHOWN_CHARS));
+            for c in chars.by_ref().take(SHOWN_CHARS) {
+                s.push(picture(c));
+            }
+            if chars.next().is_some() {
+                s.push('…');
+            }
+            shown.push(s);
         }
-        s
-    });
-    (shown.collect(), lines.len())
+    }
+    (shown, count)
 }
 
 /// Pastes `text` into terminal `tab`, or asks first ([`judge`]).
@@ -106,13 +115,43 @@ pub fn paste_into_terminal(host: &mut dyn TerminalSurfaceHost, ws: &str, tab: &s
     }
 }
 
+fn matches_routed_server(host: &dyn TerminalSurfaceHost, ws: &str) -> bool {
+    host.is_story_stage()
+        || (host.is_checked_out_server_routed()
+            && ws.split_once('\0').is_some_and(|(srv, _)| srv == ops::server_id_str(host)))
+}
+
+/// Cancels a pending paste confirmation modal whose server is no longer routed, removing its
+/// kernel overlay blocker without reclaiming focus or bumping state when absent.
+pub(crate) fn dismiss_stale(host: &mut dyn TerminalSurfaceHost, tx: &mut Tx) -> bool {
+    let h: &dyn TerminalSurfaceHost = &*host;
+    let stale = h
+        .terminal_untracked()
+        .pending_paste
+        .as_ref()
+        .is_some_and(|p| !matches_routed_server(h, &p.ws));
+    if stale {
+        answer_paste(host, false, tx);
+    }
+    stale
+}
+
 /// The answer to the paste question: send it (without its last line break) or drop it.
 pub fn answer_paste(host: &mut dyn TerminalSurfaceHost, send: bool, tx: &mut Tx) {
     let Some(p) = host.terminal_mut().pending_paste.take() else { return };
     tx.animated();
     host.on_overlay_closed(PASTE_OVERLAY_ID);
+    if !matches_routed_server(host, &p.ws) {
+        return;
+    }
     if send && let Some(t) = ops::terminal_tab_mut(host, &p.ws, &p.tab) {
-        t.session.paste(without_last_break(&p.text).to_owned());
+        let body = without_last_break(&p.text);
+        t.session.paste(body.to_owned());
+        if let Some(st) = t.backend.fixture_stream() {
+            st.feed(body.as_bytes());
+        }
+        let now = host.clock();
+        host.terminal_mut().reset_blink(now);
     }
     drop(host.terminal_mut().focus_claim.step(FocusClaimEvent::Request));
 }
@@ -121,6 +160,9 @@ pub fn answer_paste(host: &mut dyn TerminalSurfaceHost, send: bool, tx: &mut Tx)
 /// `Fit::Content`, `12 pt` confirmation surface with smooth scrim/scale transition).
 pub fn dialog<H: TerminalSurfaceHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
     let Some(pending) = &s.terminal().pending_paste else { return Vec::new() };
+    if !matches_routed_server(s, &pending.ws) {
+        return Vec::new();
+    }
     let win = dialog_window(cx, s.zoom());
     dialog_for::<H>(pending, p, win)
 }

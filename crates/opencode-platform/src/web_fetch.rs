@@ -5,10 +5,13 @@
 //! private addresses, and DNS rebinding), and only a successful reply counts.
 //!
 //! As the browser's cache does for Desktop, a picture read once is kept for the process (up to
-//! 256 of them and 32 MB), so the timeline's sources chip and the Sources panel, each with its own
-//! image store, read a favicon off the network once; a second reader of a URL still being read
-//! waits for that read rather than starting its own. One agent serves every read, so its TLS
-//! setup and connections are shared.
+//! 256 of them and 32 MB on native; trimmed to a warm 64-entry / 4 MiB ceiling on idle rest and
+//! periodic maintenance while evicting oversized `> 512 KiB` payloads so small favicons stay
+//! cached without retaining large transient images, and cleared on `wasm32` rest), so the
+//! timeline's sources chip and the Sources panel, each with its own image store, read a favicon
+//! off the network once; a second reader of a URL still being read waits for that read rather
+//! than starting its own. One agent serves every read, so its TLS setup and connections are
+//! shared.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -17,8 +20,20 @@ use std::time::Duration;
 #[cfg(target_arch = "wasm32")]
 use ureq_web as ureq;
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_ENTRIES: usize = 256;
+#[cfg(target_arch = "wasm32")]
+const MAX_ENTRIES: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: usize = 32 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+const REST_MAX_ENTRIES: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const REST_MAX_BYTES: usize = 4 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+const REST_MAX_ITEM_BYTES: usize = 512 << 10;
+#[cfg(target_arch = "wasm32")]
+const MAX_BYTES: usize = 4 << 20;
 const MAX_REDIRECTS: usize = 5;
 
 #[derive(Default)]
@@ -33,12 +48,161 @@ struct Cache {
 
 static CACHE: OnceLock<(Mutex<Cache>, Condvar)> = OnceLock::new();
 
+/// Clears `url` from `Cache::reading` and wakes waiting threads if `fetch` or allocation unwinds.
+struct ReadingGuard<'a> {
+    lock: &'a Mutex<Cache>,
+    landed: &'a Condvar,
+    url: Option<&'a str>,
+}
+
+impl ReadingGuard<'_> {
+    fn disarm(&mut self) {
+        self.url = None;
+    }
+}
+
+impl Drop for ReadingGuard<'_> {
+    fn drop(&mut self) {
+        let Some(url) = self.url.take() else { return };
+        let mut cache = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.reading.retain(|u| u != url);
+        drop(cache);
+        self.landed.notify_all();
+    }
+}
+
+/// Drops cached fetched payloads and releases excess map/deque capacity on rest without
+/// disturbing in-flight reads (`Cache::reading`).
+pub fn clear() {
+    let Some((lock, _)) = CACHE.get() else { return };
+    let mut cache = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let shrink_reading = cache.reading.is_empty() && cache.reading.capacity() > 0;
+    if cache.done.is_empty()
+        && cache.done.capacity() == 0
+        && cache.order.capacity() == 0
+        && !shrink_reading
+    {
+        return;
+    }
+    let dropped_done = std::mem::take(&mut cache.done);
+    let dropped_order = std::mem::take(&mut cache.order);
+    if shrink_reading {
+        cache.reading.shrink_to_fit();
+    }
+    cache.bytes = 0;
+    drop(cache);
+    drop(dropped_done);
+    drop(dropped_order);
+}
+
+/// Trims cached web-fetch payloads and releases slack backing capacity on idle rest or periodic
+/// maintenance without disturbing in-flight reads (`Cache::reading`).
+///
+/// On native targets, keeps up to `REST_MAX_ENTRIES` (`64`) / `REST_MAX_BYTES` (`4 MiB`) of
+/// small payloads (`<= 512 KiB`, such as favicons) warm while evicting oversized images and
+/// shrinking excess map/deque capacity; on `wasm32`, clears all completed entries.
+pub fn trim_expired_or_rest() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        clear();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some((lock, _)) = CACHE.get() else { return };
+        let mut cache = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dropped: Vec<Arc<[u8]>> = Vec::new();
+        {
+            let Cache { done, order, bytes, reading } = &mut *cache;
+            if !done.is_empty() {
+                let mut removed_any = false;
+                order.retain(|url| {
+                    let drop_large = done
+                        .get(url)
+                        .is_some_and(|b| b.len() > REST_MAX_ITEM_BYTES);
+                    if drop_large {
+                        if let Some(prev) = done.remove(url) {
+                            *bytes = bytes.saturating_sub(prev.len());
+                            dropped.push(prev);
+                            removed_any = true;
+                        }
+                        return false;
+                    }
+                    true
+                });
+                while done.len() > REST_MAX_ENTRIES || *bytes > REST_MAX_BYTES {
+                    let Some(old) = order.pop_front() else { break };
+                    if let Some(prev) = done.remove(&old) {
+                        *bytes = bytes.saturating_sub(prev.len());
+                        dropped.push(prev);
+                        removed_any = true;
+                    }
+                }
+                if removed_any || done.capacity() > done.len().saturating_mul(2).saturating_add(8) {
+                    done.shrink_to_fit();
+                }
+                if removed_any || order.capacity() > order.len().saturating_mul(2).saturating_add(8) {
+                    order.shrink_to_fit();
+                }
+            } else {
+                if done.capacity() > 0 {
+                    done.shrink_to_fit();
+                }
+                if order.capacity() > 0 {
+                    order.shrink_to_fit();
+                }
+            }
+            if reading.is_empty() && reading.capacity() > 0 {
+                reading.shrink_to_fit();
+            }
+        }
+        drop(cache);
+        drop(dropped);
+    }
+}
+
+/// Non-blocking approximate heap bytes retained by the process-wide web-fetch cache.
+pub fn estimated_bytes() -> usize {
+    let Some((lock, _)) = CACHE.get() else { return 0 };
+    let Ok(cache) = lock.try_lock() else { return 0 };
+    let done_table = hashbrown_table_bytes::<String, Arc<[u8]>>(cache.done.capacity());
+    let done_keys = cache.done.keys().fold(0usize, |acc, k| acc.saturating_add(k.capacity()));
+    let order_bytes = cache
+        .order
+        .iter()
+        .fold(cache.order.capacity().saturating_mul(size_of::<String>()), |acc, k| {
+            acc.saturating_add(k.capacity())
+        });
+    let reading_bytes = cache
+        .reading
+        .iter()
+        .fold(cache.reading.capacity().saturating_mul(size_of::<String>()), |acc, k| {
+            acc.saturating_add(k.capacity())
+        });
+    done_table
+        .saturating_add(done_keys)
+        .saturating_add(cache.bytes)
+        .saturating_add(order_bytes)
+        .saturating_add(reading_bytes)
+}
+
+#[inline]
+fn hashbrown_table_bytes<K, V>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let raw = cap.saturating_mul(8).saturating_add(6).saturating_div(7).max(4);
+    let buckets = raw.checked_next_power_of_two().unwrap_or(raw);
+    buckets
+        .saturating_mul(size_of::<(K, V)>().saturating_add(1))
+        .saturating_add(16)
+}
+
 pub fn get(url: &str) -> Result<Vec<u8>, String> {
     if !browser_policy::is_public_http_url(url) {
         return Err(format!("GET {url}: refused non-public destination"));
     }
     let (lock, landed) = CACHE.get_or_init(Default::default);
-    let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
         if let Some(bytes) = cache.done.get(url) {
             return Ok(bytes.to_vec());
@@ -46,31 +210,44 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
         if !cache.reading.iter().any(|u| u == url) {
             break;
         }
-        cache = landed.wait(cache).unwrap_or_else(|e| e.into_inner());
+        cache = landed.wait(cache).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
-    cache.reading.push(url.to_owned());
+    let reading_url = url.to_owned();
+    cache.reading.reserve(1);
+    cache.reading.push(reading_url);
     drop(cache);
+    let mut guard = ReadingGuard { lock, landed, url: Some(url) };
     let read = fetch(url);
-    let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
-    cache.reading.retain(|u| u != url);
-    if let Ok(bytes) = &read {
-        keep(&mut cache, url, bytes);
+    let prepared = match &read {
+        Ok(bytes) if bytes.len() <= MAX_BYTES => {
+            Some((url.to_owned(), url.to_owned(), Arc::<[u8]>::from(bytes.as_slice())))
+        }
+        _ => None,
+    };
+    let mut cache = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((key_done, key_order, val)) = prepared {
+        keep(&mut cache, key_done, key_order, val);
     }
+    cache.reading.retain(|u| u != url);
+    guard.disarm();
+    drop(cache);
     landed.notify_all();
     read
 }
 
-fn keep(cache: &mut Cache, url: &str, bytes: &[u8]) {
-    if bytes.len() > MAX_BYTES {
-        return;
-    }
-    while cache.done.len() >= MAX_ENTRIES || cache.bytes + bytes.len() > MAX_BYTES {
+fn keep(cache: &mut Cache, key_done: String, key_order: String, val: Arc<[u8]>) {
+    cache.done.reserve(1);
+    cache.order.reserve(1);
+    while cache.done.len() >= MAX_ENTRIES || cache.bytes + val.len() > MAX_BYTES {
         let Some(old) = cache.order.pop_front() else { break };
         cache.bytes -= cache.done.remove(&old).map_or(0, |b| b.len());
     }
-    cache.bytes += bytes.len();
-    cache.done.insert(url.to_owned(), bytes.into());
-    cache.order.push_back(url.to_owned());
+    cache.bytes += val.len();
+    if let Some(prev) = cache.done.insert(key_done, val) {
+        cache.bytes -= prev.len();
+    } else {
+        cache.order.push_back(key_order);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -118,17 +295,17 @@ fn resolve_redirect(current: &str, location: &str) -> Option<String> {
     let origin = browser_policy::destination_origin(current)?;
     let (scheme, _) = origin.split_once("://")?;
     if loc.starts_with("//") {
-        return Some(format!("{scheme}:{loc}"));
+        return Some([scheme, ":", loc].concat());
     }
     if loc.starts_with('/') {
-        return Some(format!("{origin}{loc}"));
+        return Some([origin.as_str(), loc].concat());
     }
     let without_qf = current.split(['?', '#']).next().unwrap_or(current);
     let base_dir = match without_qf.rfind('/') {
         Some(idx) if idx >= origin.len() => &without_qf[..=idx],
-        _ => return Some(format!("{origin}/{loc}")),
+        _ => return Some([origin.as_str(), "/", loc].concat()),
     };
-    Some(format!("{base_dir}{loc}"))
+    Some([base_dir, loc].concat())
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
@@ -137,9 +314,16 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
         let config = net_trust::with_external_buffers(net_trust::agent_config())
             .timeout_global(Some(Duration::from_secs(15)))
             .http_status_as_error(false)
-            .max_redirects(0)
-            .proxy(None)
-            .build();
+            .proxy(None);
+        // Native inspects every redirect hop (`Location` + `PublicOnlyResolver`) to block SSRF.
+        // On `wasm32`, `RequestRedirect::Manual` returns `opaqueredirect` with no `Location`
+        // header, breaking redirected external images/favicons; the browser's CORS and
+        // mixed-content sandboxing already governs cross-origin redirects.
+        #[cfg(not(target_arch = "wasm32"))]
+        let config = config.max_redirects(0);
+        #[cfg(target_arch = "wasm32")]
+        let config = config.omit_credentials();
+        let config = config.build();
         #[cfg(not(target_arch = "wasm32"))]
         {
             let connector = net_trust::connector_for(&config);

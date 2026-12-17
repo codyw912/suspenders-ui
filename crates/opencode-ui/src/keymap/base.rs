@@ -92,8 +92,9 @@ impl Bind {
     /// The chords bound here: the user's, when the host set some ([`set_override`]), else the
     /// default.
     pub fn keybind(self) -> KeybindRef {
-        match OVERRIDES.read().unwrap_or_else(|e| e.into_inner())[self as usize].as_ref() {
-            Some(keybind) => KeybindRef::Override(Arc::clone(keybind)),
+        let over = OVERRIDES.read().unwrap_or_else(|e| e.into_inner())[self as usize].clone();
+        match over {
+            Some(keybind) => KeybindRef::Override(keybind),
             None => KeybindRef::Static(&TABLE[self as usize]),
         }
     }
@@ -151,7 +152,8 @@ static TABLE: LazyLock<[Keybind; 17]> = LazyLock::new(|| {
         Keybind::new("mod+[").on(Windows, "alt+left").on(Linux, "alt+left"),
         // ⌃↩ also moves on, on macOS.
         Keybind::new("mod+enter, ctrl+enter, mod+shift+enter, ctrl+shift+enter"),
-        Keybind::new("escape, ctrl+g"),
+        // Emacs-style ⌃G on macOS only: off macOS Ctrl+G is Find next (`mod+g`).
+        Keybind::new("escape, ctrl+g").on(Windows, "escape").on(Linux, "escape"),
         // Emacs-style rows on macOS only: off macOS Ctrl+N and Ctrl+P are the app's New session
         // and Open file, which Desktop's window-wide keymap takes before a popover sees them.
         Keybind::new("ctrl+n, ctrl+shift+n").on(Windows, "none").on(Linux, "none"),

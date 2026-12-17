@@ -114,13 +114,14 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
         && !tab.prompts.agent_driven
         && matches!(tab.context, browser_pane::ContextKind::Default);
     let captured_opener = app.browser_context_for_opener(tab_id);
-    let captured_sid = app.browser_tab_session(tab_id).map(str::to_owned);
+    let captured_owner = app.browser_tab_owner(tab_id).map(|(k, s)| (k.clone(), s.to_owned()));
     let captured_external_link_ok = info
         .link_url
         .as_deref()
         .is_some_and(|u| app.external_url_allowed_for_tab(tab_id, u));
 
-    let mut groups: Vec<Vec<Item>> = Vec::new();
+    // At most six groups: navigation, open page, link, image, spelling, edit.
+    let mut groups: Vec<Vec<Item>> = Vec::with_capacity(6);
 
     // 1. Navigation (`page-menu.ts:81-86`)
     groups.push(vec![
@@ -163,12 +164,8 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
     // 5. Spelling suggestions (`page-menu.ts:119-128`)
     let show_spelling = !menu_extras || info.spellcheck;
     if info.is_editable && show_spelling && let Some(word) = &info.misspelled_word && !word.is_empty() {
-        let mut items: Vec<Item> = info
-            .suggestions
-            .iter()
-            .enumerate()
-            .map(|(i, s)| Item::new(format!("replace:{i}"), s.clone()))
-            .collect();
+        let mut items: Vec<Item> = Vec::with_capacity(info.suggestions.len() + 1);
+        items.extend(info.suggestions.iter().enumerate().map(|(i, s)| Item::new(format!("replace:{i}"), s.clone())));
         items.push(Item::new("add-word", t!("rune.browser.menu.addWord")));
         groups.push(items);
     }
@@ -209,7 +206,7 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
             for tag in &info.dictionaries {
                 let checked = info.languages.iter().any(|l| l == tag);
                 let enabled = !(info.languages.len() == 1 && info.languages[0] == *tag);
-                langs = langs.item(Item::new(format!("lang:{tag}"), tag.clone()).checked(checked).enabled(enabled));
+                langs = langs.item(Item::new(["lang:", tag.as_str()].concat(), tag.clone()).checked(checked).enabled(enabled));
             }
             menu = menu.submenu_enabled("languages", t!("rune.browser.menu.languages"), info.spellcheck, langs);
         }
@@ -222,7 +219,7 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
         for group in &info.extensions {
             let sub = build_extension_submenu(&group.title, &group.ext_id, &group.items, &mut ext_actions, 0);
             if !sub.is_empty() {
-                menu = menu.submenu(format!("ext-group:{}", group.ext_id), group.title.clone(), sub);
+                menu = menu.submenu(["ext-group:", group.ext_id.as_str()].concat(), group.title.clone(), sub);
             }
         }
     }
@@ -257,8 +254,12 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
                         _ => true,
                     };
                     if proxy_ok {
-                        let sid = s.browser_tab_session(tab_id).map(str::to_owned).or_else(|| captured_sid.clone());
-                        s.open_new_browser_tab_beside(sid.as_deref(), &url, tab_id, true, ctx, driver);
+                        let owner = s.browser_tab_owner(tab_id).map(|(k, sid)| (k.clone(), sid.to_owned())).or_else(|| captured_owner.clone());
+                        s.open_new_browser_tab_beside_for(
+                            owner.as_ref().map(|(k, _)| k),
+                            owner.as_ref().map(|(_, sid)| sid.as_str()),
+                            &url, tab_id, true, ctx, driver,
+                        );
                     }
                 }
             }
@@ -289,8 +290,12 @@ fn open_page_menu(app: &mut App, tab_id: u64, info: PageContextMenu, tx: &mut Tx
                         _ => true,
                     };
                     if proxy_ok {
-                        let sid = s.browser_tab_session(tab_id).map(str::to_owned).or_else(|| captured_sid.clone());
-                        s.open_new_browser_tab_beside(sid.as_deref(), &url, tab_id, true, ctx, driver);
+                        let owner = s.browser_tab_owner(tab_id).map(|(k, sid)| (k.clone(), sid.to_owned())).or_else(|| captured_owner.clone());
+                        s.open_new_browser_tab_beside_for(
+                            owner.as_ref().map(|(k, _)| k),
+                            owner.as_ref().map(|(_, sid)| sid.as_str()),
+                            &url, tab_id, true, ctx, driver,
+                        );
                     }
                 }
             }
@@ -424,10 +429,27 @@ impl App {
     /// results (`EngineMsg::CopiedImage`) to Rune's host clipboard.
     pub(super) fn copy_browser_clipboard(&mut self) {
         if rune::Tracked::untracked(&self.workspace_panes.browser).host.has_copied_texts() {
-            let texts: Vec<String> = self.workspace_panes.browser.host.drain_copied_texts().collect();
-            for text in texts {
+            let entries: Vec<_> = self.workspace_panes.browser.host.drain_copied_texts().collect();
+            for entry in entries {
                 self.later(Box::new(move |_s: &mut App, tx: &mut Tx| {
-                    tx.copy(text);
+                    if let Some(token) = entry.cut_token {
+                        let tab_id = entry.tab_id;
+                        tx.copy_then(entry.text, move |s: &mut App, res, _tx| {
+                            if res.is_ok() {
+                                s.workspace_panes.browser.host.confirm_cut(tab_id, token);
+                            }
+                        });
+                    } else if let Some(token) = entry.write_token {
+                        let tab_id = entry.tab_id;
+                        tx.copy_then(entry.text, move |s: &mut App, res, _tx| {
+                            s.workspace_panes
+                                .browser
+                                .host
+                                .confirm_clipboard_write(tab_id, token, res.is_ok());
+                        });
+                    } else {
+                        tx.copy(entry.text);
+                    }
                 }));
             }
         }

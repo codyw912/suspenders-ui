@@ -89,16 +89,16 @@ impl Args {
 }
 
 fn uninstall(a: &Args) -> i32 {
-    let p = crate::launch::product();
+    let built = crate::launch::product();
     let Some(root) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) else { return 1 };
-    let registered = win_install::installed_root(&p);
-    if !registered.as_deref().is_some_and(|r| same(r, &root)) {
-        a.log(&format!("{} isn't where {} is installed ({registered:?}); nothing removed", root.display(), p.name()));
+    let Some(p) = win_install::registered_product_for_root(&built, &root) else {
+        let registered = win_install::installed_root(&built);
+        a.log(&format!("{} isn't where {} is installed ({registered:?}); nothing removed", root.display(), built.name()));
         if !a.quiet {
-            dialog::error(&p, &format!("This copy of {} wasn't installed by its setup, so there's nothing to uninstall here.", p.name()));
+            dialog::error(&built, &format!("This copy of {} wasn't installed by its setup, so there's nothing to uninstall here.", built.name()));
         }
         return 1;
-    }
+    };
     // The uninstall entry is the user's to write: what it names must still be an install folder.
     if let Err(why) = check_root(&root) {
         a.log(&format!("{} can't be uninstalled from ({why}); nothing removed", root.display()));
@@ -238,6 +238,9 @@ struct Plan {
 fn plan(root: &Path, caches: bool, delete_data: bool) -> Plan {
     let exe = root.join(win_install::EXE);
     let mut plan = Plan { delete: std::iter::once(root.to_owned()).chain(updater_folders(root)).collect(), ..Plan::default() };
+    if let Some(receipt) = win_install::stage_receipt_path(root).filter(|p| p.exists() && !is_link(p)) {
+        plan.files.push(receipt);
+    }
     // The browser engine's folder is shared by every app with a browser pane: only this
     // install's socket, and with its data its browser profile, are its own.
     if let Some(engine) = crate::dirs::engine() {
@@ -300,10 +303,16 @@ fn check_tree(target: &Path, base: &Path) -> Result<(), String> {
 }
 
 /// What follows `base` in `path`, compared without regard to case; none when it isn't inside.
+/// Walks both paths' components once, folding each pair in place: no lowered copy of either.
 fn inside(path: &Path, base: &Path) -> Option<PathBuf> {
-    let lower = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    let (p, b) = (lower(path), lower(base));
-    (p.len() >= b.len() && p[..b.len()] == b[..]).then(|| path.components().skip(b.len()).collect())
+    let mut rest = path.components();
+    for b in base.components() {
+        let p = rest.next()?;
+        if !fold_eq(&p.as_os_str().to_string_lossy(), &b.as_os_str().to_string_lossy()) {
+            return None;
+        }
+    }
+    Some(rest.collect())
 }
 
 /// Refuses while a copy of the app holds this build's profile (its lease, `opencode.sqlite-boot`,
@@ -329,11 +338,19 @@ fn folder_of(id: &str) -> String {
     if crate::dirs::rooted() {
         return "rune-opencode".to_owned();
     }
-    match id.strip_prefix("anomaly.opencode-rune.") {
-        Some(own @ ("stable" | "beta")) => format!("rune-opencode.{own}"),
-        Some(own) => own.strip_prefix("pr.").map_or_else(|| "rune-opencode".to_owned(), |n| format!("rune-opencode.pr-{n}")),
-        None => "rune-opencode".to_owned(),
+    if id == win_install::STABLE_ID || id == "anomaly.opencode-rune.stable" {
+        return "rune-opencode.stable".to_owned();
     }
+    if id == "anomaly.opencode-rune.beta" {
+        return "rune-opencode.beta".to_owned();
+    }
+    if let Some(n) = id
+        .strip_prefix("ai.opencode.desktop.pr.")
+        .or_else(|| id.strip_prefix("anomaly.opencode-rune.pr."))
+    {
+        return format!("rune-opencode.pr-{n}");
+    }
+    "rune-opencode".to_owned()
 }
 
 /// Refuses `root` unless it can be an install folder: absolute and below a drive's top, not one
@@ -402,7 +419,7 @@ pub fn library() -> Option<PathBuf> {
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
     let mut name = [0u16; 1024];
     // SAFETY: the image's base is its module handle; the buffer is `name` with its length.
-    let len = unsafe { GetModuleFileNameW(crate::launch::image_pages::base() as _, name.as_mut_ptr(), name.len() as u32) } as usize;
+    let len = unsafe { GetModuleFileNameW(crate::launch::pe_module_base() as _, name.as_mut_ptr(), name.len() as u32) } as usize;
     if len == 0 || len >= name.len() {
         return None;
     }
@@ -436,8 +453,14 @@ fn wait_for_exit(pid: u32) {
 }
 
 fn same(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    norm(a) == norm(b)
+    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+    fold_eq(a.trim_end_matches('\\'), b.trim_end_matches('\\'))
+}
+
+/// `a` and `b` are the same text without regard to case. ASCII folds in place; anything else
+/// keeps `str::to_lowercase`'s Unicode comparison.
+fn fold_eq(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
 }
 
 mod dialog {
@@ -463,10 +486,10 @@ mod dialog {
     pub fn confirm(p: &Product, own_data: bool) -> Option<bool> {
         let title = wide(&format!("Uninstall {}", p.name()));
         let instruction = wide(&format!("Uninstall {}?", p.name()));
-        let content = wide(if own_data {
-            "This removes the app and its Start menu and desktop shortcuts. Your OpenCode sessions stay on the server."
+        let content = wide(&if own_data {
+            "This removes the app and its Start menu and desktop shortcuts. Your OpenCode sessions stay on the server.".to_owned()
         } else {
-            "This removes the app and its Start menu and desktop shortcuts. Its settings stay for the other OpenCode (Rune) installed, and your OpenCode sessions stay on the server."
+            format!("This removes the app and its Start menu and desktop shortcuts. Its settings stay for the other {} installed, and your OpenCode sessions stay on the server.", p.name())
         });
         let verification = wide("Also delete my settings, tabs, drafts and caches");
         let label = wide("Uninstall");

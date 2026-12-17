@@ -1,30 +1,14 @@
-//! Project icons (`project-icon`) in this app's palette: soft candy dome tiles by default,
-//! or the finish the Project icons knob picks.
+//! Project icons (`project-icon`) in this app's palette: soft candy dome tiles.
 
 use opencode_kit::model::Project;
 use project_icon::{Finish, Look, Palette, Style};
 use rune::{Cx, El, el};
-use rune_knobs::{Group, Knob};
 
 use crate::App;
 use crate::palette::Pal;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 mod stories;
-
-/// How project icons catch the light (`project_icon::Finish`). Soft candy dome by default;
-/// Candy, Glass and Flat stay a pick away.
-pub const FINISH: Knob = Knob::choice("Icon finish", &Finish::NAMES, 0).about("How project icons catch the light").hints(&[
-    "Whisper tile, curved top glaze, fading rim",
-    "Glossy top band, deep body, shadow",
-    "iOS's soft highlight and fading edge",
-    "Desktop's flat tile and solid ring",
-]);
-
-pub const GROUP: Group = Group::new("Project icons", "sidebar", &[FINISH]);
-
-pub fn finish(s: &App) -> Finish {
-    Finish::ALL.get(s.diag.knobs.get(&FINISH).round() as usize).copied().unwrap_or_default()
-}
 
 pub fn palette(p: &Pal) -> Palette {
     Palette {
@@ -39,11 +23,11 @@ pub fn palette(p: &Pal) -> Palette {
     }
 }
 
-/// Before a frame: images and SVGs rasterize for the screen and zoom, in the knob's finish.
+/// Before a frame: images and SVGs rasterize for the screen and zoom, in soft candy.
 pub fn prepare(s: &App, cx: &Cx<App>) {
     s.appearance_state.icons.set_scale(cx.env().scale);
     s.appearance_state.icons.set_look(Look::style(Style::Desktop));
-    s.appearance_state.icons.set_finish(finish(s));
+    s.appearance_state.icons.set_finish(Finish::Dome);
 }
 
 /// A project's 16 pt icon, or its letter tile for `name` when the project isn't known.
@@ -77,7 +61,7 @@ pub fn session_avatar(s: &App, p: &Pal, project: Option<&Project>, name: &str, o
         let project = project.map(Into::into).unwrap_or_else(|| project_icon::Project::named(name));
         s.appearance_state.icons.unread_face(&palette(p), project)
     } else { badge(s, p, project, name) };
-    let mut avatar = el().key("badge").size(16.0, 16.0).child(face);
+    let mut avatar = el().key("badge").size(16.0, 16.0).a11y_hidden().child(face);
     if open {
         // `h-3 w-0.5 rounded-[2px] bg-v2-background-bg-layer-04`, 6 before the avatar, centred.
         avatar = avatar.child(el().key("open").absolute(-6.0, 2.0).size(2.0, 12.0).radius(2.0).fill(p.q.layer4));

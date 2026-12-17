@@ -9,6 +9,31 @@ use crate::protocol::{ContextKind, HostMsg, PermissionKind};
 use crate::residency::{ExtensionWakeRequest, ResidencyEvent, step};
 
 use super::BrowserHost;
+use super::navigation::ReadyTabOpen;
+
+/// Persisted metadata for restoring a browser tab directly into `TabResidency::Hibernated`.
+#[derive(Clone, Debug)]
+pub struct RestoredTab {
+    pub url: String,
+    pub title: String,
+    pub favicon: Option<String>,
+    pub zoom: Option<f64>,
+    pub context: ContextKind,
+    pub agent_driven: bool,
+}
+
+pub(crate) fn same_origin_url(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| -> Option<String> {
+        let mut origin = crate::policy::destination_origin(raw)?;
+        if origin.starts_with("http://") && origin.ends_with(":80") {
+            origin.truncate(origin.len() - 3);
+        } else if origin.starts_with("https://") && origin.ends_with(":443") {
+            origin.truncate(origin.len() - 4);
+        }
+        Some(origin)
+    };
+    norm(a).is_some_and(|oa| norm(b).as_deref() == Some(oa.as_str()))
+}
 
 impl BrowserHost {
     /// Whether the connected engine supports `FreezeTab`, `HibernateTab`, and `ExtensionWakeTab`.
@@ -71,7 +96,10 @@ impl BrowserHost {
         if self.visible_tabs.contains(&tab_id) || self.unthrottled_tabs.contains(&tab_id) {
             crate::residency::TabResidency::Active
         } else {
-            crate::residency::TabResidency::Hidden { since: Instant::now(), snapshot: crate::residency::HiddenSnapshot::Dropped }
+            crate::residency::TabResidency::Hidden {
+                since: Instant::now(),
+                snapshot: crate::residency::HiddenSnapshot::Dropped,
+            }
         }
     }
 
@@ -93,11 +121,12 @@ impl BrowserHost {
     /// Synchronizes one tab's `TabResidency` against `visible_tabs` and `unthrottled_tabs`.
     pub(crate) fn sync_tab_residency(&mut self, tab_id: u64, now: Instant) {
         let awake = self.visible_tabs.contains(&tab_id) || self.unthrottled_tabs.contains(&tab_id);
-        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+        let retain_snapshot = self.retained_hidden.contains(&tab_id);
+        if let Some(t) = self.tab_mut(tab_id) {
             let ev = if awake {
                 ResidencyEvent::BecameAwake
             } else {
-                ResidencyEvent::BecameHidden { now, retain_snapshot: self.retained_hidden.contains(&t.id) }
+                ResidencyEvent::BecameHidden { now, retain_snapshot }
             };
             step(&mut t.residency, ev);
         }
@@ -110,7 +139,7 @@ impl BrowserHost {
             return false;
         }
         let now = Instant::now();
-        let send_freeze = if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+        let send_freeze = if let Some(t) = self.tab_mut(tab_id) {
             if !t.has_engine_tab || !t.engine_confirmed {
                 return false;
             }
@@ -121,7 +150,7 @@ impl BrowserHost {
         if let Some(f) = send_freeze {
             if f {
                 self.retained_hidden.retain(|&x| x != tab_id);
-                if let Some(t) = self.tabs.iter().find(|t| t.id == tab_id) {
+                if let Some(t) = self.tab(tab_id) {
                     t.surface.clear();
                 }
                 self.forget_dmabuf_pool(tab_id);
@@ -143,14 +172,13 @@ impl BrowserHost {
             return false;
         }
         let now = Instant::now();
-        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+        let Some(t) = self.tab_mut(tab_id) else {
             return false;
         };
         if !t.has_engine_tab || t.loading {
             return false;
         }
-        let effects = step(&mut t.residency, ResidencyEvent::Hibernate { now });
-        if !effects.send_hibernate {
+        if !step(&mut t.residency, ResidencyEvent::Hibernate { now }).send_hibernate {
             return false;
         }
         t.surface.clear();
@@ -163,6 +191,11 @@ impl BrowserHost {
         t.sent_resize = None;
         t.scroll_cursor = Default::default();
         t.find.step(crate::find::FindEvent::DocumentChanged);
+        t.compact_hibernated();
+        self.tab_favicons.remove(&tab_id);
+        if self.tab_favicons.is_empty() && self.tab_favicons.capacity() > 0 {
+            self.tab_favicons.shrink_to_fit();
+        }
         self.retained_hidden.retain(|&x| x != tab_id);
         self.forget_dmabuf_pool(tab_id);
         self.pending_opens.retain(|(tid, _)| *tid != tab_id);
@@ -172,9 +205,76 @@ impl BrowserHost {
         true
     }
 
+    /// Tries to claim `preferred_id` process-wide for a restoring tab (Pass 1 of two-pass restore).
+    pub fn try_claim_restored_tab_id(&mut self, preferred_id: u64) -> Option<u64> {
+        if self.has_tab(preferred_id) {
+            return None;
+        }
+        let claimed = super::claim_preferred_tab_id(preferred_id)?;
+        self.next_tab_id = self.next_tab_id.max(claimed.saturating_add(1));
+        Some(claimed)
+    }
+
+    /// Allocates a fresh collision-free tab ID for a restoring tab whose preferred ID collided
+    /// (Pass 2 of two-pass restore, after all free preferred IDs in the batch are reserved).
+    pub fn alloc_restored_tab_id(&mut self) -> u64 {
+        self.alloc_tab_id()
+    }
+
+    /// Inserts a persisted web tab with an already-claimed `id` directly into
+    /// `TabResidency::Hibernated` without spawning a backing CEF browser until woken.
+    pub fn restore_hibernated_tab_with_id(&mut self, id: u64, init: RestoredTab) {
+        let surface = self.alloc_tab_surface_with_id(id, crate::frame::TabSurface::new());
+        let ((width_pt, height_pt), scale) = self.last_viewport;
+        let initial_zoom = init
+            .zoom
+            .filter(|z| z.is_finite() && (0.25..=5.0).contains(z))
+            .unwrap_or_else(|| if !init.context.is_isolated() { self.site_zoom.get(&init.url) } else { 1.0 });
+        let mut tab = crate::preview::new_tab(id, init.url, surface, (width_pt, height_pt), scale, init.context);
+        tab.title = init.title;
+        tab.favicon = init.favicon;
+        tab.zoom = initial_zoom;
+        tab.loading = false;
+        tab.has_engine_tab = false;
+        tab.engine_confirmed = false;
+        tab.prompts.agent_driven = init.agent_driven;
+        if init.agent_driven {
+            tab.prompts.driver = Some(crate::prompts::TabDriver::Agent);
+        }
+        tab.residency = crate::residency::TabResidency::Hibernated { since: Instant::now() };
+        tab.compact_hibernated();
+        self.tabs.push(tab);
+    }
+
+    /// Restores a single persisted web tab directly into `TabResidency::Hibernated`, claiming
+    /// `preferred_id` when unclaimed or allocating a fresh collision-free ID.
+    pub fn restore_hibernated_tab(&mut self, preferred_id: u64, init: RestoredTab) -> u64 {
+        let id = self.try_claim_restored_tab_id(preferred_id).unwrap_or_else(|| self.alloc_restored_tab_id());
+        self.restore_hibernated_tab_with_id(id, init);
+        id
+    }
+
+    /// Hydrates a lazy-loaded favicon onto a restored tab if it has not yet received a live icon.
+    pub fn set_hibernated_favicon(&mut self, tab_id: u64, favicon: String) -> bool {
+        if !favicon.starts_with("data:image/") {
+            return false;
+        }
+        let Some(t) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        if t.favicon.is_some() {
+            return false;
+        }
+        t.favicon = Some(favicon);
+        if t.residency.is_hibernated() {
+            t.compact_hibernated();
+        }
+        true
+    }
+
     /// Wakes a hibernated `tab_id` at its preserved URL and context.
     pub fn wake_tab(&mut self, tab_id: u64, focused: bool) -> bool {
-        let Some((url, context)) = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+        let Some((url, context)) = self.tab(tab_id).and_then(|t| {
             (t.residency.is_hibernated() && !t.has_engine_tab).then(|| (t.url.clone(), t.context.clone()))
         }) else {
             return false;
@@ -188,7 +288,7 @@ impl BrowserHost {
         let url = crate::policy::with_scheme(raw_url);
         let connected = self.is_connected();
         let loaded_ext = self.is_loaded_extension_url(&url) && (self.engine_extensions() || !connected);
-        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+        let Some(t) = self.tab_mut(tab_id) else {
             return false;
         };
         if !t.residency.is_hibernated() || t.has_engine_tab || t.preview_spec.is_some() {
@@ -199,9 +299,7 @@ impl BrowserHost {
         if !allow_ext
             && let Some(why) = crate::policy::refusal(&url, &[])
         {
-            t.loading = false;
-            t.refusal = Some(why.code().to_owned());
-            t.rejected = t.rejected.saturating_add(1);
+            t.fail_refusal(why.code());
             return false;
         }
         self.wake_tab_inner(tab_id, url, context, focused, true)
@@ -216,50 +314,23 @@ impl BrowserHost {
         update_url: bool,
     ) -> bool {
         // Refresh `RemoteServer` loopback proxy from live `remote_proxies` and fail closed if absent.
-        if let ContextKind::RemoteServer { server_id, proxy } = &mut context {
-            let sid = server_id.trim().to_owned();
-            *server_id = sid.clone();
-            *proxy = self.remote_proxies.get(&sid).cloned();
-            let valid = proxy.as_ref().is_some_and(|cfg| {
-                crate::policy::validate_proxy_endpoint(
-                    &cfg.host,
-                    cfg.port,
-                    cfg.username.as_deref(),
-                    cfg.password.as_deref(),
-                )
-                .is_ok()
-            });
-            if !valid {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    t.loading = false;
-                    t.refusal = Some("browser.proxy.required".to_owned());
-                    t.rejected = t.rejected.saturating_add(1);
-                }
-                return false;
-            }
-        }
-        let ready = self.status() == EngineStatus::Ready;
-        let engine_partitions = self.engine_partitions();
-        let engine_remote_proxy = self.engine_remote_proxy();
-        let engine_preview = self.engine_preview();
-        let has_preview = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .is_some_and(|t| t.preview_spec.is_some());
-        if ready && !context.is_supported(engine_partitions, engine_remote_proxy) {
-            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                t.loading = false;
-                t.refusal = Some("browser.partitions.unsupported".to_owned());
-                t.rejected = t.rejected.saturating_add(1);
+        if !context.resolve_cached_proxy(&self.remote_proxies, true, true) {
+            if let Some(t) = self.tab_mut(tab_id) {
+                t.fail_refusal("browser.proxy.required");
             }
             return false;
         }
-        if has_preview && ready && !engine_preview {
-            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                t.loading = false;
-                t.refusal = Some("browser.preview.unsupported".to_owned());
-                t.rejected = t.rejected.saturating_add(1);
+        let ready = self.status() == EngineStatus::Ready;
+        let has_preview = self.tab(tab_id).is_some_and(|t| t.preview_spec.is_some());
+        if ready && !context.is_supported(self.engine_partitions(), self.engine_remote_proxy()) {
+            if let Some(t) = self.tab_mut(tab_id) {
+                t.fail_refusal("browser.partitions.unsupported");
+            }
+            return false;
+        }
+        if has_preview && ready && !self.engine_preview() {
+            if let Some(t) = self.tab_mut(tab_id) {
+                t.fail_refusal("browser.preview.unsupported");
             }
             return false;
         }
@@ -274,41 +345,41 @@ impl BrowserHost {
                 && !crate::policy::is_file_scheme(&url))
                 || ready);
 
-        let Some((
-            (width_pt, height_pt),
-            scale,
-            preview_spec,
-            agent_driven,
-            allow_ext_pages,
-            zoom,
-            emulate,
-        )) = self.tabs.iter_mut().find(|t| t.id == tab_id).map(|t| {
+        let Some(open) = self.tab_mut(tab_id).map(|t| {
             if update_url {
-                t.url = url.clone();
+                if t.url != url && !same_origin_url(&t.url, &url) {
+                    t.title.clear();
+                    t.favicon = None;
+                }
+                t.url.clone_from(&url);
+                if t.url.capacity() > 4096 && t.url.len() < 512 {
+                    t.url.shrink_to(512);
+                }
             }
-            t.context = context.clone();
+            t.context.clone_from(&context);
             t.refusal = None;
             t.load_error = None;
             t.loading = true;
             t.has_engine_tab = true;
             t.engine_confirmed = false;
             step(&mut t.residency, ResidencyEvent::BeginWake);
-            let emulate = t
-                .device
-                .as_ref()
-                .map(|d| (d.clone(), d.fit([t.viewport_pt.0, t.viewport_pt.1])));
             if can_send_now {
                 t.sent_resize = Some((t.viewport_pt.0, t.viewport_pt.1, t.scale));
             }
-            (
-                t.viewport_pt,
-                t.scale,
-                t.preview_spec.clone(),
-                t.prompts.agent_driven,
-                t.allow_extension_pages,
-                t.zoom,
-                emulate,
-            )
+            let preview = t.preview_spec.clone();
+            ReadyTabOpen {
+                tab_id,
+                url: if preview.is_some() { "about:blank".to_owned() } else { url.clone() },
+                viewport_pt: t.viewport_pt,
+                scale: t.scale,
+                focused,
+                context,
+                preview,
+                agent_driven: t.prompts.agent_driven,
+                allow_extension_pages: t.allow_extension_pages,
+                zoom: t.zoom,
+                emulate: t.device_emulation(),
+            }
         }) else {
             return false;
         };
@@ -322,40 +393,9 @@ impl BrowserHost {
         self.sync_has_tabs();
 
         if can_send_now {
-            let open_url = if preview_spec.is_some() {
-                "about:blank".to_owned()
-            } else {
-                url
-            };
-            self.send_open_tab_with_ext(
-                tab_id,
-                open_url,
-                width_pt,
-                height_pt,
-                scale,
-                focused,
-                Vec::new(),
-                context,
-                preview_spec,
-                agent_driven,
-                allow_ext_pages,
-                None,
-            );
-            if (zoom - 1.0).abs() > 0.001 {
-                self.send(HostMsg::SetZoom { tab_id, factor: zoom });
-            }
-            if let Some((device, emu_scale)) = emulate {
-                self.send(HostMsg::Emulate {
-                    tab_id,
-                    device: Some(device),
-                    scale: emu_scale,
-                });
-            }
-            self.replay_tab_lifecycle(tab_id);
+            self.dispatch_ready_tab_open(open);
         } else {
-            self.pending_opens.retain(|(id, _)| *id != tab_id);
-            self.pending_opens.push((tab_id, url));
-            self.ensure_connected();
+            self.enqueue_pending_open(tab_id, url);
         }
         true
     }

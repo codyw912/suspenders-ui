@@ -94,6 +94,14 @@ impl<T> Source<T> {
         }
     }
 
+    /// When a pending debounce or timeout comes due, if one is armed.
+    pub fn next_due(&self) -> Option<f64> {
+        match self {
+            Source::Debouncing { due, .. } | Source::Loading { due, .. } => Some(*due),
+            Source::Unasked | Source::Ready { .. } | Source::Failed { .. } => None,
+        }
+    }
+
     /// Still answering the current query (`selectPaletteSearchLoading`).
     pub fn loading(&self) -> bool {
         matches!(self, Source::Debouncing { .. } | Source::Loading { .. })
@@ -172,5 +180,25 @@ pub(crate) fn step<T>(seq: &mut Seq, source: &mut Source<T>, event: Event<T>) ->
             }
             _ => Effects::none(),
         },
+    }
+}
+
+impl<T> Source<T> {
+    pub(crate) fn estimated_bytes(&self, item_bytes: fn(&T) -> usize) -> usize {
+        let (query, settled) = match self {
+            Self::Unasked => return 0,
+            Self::Ready { query, settled }
+            | Self::Debouncing { query, settled, .. }
+            | Self::Loading { query, settled, .. }
+            | Self::Failed { query, settled } => (query, settled),
+        };
+        let mut total = query
+            .capacity()
+            .saturating_add(settled.query.capacity())
+            .saturating_add(settled.items.capacity().saturating_mul(size_of::<T>()));
+        for item in &settled.items {
+            total = total.saturating_add(item_bytes(item));
+        }
+        total
     }
 }

@@ -23,7 +23,7 @@ use super::surfaces::{hash_dep_scoped, render_opt_lazy};
 use crate::App;
 use crate::palette::Pal;
 use crate::plugin_host::services::map;
-use crate::plugin_host::{Plugin, Tier, cx, dormant, epoch};
+use crate::plugin_host::{Plugin, Tier, cx, dormant, window_slots_epoch};
 use crate::route::Route;
 
 /// Explicit per-edge lifecycle state machine for `window.bottom` and `window.right`.
@@ -134,8 +134,17 @@ fn window_slot_context<'a>(
 ) -> (Option<&'a str>, Option<Cow<'a, str>>, Option<&'a str>) {
     let (server, active_dir) = active_context(app);
     let sid = norm_opt_str(session_id);
+    let on_active = !app.live()
+        || matches!(
+            &*app.route,
+            Route::Session { server, .. }
+                if crate::servers::runtime::same_peer_key(server, crate::servers::runtime::active(app))
+        );
     let dir = sid
-        .and_then(|id| app.session(id).map(|s| Cow::Borrowed(s.directory.as_str())))
+        .filter(|_| on_active)
+        .and_then(|id| app.session_untracked(id))
+        .map(|s| Cow::Borrowed(s.directory.as_str()))
+        .filter(|d| !d.is_empty())
         .or(active_dir)
         .filter(|d| !d.is_empty());
     (norm_opt_str(Some(server)), dir, sid)
@@ -154,6 +163,32 @@ fn region_key_for(at: SlotName) -> &'static str {
         SlotName::WindowRight => "region-window-right",
         _ => "region-window-slot",
     }
+}
+
+#[inline]
+fn with_slot_key<R>(name: &str, id: &str, f: impl FnOnce(&str) -> R) -> R {
+    const PREFIX: &str = "slot:";
+    let len = PREFIX.len().saturating_add(name.len()).saturating_add(1).saturating_add(id.len());
+    if len <= 128 {
+        let mut buf = [0u8; 128];
+        let mut pos = 0;
+        buf[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
+        pos += PREFIX.len();
+        buf[pos..pos + name.len()].copy_from_slice(name.as_bytes());
+        pos += name.len();
+        buf[pos] = b':';
+        pos += 1;
+        buf[pos..pos + id.len()].copy_from_slice(id.as_bytes());
+        if let Ok(key) = std::str::from_utf8(&buf[..len]) {
+            return f(key);
+        }
+    }
+    let mut owned = String::with_capacity(len);
+    owned.push_str(PREFIX);
+    owned.push_str(name);
+    owned.push(':');
+    owned.push_str(id);
+    f(&owned)
 }
 
 fn scan_window_slot(app: &App, at: SlotName) -> SlotScan {
@@ -179,21 +214,22 @@ fn scan_window_slot(app: &App, at: SlotName) -> SlotScan {
                     s.spec.order,
                 )
                     .hash(&mut vh);
-                let surf = format!("slot:{name}:{}", s.spec.id);
-                let deps = reads.get(&surf);
-                deps.is_some().hash(&mut vh);
-                if let Some(deps) = deps {
-                    for dep in deps {
-                        hash_dep_scoped(app, plugins, dep, &mut vh);
+                with_slot_key(name, &s.spec.id, |surf| {
+                    let deps = reads.get(surf);
+                    deps.is_some().hash(&mut vh);
+                    if let Some(deps) = deps {
+                        for dep in deps {
+                            hash_dep_scoped(app, plugins, dep, &mut vh);
+                        }
                     }
-                }
-                let is_empty = empty.contains(&surf);
-                if window_slot_hashes_context(pl, is_empty, deps.is_some()) {
-                    needs_context = true;
-                }
-                if !is_empty && !failed.contains(&surf) {
-                    any_visible = true;
-                }
+                    let is_empty = empty.contains(surf);
+                    if window_slot_hashes_context(pl, is_empty, deps.is_some()) {
+                        needs_context = true;
+                    }
+                    if !is_empty && !failed.contains(surf) {
+                        any_visible = true;
+                    }
+                });
             }
         }
         drop((failed, empty, reads, c));
@@ -208,7 +244,8 @@ fn scan_window_slot(app: &App, at: SlotName) -> SlotScan {
             _ => "slot:window.",
         };
         (
-            epoch(),
+            window_slots_epoch(),
+            opencode_i18n::locale().id(),
             *app.appearance_state.reduced_motion,
             super::tooltip::slot_version(app, tip_prefix),
         )
@@ -263,61 +300,63 @@ fn render_window_slot_inner(
             ctx_refs.map(|(srv, dir_ref, sid)| hash_of(&(srv, dir_ref, sid, is_bottom, dims_key)));
         let mut all = found
             .into_iter()
-            .filter_map(|(i, order, id, f)| {
-                let key = format!("slot:{name}:{id}");
-                let plugin = &plugins.list[i];
-                let hash_ctx = window_slot_hashes_context(
-                    plugin,
-                    plugin.half.empty.borrow().contains(&key),
-                    plugin.half.reads.borrow().contains_key(&key),
-                );
-                let ph = if hash_ctx {
-                    ctx_ph.unwrap_or_else(|| {
-                        let (srv, dir, sid) = window_slot_context(app, session_id);
-                        hash_of(&(srv, dir.as_deref(), sid, is_bottom, dims_key))
-                    })
-                } else {
-                    base_ph
-                };
-                let built = render_opt_lazy(app, p, i, &key, &f?, ph, || {
-                    let mut props = if let Some((srv, dir_ref, sid)) = ctx_refs {
-                        map([
-                            ("server", opt_str(srv)),
-                            ("directory", opt_str(dir_ref)),
-                            ("sessionId", opt_str(sid)),
-                        ])
+            .enumerate()
+            .filter_map(|(seq, (i, order, id, f))| {
+                with_slot_key(name, &id, |key| {
+                    let plugin = &plugins.list[i];
+                    let hash_ctx = window_slot_hashes_context(
+                        plugin,
+                        plugin.half.empty.borrow().contains(key),
+                        plugin.half.reads.borrow().contains_key(key),
+                    );
+                    let ph = if hash_ctx {
+                        ctx_ph.unwrap_or_else(|| {
+                            let (srv, dir, sid) = window_slot_context(app, session_id);
+                            hash_of(&(srv, dir.as_deref(), sid, is_bottom, dims_key))
+                        })
                     } else {
-                        let (srv, dir, sid) = window_slot_context(app, session_id);
-                        map([
-                            ("server", opt_str(srv)),
-                            ("directory", opt_str(dir.as_deref())),
-                            ("sessionId", opt_str(sid)),
-                        ])
+                        base_ph
                     };
-                    if is_bottom && let Data::Map(m) = &mut props {
-                        m.insert("active".into(), Data::Bool(true));
-                        m.insert("compact".into(), Data::Bool(false));
-                        m.insert("shown".into(), Data::Bool(true));
-                    }
-                    if let (Some([w, h]), Data::Map(m)) = (dims, &mut props) {
-                        if w.is_finite() && w > 0.0 {
-                            m.insert("width".into(), Data::Number(f64::from(w)));
+                    let built = render_opt_lazy(app, p, i, key, &f?, ph, || {
+                        let mut props = if let Some((srv, dir_ref, sid)) = ctx_refs {
+                            map([
+                                ("server", opt_str(srv)),
+                                ("directory", opt_str(dir_ref)),
+                                ("sessionId", opt_str(sid)),
+                            ])
+                        } else {
+                            let (srv, dir, sid) = window_slot_context(app, session_id);
+                            map([
+                                ("server", opt_str(srv)),
+                                ("directory", opt_str(dir.as_deref())),
+                                ("sessionId", opt_str(sid)),
+                            ])
+                        };
+                        if is_bottom && let Data::Map(m) = &mut props {
+                            m.insert("active".into(), Data::Bool(true));
+                            m.insert("compact".into(), Data::Bool(false));
+                            m.insert("shown".into(), Data::Bool(true));
                         }
-                        if h.is_finite() && h > 0.0 {
-                            m.insert("height".into(), Data::Number(f64::from(h)));
+                        if let (Some([w, h]), Data::Map(m)) = (dims, &mut props) {
+                            if w.is_finite() && w > 0.0 {
+                                m.insert("width".into(), Data::Number(f64::from(w)));
+                            }
+                            if h.is_finite() && h > 0.0 {
+                                m.insert("height".into(), Data::Number(f64::from(h)));
+                            }
                         }
-                    }
-                    props
-                })?;
-                Some((order, built))
+                        props
+                    })?;
+                    Some((order, seq, built))
+                })
             })
             .collect::<Vec<_>>();
         if all.len() > 1 {
-            all.sort_by_key(|(order, _)| *order);
+            all.sort_unstable_by_key(|(order, seq, _)| (*order, *seq));
         }
         any_visible = !all.is_empty();
         let box_el = if is_bottom { col().w_full() } else { row().h_full() };
-        box_el.key(region_key).children(all.into_iter().map(|(_, el)| el))
+        box_el.key(region_key).children(all.into_iter().map(|(_, _, el)| el))
     });
     (built, inputs_hash, any_visible)
 }
@@ -360,7 +399,7 @@ pub fn window_slot(
     }
     let visible = state.get().is_shown();
     let mounted = host.retained(region, move |s: &App, cx: &mut Cx<App>| {
-        let p = &crate::view::sync_window_palette(s, cx);
+        let p = &crate::view::WindowPalette::sync_retained(s, cx);
         let sid = include_route_session.then(|| route_session_id(s)).flatten();
         let scan = scan_window_slot(s, at);
         let region_key = region_key_for(at);

@@ -5,19 +5,35 @@
 //! (`opencode.global.dat`), and per-tab draft documents that actually differ from what was last
 //! persisted.
 
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+mod drafts;
+mod side;
+
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use opencode_kit::servers::TabKey;
 use opencode_kit::servers::key::Route as Page;
-use opencode_runtime::composer_mode::Mode;
 use opencode_servers::tabs::ClosedTab;
 use serde_json::{Value, json};
 
-use crate::draft_stamp::drafts_stamp;
-use crate::state::{PersistDebounceEffect, PersistDebounceEvent, organize_expanded_sorted};
-use crate::{GLOBAL, RestoreHost, RestoreRoute, RestoreTab, RestoreVersions, doc, draft_doc, hydrated, parked, undo};
+pub use self::drafts::{
+    draft_document_of, draft_documents, draft_tab_key, flush_pending_active_draft,
+    prepare_shown_draft_for_handoff,
+};
+use self::drafts::{drafts_now, sync_active_draft, sync_all_drafts, sync_all_drafts_stamped};
+pub use self::side::{RestoreSideHost, SIDE_REST_MAX_SESSIONS};
+pub(crate) use self::side::hot_side_hash;
+use self::side::{
+    clear_side_rest_cache, note_hot_versions, side_rest_json, sync_browser_tabs_restore,
+    sync_side_restore, sync_side_restore_native,
+};
+use crate::state::{
+    DRAFT_PERSIST_WAKE_KEY, Digest, DraftPersistDebounce, DraftPersistDebounceEffect,
+    DraftPersistDebounceEvent, PersistDebounce, PersistDebounceEffect, PersistDebounceEvent,
+    PreviewRouteDebounce, RouteDraftDebounce, RouteDraftDebounceEffect, RouteDraftDebounceEvent,
+    digest_str, digest_value, organize_expanded_sorted,
+};
+use crate::{GLOBAL, RestoreHost, RestoreRoute, RestoreVersions, doc, draft_doc, hydrated};
 
 /// The page as Desktop's last active URL keeps it (`route-storage.ts`): Settings, while open, is
 /// the page (`/settings?tab=`), whatever it was opened over.
@@ -25,14 +41,13 @@ fn page_href(host: &dyn RestoreHost) -> String {
     if host.settings_open() {
         return Page::Settings(Some(host.settings_page_id().to_owned())).href();
     }
-    route_href(&host.route())
-}
-
-fn route_href(route: &RestoreRoute) -> String {
-    match route {
+    match host.route() {
         RestoreRoute::Home => Page::Home,
-        RestoreRoute::Draft(id) => Page::Draft(id.clone()),
-        RestoreRoute::Session { server, id } => Page::Session { server: server.clone(), session_id: id.clone() },
+        RestoreRoute::Draft(id) => Page::Draft(id),
+        RestoreRoute::Session { server, id } => Page::Session {
+            server,
+            session_id: id,
+        },
     }
     .href()
 }
@@ -59,273 +74,113 @@ fn tabs_recent_json(host: &dyn RestoreHost) -> Value {
     recent
 }
 
-fn hot_side_ids<'a>(tabs: &'a [RestoreTab], route: &'a RestoreRoute) -> Vec<&'a str> {
-    let mut ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
-    if let RestoreRoute::Session { id, .. } = route {
-        ids.push(id.as_str());
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+fn tabs_closed_json(host: &dyn RestoreHost) -> Value {
+    closed_json(&host.closed_tabs_doc(), &host.restore().unread_closed)
 }
 
-fn hash_hot_ids(ids: &[&str]) -> u64 {
-    let mut h = DefaultHasher::new();
-    ids.hash(&mut h);
-    h.finish()
+#[derive(Clone, Copy)]
+struct WindowEntry(&'static str, fn(&dyn RestoreHost) -> Value);
+
+#[derive(Clone, Copy)]
+struct GlobalEntry {
+    key: &'static str,
+    changed: fn(RestoreVersions, RestoreVersions) -> bool,
+    build: fn(&dyn RestoreHost) -> Value,
 }
 
-/// Order-independent hash of the session/tab IDs classified as `hot` (stored in `side` instead
-/// of `side.rest`): switching between two already-open tabs leaves this unchanged.
-pub(crate) fn hot_side_hash(tabs: &[RestoreTab], route: &RestoreRoute) -> u64 {
-    hash_hot_ids(&hot_side_ids(tabs, route))
-}
-
-/// Maximum number of non-hot (closed/historical) session entries persisted in `side.rest`.
-/// Open tabs and the active routed session live in `side` and never count against this cap.
-/// At ~330 B/entry (3,600 sessions made `side.rest` 1.2 MB), 150 keeps the row under ~60 KiB
-/// while retaining recently closed, drafted, pinned, and recently updated sessions.
-const SIDE_REST_MAX_SESSIONS: usize = 150;
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct RestRank<'a> {
-    tier: u8,
-    closed_pos: usize,
-    recency: Reverse<Option<i64>>,
-    key: &'a str,
-    idx: usize,
-}
-
-fn entry_closed_ms(entry: &Value) -> Option<i64> {
-    entry
-        .get("closed")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(|c| c.get("closedMs").and_then(Value::as_i64))
-        .max()
-}
-
-/// Bounds `side.rest`'s `sessions` map to the [`SIDE_REST_MAX_SESSIONS`] highest-priority /
-/// most-recent cold entries while preserving canonical ascending key order.
-fn bound_side_rest(host: &dyn RestoreHost, mut value: Value) -> Value {
-    let Some(sessions) = value.get_mut("sessions").and_then(Value::as_object_mut) else {
-        return value;
-    };
-    if sessions.len() <= SIDE_REST_MAX_SESSIONS {
-        return value;
-    }
-
-    // `closed_tabs_doc` is oldest-first; reverse so rank 0 is the most recently closed tab.
-    let mut closed_rank: HashMap<String, usize> = HashMap::new();
-    for (rank, entry) in host.closed_tabs_doc().into_iter().rev().enumerate() {
-        closed_rank.entry(entry.tab.session_id).or_insert(rank);
-        if let Some(routed) = entry.tab.route_session_id {
-            closed_rank.entry(routed).or_insert(rank);
-        }
-        if let Some(parent) = entry.tab.route_parent_id {
-            closed_rank.entry(parent).or_insert(rank);
-        }
-    }
-
-    let mut closed_draft_at: HashMap<String, i64> = HashMap::new();
-    if let Some(arr) = host.closed_drafts_json().as_array() {
-        for item in arr {
-            if let (Some(id), Some(at)) = (
-                item.get("draftID").and_then(Value::as_str),
-                item.get("closedAt").and_then(Value::as_i64),
-            ) {
-                closed_draft_at.entry(id.to_owned()).and_modify(|cur| *cur = (*cur).max(at)).or_insert(at);
-            }
-        }
-    }
-
-    let mut pinned: HashSet<String> = HashSet::new();
-    if let Some(pins) = host.sidebar_recent_json().get("pins").and_then(Value::as_array) {
-        for pin in pins.iter().filter_map(Value::as_str) {
-            if let Some((_, id)) = pin.split_once('\0')
-                && !id.is_empty()
-            {
-                pinned.insert(id.to_owned());
-            }
-        }
-    }
-
-    let routed_child = host.routed_child().map(|(_, sid)| sid);
-    let r = host.restore();
-
-    let keep = {
-        // Every map key is unique, so `RestRank` forms a strict total order and the selected
-        // prefix of length `SIDE_REST_MAX_SESSIONS` is unique under `select_nth_unstable`.
-        let mut ranked: Vec<RestRank<'_>> = sessions
-            .iter()
-            .enumerate()
-            .map(|(idx, (k, entry))| {
-                let key = k.as_str();
-                let draft_at = closed_draft_at.get(key).copied();
-                let (tier, closed_pos) = if routed_child.as_deref() == Some(key)
-                    || r.shown.as_deref() == Some(key)
-                    || r.drafts.contains_key(key)
-                    || r.parked.contains_key(key)
-                    || host.is_session_busy(key)
-                {
-                    (0, 0)
-                } else if let Some(&rank) = closed_rank.get(key) {
-                    (1, rank)
-                } else if draft_at.is_some() {
-                    (2, 0)
-                } else if pinned.contains(key) || host.has_transcript(key) {
-                    (3, 0)
-                } else {
-                    (4, 0)
-                };
-                let recency = [host.session_updated(key), entry_closed_ms(entry), draft_at]
-                    .into_iter()
-                    .flatten()
-                    .max();
-                RestRank { tier, closed_pos, recency: Reverse(recency), key, idx }
-            })
-            .collect();
-        ranked.select_nth_unstable(SIDE_REST_MAX_SESSIONS);
-        let mut mask = vec![false; sessions.len()];
-        for entry in &ranked[..SIDE_REST_MAX_SESSIONS] {
-            mask[entry.idx] = true;
-        }
-        mask
-    };
-
-    let mut idx = 0usize;
-    sessions.retain(|_, _| {
-        let kept = keep[idx];
-        idx += 1;
-        kept
-    });
-    value
-}
-
-fn side_rest_json(host: &dyn RestoreHost, is_rest: &dyn Fn(&str) -> bool) -> Value {
-    bound_side_rest(host, host.side_json_where(is_rest))
+/// Every window's shared rows (Desktop's global `layout` sidebar & `tabsSidebarWidth`,
+/// `sidebar.inbox`, `sidebar.organize`).
+fn global_entries() -> [GlobalEntry; 4] {
+    [
+        GlobalEntry {
+            key: "layout.sidebar",
+            changed: |p, v| p.sidebar_open != v.sidebar_open,
+            build: |h| json!({ "opened": h.sidebar_open() }),
+        },
+        GlobalEntry {
+            key: "layout.tabsSidebarWidth",
+            changed: |p, v| p.sidebar_w != v.sidebar_w,
+            build: |h| json!(h.sidebar_width()),
+        },
+        GlobalEntry {
+            key: "sidebar.inbox",
+            changed: |p, v| p.restore != v.restore,
+            build: |h| h.restore().inbox.to_json(),
+        },
+        GlobalEntry {
+            key: "sidebar.organize",
+            changed: |p, v| p.project_state != v.project_state,
+            build: organize_json_of,
+        },
+    ]
 }
 
 /// The window's own rows (Desktop's `opencode.window.<id>.dat` keys) as they stand. The side
 /// panels of sessions with a tab open here are `side` (in the boot record, the first frame
-/// draws them); up to [`SIDE_REST_MAX_SESSIONS`] other sessions' are `side.rest`, read after
+/// draws them); up to `side::SIDE_REST_MAX_SESSIONS` other sessions' are `side.rest`, read after
 /// it, so neither row grows without bound (3,600 sessions made `side.rest` 1.2 MB).
-fn window_keys(host: &dyn RestoreHost) -> [(&'static str, Value); 6] {
+fn window_keys(host: &dyn RestoreHost) -> [(&'static str, Value); 9] {
     let tabs = host.tabs();
     let route = host.route();
-    let hot = |k: &str| tabs.iter().any(|t| t.id == k) || matches!(&route, RestoreRoute::Session { id, .. } if id == k);
+    let hot = |k: &str| {
+        tabs.iter().any(|t| t.id == k)
+            || matches!(&route, RestoreRoute::Session { id, .. } if id == k)
+    };
     [
         ("lastActiveUrl", json!(page_href(host))),
         ("tabs.recent", tabs_recent_json(host)),
         ("side", host.side_json_where(&hot)),
         ("side.rest", side_rest_json(host, &|k| !hot(k))),
-        ("tabs.closed", closed_json(&host.closed_tabs_doc(), &host.restore().unread_closed)),
+        ("browser.tabs", host.browser_tabs_json_where(&hot)),
+        ("browser.tabs.rest", host.browser_tabs_json_where(&|k| !hot(k))),
+        ("browser.tabs.icons", host.browser_tabs_icons_json()),
+        ("tabs.closed", tabs_closed_json(host)),
         ("rune.closedDrafts", host.closed_drafts_json()),
     ]
 }
 
-/// Every window's rows this one shares (Desktop's global `layout` sidebar & `tabsSidebarWidth`,
-/// `sidebar.inbox`, `sidebar.organize`, `sidebar.view`, `sidebar.recent`).
-fn global_keys(host: &dyn RestoreHost) -> [(&'static str, Value); 6] {
-    [
-        ("layout.sidebar", json!({ "opened": host.sidebar_open() })),
-        ("layout.tabsSidebarWidth", json!(host.sidebar_width())),
-        ("sidebar.inbox", host.restore().inbox.to_json_with_cutoffs(host.restore().inbox_server_cutoffs.as_ref())),
-        ("sidebar.organize", organize_json_of(host)),
-        ("sidebar.view", host.sidebar_view_json()),
-        ("sidebar.recent", host.sidebar_recent_json()),
-    ]
+fn global_keys(host: &dyn RestoreHost) -> [(&'static str, Value); 4] {
+    global_entries().map(|e| (e.key, (e.build)(host)))
 }
 
-/// Each draft's document under its tab's key (`draft:<id>`, or the session's server and
-/// route): its text, its mode when it is shell, and the rest of it (`draft_doc`), so a draft
-/// comes back as it was left, empty or not. A draft with nothing in it has none.
-fn drafts_now(host: &dyn RestoreHost) -> HashMap<String, String> {
-    let r = host.restore();
-    let mut drafts: HashMap<String, (String, Mode)> = r.drafts.iter().map(|(k, t)| (k.clone(), (t.clone(), Mode::Normal))).collect();
-    for k in r.parked.keys().chain(r.blobs_pending()) {
-        drafts.entry(k.clone()).or_insert_with(|| (String::new(), Mode::Normal));
-    }
-    for (k, mode) in host.parked_composer_modes() {
-        drafts.entry(k).or_insert_with(|| (String::new(), Mode::Normal)).1 = mode;
-    }
-    let shown_stash = r.shown.as_deref().and_then(|k| host.active_queue_edit_stash(k));
-    if let Some(k) = &r.shown {
-        let entry = match &shown_stash {
-            Some((stash, _, mode)) => (stash.entry.text.clone(), *mode),
-            None => (host.composer().text.clone(), host.composer_mode()),
-        };
-        drafts.insert(k.clone(), entry);
-    }
-    drafts
+/// Records content digests of what stands now as written: the rows read at launch.
+pub(crate) fn note_written(host: &dyn RestoreHost) {
+    let keys: HashMap<_, _> = window_keys(host)
         .into_iter()
-        .filter_map(|(k, (text, mode))| {
-            let parts = if r.shown.as_deref() == Some(k.as_str()) {
-                match &shown_stash {
-                    Some((stash, context, _)) => parked::stash_parts(stash, context),
-                    None => parked::composer_parts(host),
-                }
-            } else {
-                r.parked.get(&k).map(draft_doc::Parts::of)
-            };
-            let v = draft_doc::encode(&text, mode == Mode::Shell, parts, &r.blobs, r.blobs.pending_for(&k))?;
-            Some((draft_tab_key(host, &k).encode(), v))
-        })
-        .collect()
-}
-
-/// Every draft's document as it stands, by tab key: what a closed window keeps (`windows::reopen`).
-pub fn draft_documents(host: &dyn RestoreHost) -> HashMap<String, String> {
-    drafts_now(host)
-}
-
-/// Records what stands now as written: the rows read at launch.
-pub(crate) fn note_written(host: &mut dyn RestoreHost) {
-    let keys: HashMap<&'static str, Value> = window_keys(host).into_iter().chain(global_keys(host)).collect();
-    let drafts = drafts_now(host);
-    let r = host.restore_mut();
-    r.written.keys = keys;
-    r.written.drafts.extend(drafts);
-    r.side_rest_stamp.set(None);
-    r.side_rest_ver.set(None);
+        .chain(global_keys(host))
+        .map(|(k, v)| (k, digest_value(&v)))
+        .collect();
+    let drafts: HashMap<String, Digest> = drafts_now(host)
+        .into_iter()
+        .map(|(k, v)| (k, digest_str(&v)))
+        .collect();
+    let r = host.restore();
+    {
+        let mut written = r.written.borrow_mut();
+        written.keys = keys;
+        written.drafts.extend(drafts);
+    }
+    clear_side_rest_cache(r);
     r.side_deferred.set(false);
     r.drafts_stamp.set(None);
-}
-
-/// The document draft `key`'s words are kept in (none in a window without an id, which keeps
-/// no drafts): the outbox clears it in the same transaction as the prompt's first row.
-pub fn draft_document_of(host: &dyn RestoreHost, key: &str) -> Option<String> {
-    let id = host.window_id();
-    (!id.is_empty()).then(|| opencode_storage::draft_document(id, &draft_tab_key(host, key).encode()))
-}
-
-/// The tab key draft `key` is kept under: a draft tab's, or its session's on its server.
-pub fn draft_tab_key(host: &dyn RestoreHost, key: &str) -> TabKey {
-    if let Some(tab_key) = host.tab_key_by_id(key) {
-        return tab_key;
-    }
-    if key.starts_with("draft_") {
-        return TabKey::draft(key);
-    }
-    let server = match host.route() {
-        RestoreRoute::Session { server, id } if id == key => server,
-        _ => host.current_server(),
-    };
-    TabKey::session(server, key)
+    *r.active_draft_key.borrow_mut() = None;
 }
 
 pub(crate) fn restore_stamp(host: &dyn RestoreHost) -> u64 {
     let mut h = DefaultHasher::new();
     let r = host.restore();
     let composer = host.composer();
-    let shown_stash = r.shown.as_deref().and_then(|k| host.active_queue_edit_stash(k));
+    let shown_stash = r
+        .shown
+        .as_deref()
+        .and_then(|k| host.active_queue_edit_stash(k));
     let (shown_text, shown_mode) = match &shown_stash {
         Some((stash, _, mode)) => (stash.entry.text.as_str(), *mode),
         None => (composer.text.as_str(), host.composer_mode()),
     };
     host.last_project().hash(&mut h);
+    host.hash_route(&mut h);
     (
-        host.route(),
         host.sidebar_open(),
         host.sidebar_width().to_bits(),
         shown_text,
@@ -333,10 +188,10 @@ pub(crate) fn restore_stamp(host: &dyn RestoreHost) -> u64 {
         shown_stash.is_some(),
         host.closed_tabs_stamp(),
         r.inbox,
-        &r.inbox_server_cutoffs,
+        r.drafts.len(),
+        r.shown.as_deref(),
     )
         .hash(&mut h);
-    (r.drafts.len(), r.shown.as_deref()).hash(&mut h);
     // The rest of the shown draft and what the parked ones hold (`draft_doc`).
     (
         composer.range(),
@@ -344,33 +199,41 @@ pub(crate) fn restore_stamp(host: &dyn RestoreHost) -> u64 {
         host.attach_paths().len(),
         host.attach_context().len(),
         host.quote_revision(),
+        r.parked.len(),
+        r.blobs.revision,
+        host.settings_open().then(|| host.settings_page_id()),
+        host.side_stamp(),
+        host.organize_collapsed(),
     )
         .hash(&mut h);
-    (r.parked.len(), r.blobs.revision).hash(&mut h);
-    host.settings_open().then(|| host.settings_page_id()).hash(&mut h);
-    host.side_stamp().hash(&mut h);
-    host.organize_collapsed().hash(&mut h);
+    host.browser_tabs_stamp().hash(&mut h);
     if let Some(expanded) = host.organize_expanded() {
         organize_expanded_sorted(expanded).hash(&mut h);
     }
     if let Some(order) = host.organize_order() {
         order.hash(&mut h);
     }
-    host.sidebar_recent_pins_stamp().hash(&mut h);
-    host.sidebar_view_stamp().hash(&mut h);
     h.finish()
 }
 
 fn save_window_if_changed(host: &mut dyn RestoreHost, key: &'static str, value: Value) {
-    if host.restore().written.keys.get(key) == Some(&value) {
-        return;
+    let digest = digest_value(&value);
+    if host.restore().written.borrow().keys.get(key) != Some(&digest) {
+        doc::save_window_key_owned(host, key, value);
+        host.restore().written.borrow_mut().keys.insert(key, digest);
     }
-    doc::save_window_key(host, key, &value);
-    host.restore_mut().written.keys.insert(key, value);
+}
+
+fn save_window_entries(host: &mut dyn RestoreHost, entries: &[WindowEntry]) {
+    for &WindowEntry(key, build) in entries {
+        let val = build(host);
+        save_window_if_changed(host, key, val);
+    }
 }
 
 fn save_global_if_changed(host: &mut dyn RestoreHost, key: &'static str, value: Value) {
-    if host.restore().written.keys.get(key) == Some(&value) {
+    let digest = digest_value(&value);
+    if host.restore().written.borrow().keys.get(key) == Some(&digest) {
         return;
     }
     match key.split_once('.') {
@@ -387,275 +250,238 @@ fn save_global_if_changed(host: &mut dyn RestoreHost, key: &'static str, value: 
             });
         }
         Some(("layout", sub)) => {
-            let mut slot = Some((sub.to_owned(), value.clone()));
+            let mut slot = Some((sub.to_owned(), value));
             host.storage_update_json(GLOBAL, "layout", &mut |m| {
                 if let Some((k, v)) = slot.take() {
                     m.insert(k, v);
                 }
             });
         }
-        _ => host.storage_set_json(GLOBAL, key, &value),
+        _ => host.storage_set_json_owned(GLOBAL, key, value),
     }
-    host.restore_mut().written.keys.insert(key, value);
+    host.restore().written.borrow_mut().keys.insert(key, digest);
 }
 
-fn sync_all_drafts(host: &mut dyn RestoreHost) {
-    let drafts = drafts_now(host);
-    let gone: Vec<String> = host
-        .restore()
-        .written
-        .drafts
-        .keys()
-        .filter(|k| !drafts.contains_key(*k))
-        .cloned()
-        .collect();
-    for key in gone {
-        host.restore_mut().written.drafts.remove(&key);
-        if let Some(tab) = TabKey::parse(&key) {
-            doc::save_window_draft(host, &tab, None);
-            undo::forget_undo(host, &tab);
-        }
-    }
-    for (key, draft) in drafts {
-        if host.restore().written.drafts.get(&key) == Some(&draft) {
-            continue;
-        }
-        if let Some(tab) = TabKey::parse(&key) {
-            doc::save_window_draft(host, &tab, Some(draft.clone()));
-        }
-        host.restore_mut().written.drafts.insert(key, draft);
-    }
-}
-
-fn sync_active_draft(host: &mut dyn RestoreHost) {
-    let Some(k) = host.restore().shown.clone() else { return };
-    let tab = draft_tab_key(host, &k);
-    let encoded_key = tab.encode();
-    let next = {
-        let r = host.restore();
-        if let Some((stash, context, mode)) = host.active_queue_edit_stash(&k) {
-            let parts = parked::stash_parts(&stash, &context);
-            draft_doc::encode(&stash.entry.text, mode == Mode::Shell, parts, &r.blobs, r.blobs.pending_for(&k))
-        } else {
-            let parts = parked::composer_parts(host);
-            draft_doc::encode(&host.composer().text, host.composer_mode() == Mode::Shell, parts, &r.blobs, r.blobs.pending_for(&k))
-        }
-    };
-    match next {
-        Some(draft) => {
-            if host.restore().written.drafts.get(&encoded_key) != Some(&draft) {
-                doc::save_window_draft(host, &tab, Some(draft.clone()));
-                let r = host.restore_mut();
-                r.written.drafts.insert(encoded_key, draft);
-                r.drafts_stamp.set(None);
-            }
-        }
-        None => {
-            if host.restore().written.drafts.contains_key(&encoded_key) {
-                let r = host.restore_mut();
-                r.written.drafts.remove(&encoded_key);
-                r.drafts_stamp.set(None);
-                doc::save_window_draft(host, &tab, None);
-                undo::forget_undo(host, &tab);
-            }
-        }
-    }
-}
-
-fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: bool) {
-    let prev = host.restore().versions.get();
-    let deferred = host.restore().side_deferred.get();
-    if prev == Some(v) && (!deferred || (!now && host.side_resizing())) {
-        return;
-    }
-    if host.restore().exit_route_ver.get() != Some(v.route) {
+fn sync_exit_route_if_changed(host: &mut dyn RestoreHost, route_ver: u64) {
+    if host.restore().exit_route_ver.get() != Some(route_ver) {
         let active = host.active_session_id().map(str::to_owned);
         host.set_active_exit_session(active.as_deref());
-        host.restore().exit_route_ver.set(Some(v.route));
+        host.restore().exit_route_ver.set(Some(route_ver));
     }
+}
+
+fn step_cell<T: Copy, E, F>(cell: &Cell<T>, event: E, step: fn(&mut T, E) -> F) -> F {
+    let mut state = cell.get();
+    let effect = step(&mut state, event);
+    cell.set(state);
+    effect
+}
+
+fn mark_debounce_flushed(r: &crate::Restore) {
+    RouteDraftDebounce::reset(&r.route_draft_debounce);
+    r.reset_draft_debounce();
+    step_cell(&r.debounce, PersistDebounceEvent::Flushed, PersistDebounce::step);
+}
+
+fn route_recent_key(v: RestoreVersions) -> [u64; 9] {
+    [v.route, v.tabs, v.home_return, v.home_state, v.settings_screen, v.settings_pages, v.sessions, v.checkout, v.launch]
+}
+
+fn composer_key(v: RestoreVersions) -> (u64, u64, u64, u64) {
+    (v.composer, v.attach, v.quote, v.add_menu)
+}
+
+fn full_drafts_key(v: RestoreVersions) -> (u64, u64, u64, u64, bool) {
+    (v.parked_drafts, v.tabs, v.route, v.checkout, v.hydrated)
+}
+
+fn full_drafts_changed(a: RestoreVersions, b: RestoreVersions) -> bool {
+    (a.parked_drafts, a.tabs, a.route, a.checkout) != (b.parked_drafts, b.tabs, b.route, b.checkout)
+}
+
+/// Clears the cached `written` digest for window row `key` when an off-UI native writer
+/// supersedes the boot-recorded digest, so synchronous shutdown flushes never skip writing.
+pub fn clear_written_window_key(host: &dyn RestoreHost, key: &'static str) {
+    host.restore().written.borrow_mut().keys.remove(key);
+}
+
+fn poll_restore_versioned_before_side(
+    host: &mut dyn RestoreHost,
+    prev: Option<RestoreVersions>,
+    v: RestoreVersions,
+    deferred: bool,
+    now: bool,
+) -> bool {
+    if prev == Some(v) && (!deferred || (!now && host.side_resizing())) {
+        return false;
+    }
+    sync_exit_route_if_changed(host, v.route);
     if !host.persists() {
         host.restore().versions.set(Some(v));
-        return;
+        return false;
     }
-    let route_recent_dirty = prev.is_none_or(|p| {
-        p.route != v.route
-            || p.tabs != v.tabs
-            || p.home_return != v.home_return
-            || p.home_state != v.home_state
-            || p.settings_screen != v.settings_screen
-            || p.settings_pages != v.settings_pages
-            || p.sessions != v.sessions
-            || p.checkout != v.checkout
-            || p.launch != v.launch
-    });
-    if route_recent_dirty {
-        let url = json!(page_href(host));
-        let recent = tabs_recent_json(host);
-        save_window_if_changed(host, "lastActiveUrl", url);
-        save_window_if_changed(host, "tabs.recent", recent);
+    if prev.is_none_or(|p| route_recent_key(p) != route_recent_key(v)) {
+        save_window_entries(
+            host,
+            &[
+                WindowEntry("lastActiveUrl", |h| json!(page_href(h))),
+                WindowEntry("tabs.recent", tabs_recent_json),
+            ],
+        );
     }
-    let side_or_hydration = prev.is_none_or(|p| p.side != v.side || p.hydrated != v.hydrated);
-    let hot_inputs_changed = prev.is_none_or(|p| p.tabs != v.tabs || p.route != v.route);
-    if deferred || side_or_hydration || hot_inputs_changed {
-        if !now && host.side_resizing() {
-            let r = host.restore();
-            r.side_deferred.set(true);
-            if !v.hydrated || prev.is_none_or(|p| !p.hydrated) {
-                r.side_rest_stamp.set(None);
-                r.side_rest_ver.set(None);
-            }
-        } else {
-            let tabs = host.tabs();
-            let route = host.route();
-            let ids = hot_side_ids(&tabs, &route);
-            let hash = hash_hot_ids(&ids);
-            let hot_changed = host.restore().hot_side_hash.get() != Some(hash);
-            if deferred || side_or_hydration || hot_changed {
-                let is_hot = |k: &str| ids.binary_search(&k).is_ok();
-                let side = host.side_json_where(&is_hot);
-                save_window_if_changed(host, "side", side);
-                if v.hydrated {
-                    let is_rest = |k: &str| !is_hot(k);
-                    let newly_hydrated = prev.is_none_or(|p| !p.hydrated);
-                    let snap = host.take_side_resize_only(&is_hot);
-                    let resize_only_ok = !newly_hydrated
-                        && !hot_changed
-                        && host.restore().side_rest_stamp.get().is_some()
-                        && snap.zip(host.restore().side_rest_ver.get()).is_some_and(|((cv, cb, all_hot), (pv, pb))| {
-                            all_hot && cv.checked_sub(pv).is_some_and(|dv| cb.checked_sub(pb) == Some(dv))
-                        });
-                    if resize_only_ok {
-                        if let Some((cv, cb, _)) = snap {
-                            host.restore().side_rest_ver.set(Some((cv, cb)));
-                        }
-                    } else {
-                        // `side_stamp_where(&is_rest)` filters `sessions` by `!is_hot(k)`, so any session
-                        // with persisted panel state moving into or out of `hot` alters the kept count and
-                        // digest; sessions absent from `sessions` do not affect `to_json_where(&is_rest)`.
-                        let rest_stamp = host.side_stamp_where(&is_rest);
-                        let rest_matches = !newly_hydrated
-                            && rest_stamp.is_some()
-                            && host.restore().side_rest_stamp.get() == rest_stamp;
-                        if !rest_matches {
-                            let side_rest = side_rest_json(host, &is_rest);
-                            save_window_if_changed(host, "side.rest", side_rest);
-                            host.restore().side_rest_stamp.set(rest_stamp);
-                        }
-                        host.restore().side_rest_ver.set(rest_stamp.and(snap.map(|(cv, cb, _)| (cv, cb))));
-                    }
-                } else {
-                    host.restore().side_rest_stamp.set(None);
-                    host.restore().side_rest_ver.set(None);
-                }
-                host.restore().hot_side_hash.set(Some(hash));
-            }
-            host.restore().side_deferred.set(false);
-        }
-    }
+    true
+}
+
+fn poll_restore_versioned_after_side(
+    host: &mut dyn RestoreHost,
+    prev: Option<RestoreVersions>,
+    v: RestoreVersions,
+    now: bool,
+) {
+    sync_browser_tabs_restore(host, prev, v, now);
     // `unread_closed` only changes during `restore_ui` / `hydrate_restore`, both of which
     // invalidate `versions` to `None`.
     if v.hydrated && prev.is_none_or(|p| !p.hydrated || p.closed != v.closed) {
-        let closed = closed_json(&host.closed_tabs_doc(), &host.restore().unread_closed);
-        let drafts = host.closed_drafts_json();
-        save_window_if_changed(host, "tabs.closed", closed);
-        save_window_if_changed(host, "rune.closedDrafts", drafts);
+        save_window_entries(
+            host,
+            &[
+                WindowEntry("tabs.closed", tabs_closed_json),
+                WindowEntry("rune.closedDrafts", |h| h.closed_drafts_json()),
+            ],
+        );
     }
-    if prev.is_none_or(|p| p.sidebar_open != v.sidebar_open) {
-        let opened = json!({ "opened": host.sidebar_open() });
-        save_global_if_changed(host, "layout.sidebar", opened);
-    }
-    if prev.is_none_or(|p| p.sidebar_w != v.sidebar_w) {
-        let width = json!(host.sidebar_width());
-        save_global_if_changed(host, "layout.tabsSidebarWidth", width);
-    }
-    if prev.is_none_or(|p| p.restore != v.restore) {
-        let inbox = {
-            let r = host.restore();
-            r.inbox.to_json_with_cutoffs(r.inbox_server_cutoffs.as_ref())
-        };
-        save_global_if_changed(host, "sidebar.inbox", inbox);
-    }
-    if prev.is_none_or(|p| p.project_state != v.project_state) {
-        let organize = organize_json_of(host);
-        let view = host.sidebar_view_json();
-        let recent = host.sidebar_recent_json();
-        save_global_if_changed(host, "sidebar.organize", organize);
-        save_global_if_changed(host, "sidebar.view", view);
-        save_global_if_changed(host, "sidebar.recent", recent);
+    for entry in global_entries() {
+        if prev.is_none_or(|p| (entry.changed)(p, v)) {
+            let val = (entry.build)(host);
+            save_global_if_changed(host, entry.key, val);
+        }
     }
     // Force a full sync on hydration transitions (`Loading -> Done` calls `take_drafts` without
     // calling `invalidate_stamp`, overwriting `written.drafts` for skipped in-memory keys).
     let hydrated_changed = prev.is_none_or(|p| p.hydrated != v.hydrated);
-    let full_drafts = hydrated_changed
-        || prev.is_none_or(|p| p.restore != v.restore || p.tabs != v.tabs || p.route != v.route || p.checkout != v.checkout);
-    let active_draft = prev.is_some_and(|p| {
-        p.composer != v.composer || p.attach != v.attach || p.quote != v.quote || p.add_menu != v.add_menu
-    });
-    if full_drafts {
-        let stamp = drafts_stamp(host);
-        let matches = !hydrated_changed && stamp.is_some() && host.restore().drafts_stamp.get() == stamp;
-        if !matches {
-            sync_all_drafts(host);
-            host.restore().drafts_stamp.set(stamp);
-        }
-    } else if active_draft {
-        sync_active_draft(host);
+    if hydrated_changed || prev.is_none_or(|p| full_drafts_changed(p, v)) {
+        sync_all_drafts_stamped(host, hydrated_changed);
+    } else if prev.is_some_and(|p| composer_key(p) != composer_key(v)) {
+        sync_active_draft(host, (v.tabs, v.route, v.checkout));
     }
     // Re-read after our own `written` writes so recording the stamp via `Cell` settles next poll.
     let after = host.restore_versions();
     let r = host.restore();
     r.versions.set(after);
-    r.full_drafts_ver.set(after.map(|a| (a.restore, a.tabs, a.route, a.checkout, a.hydrated)));
+    r.full_drafts_ver.set(after.map(full_drafts_key));
+    r.last_seen_route.set(after.map(|a| a.route));
+    r.last_seen_hot_ver.set(after.map(|a| (a.tabs, a.route)));
+    RouteDraftDebounce::reset(&r.route_draft_debounce);
+    r.reset_draft_debounce();
 }
 
-/// Journals typed composer draft edits and deletions immediately while layout/tab/side rows wait
-/// for [`PersistDebounce`], so a process kill never loses typed words or resurrects deleted text.
-fn flush_drafts_immediate(
+fn poll_restore_versioned(host: &mut dyn RestoreHost, v: RestoreVersions, now: bool) {
+    let prev = host.restore().versions.get();
+    let deferred = host.restore().side_deferred.get();
+    if !poll_restore_versioned_before_side(host, prev, v, deferred, now) {
+        return;
+    }
+    sync_side_restore(host, prev, v, deferred, now);
+    poll_restore_versioned_after_side(host, prev, v, now);
+}
+
+fn poll_restore_versioned_side(host: &mut dyn RestoreSideHost, v: RestoreVersions, now: bool) {
+    let prev = host.restore().versions.get();
+    let force_side = host.restore().side_deferred.get()
+        || host.has_aborted_side_writes()
+        || (now && host.has_pending_side_writes());
+    if !poll_restore_versioned_before_side(host.as_restore_host_mut(), prev, v, force_side, now) {
+        return;
+    }
+    sync_side_restore_native(host, prev, v, force_side, now);
+    poll_restore_versioned_after_side(host.as_restore_host_mut(), prev, v, now);
+}
+
+/// Debounces active-composer draft journaling (200 ms settle / 1.0 s max wait) and coalesces
+/// route-switch-driven draft stamps (250 ms), while route switches, submits, blur/hide, close,
+/// quit, and `pagehide` flush immediately.
+fn flush_drafts_debounced(
     host: &mut dyn RestoreHost,
     v: &mut RestoreVersions,
     persisted: &mut Option<RestoreVersions>,
+    now: f64,
+    tx: &mut rune::Tx,
 ) {
+    let prev_seen_route = host.restore().last_seen_route.replace(Some(v.route));
     let Some(mut prev) = *persisted else { return };
     if prev.hydrated != v.hydrated {
         return;
     }
-    let full_key = (v.restore, v.tabs, v.route, v.checkout, v.hydrated);
-    let full_dirty = (prev.restore != v.restore
-        || prev.tabs != v.tabs
-        || prev.route != v.route
-        || prev.checkout != v.checkout)
-        && host.restore().full_drafts_ver.get() != Some(full_key);
-    let active_dirty = prev.composer != v.composer
-        || prev.attach != v.attach
-        || prev.quote != v.quote
-        || prev.add_menu != v.add_menu;
-    if !full_dirty && !active_dirty {
-        return;
+    let full_dirty = draft_dirty(host.restore(), prev, (v.parked_drafts, v.tabs, v.route, v.checkout), v.hydrated);
+    if !full_dirty {
+        if !step_active_draft_debounce(host.restore(), prev, composer_key(*v), now, || host.active_server(), tx) {
+            return;
+        }
+    } else if prev_seen_route.is_some_and(|r| r != v.route) || host.restore().route_draft_debounce.get().is_pending() {
+        host.restore().reset_draft_debounce();
+        let event = RouteDraftDebounceEvent::RouteDirty { route: v.route, composer: composer_key(*v), now };
+        match step_cell(&host.restore().route_draft_debounce, event, RouteDraftDebounce::step) {
+            RouteDraftDebounceEffect::Skip => return,
+            RouteDraftDebounceEffect::WakeAt(at) => { tx.wake_at(at); return; }
+            RouteDraftDebounceEffect::FlushNow => {}
+        }
+    } else {
+        let r = host.restore();
+        RouteDraftDebounce::reset(&r.route_draft_debounce);
+        r.reset_draft_debounce();
     }
     let restore_was_clean = prev.restore == v.restore;
     if full_dirty {
-        let stamp = drafts_stamp(host);
-        if stamp.is_none() || host.restore().drafts_stamp.get() != stamp {
-            sync_all_drafts(host);
-            host.restore().drafts_stamp.set(stamp);
-        }
+        sync_all_drafts_stamped(host, false);
     } else {
-        sync_active_draft(host);
+        sync_active_draft(host, (v.tabs, v.route, v.checkout));
     }
-    if let Some(after) = host.restore_versions() {
-        *v = after;
-    }
-    prev.composer = v.composer;
-    prev.attach = v.attach;
-    prev.quote = v.quote;
-    prev.add_menu = v.add_menu;
+    *v = host.restore_versions().unwrap_or(*v);
+    (prev.composer, prev.attach, prev.quote, prev.add_menu) = composer_key(*v);
     if restore_was_clean {
         prev.restore = v.restore;
     }
     let r = host.restore();
-    r.full_drafts_ver.set(Some((v.restore, v.tabs, v.route, v.checkout, v.hydrated)));
+    r.reset_draft_debounce();
+    r.full_drafts_ver.set(Some(full_drafts_key(*v)));
     r.versions.set(Some(prev));
     *persisted = Some(prev);
+}
+
+fn draft_dirty(r: &crate::Restore, prev: RestoreVersions, full: (u64, u64, u64, u64), hydrated: bool) -> bool {
+    (prev.parked_drafts, prev.tabs, prev.route, prev.checkout) != full
+        && r.full_drafts_ver.get() != Some((full.0, full.1, full.2, full.3, hydrated))
+}
+
+/// Steps `DraftPersistDebounce` when `!full_dirty`; returns `true` only on `FlushNow`
+/// (leaving `draft_debounce` pending until the caller flushes and resets it).
+fn step_active_draft_debounce(
+    r: &crate::Restore, prev: RestoreVersions, composer: (u64, u64, u64, u64),
+    now: f64, server: impl FnOnce() -> opencode_kit::servers::ServerKey, tx: &mut rune::Tx,
+) -> bool {
+    RouteDraftDebounce::reset(&r.route_draft_debounce);
+    if composer_key(prev) == composer { r.reset_draft_debounce(); return false; }
+    if !r.draft_debounce.get().is_pending() { *r.pending_draft_server.borrow_mut() = Some(server()); }
+    let mut state = r.draft_debounce.get();
+    match state.step(DraftPersistDebounceEvent::Dirty { composer, now }) {
+        DraftPersistDebounceEffect::Skip => { r.draft_debounce.set(state); false }
+        DraftPersistDebounceEffect::WakeAt(at) => { r.draft_debounce.set(state); tx.wake_at_key(DRAFT_PERSIST_WAKE_KEY, at); false }
+        DraftPersistDebounceEffect::FlushNow => { tx.cancel_wake(DRAFT_PERSIST_WAKE_KEY); true }
+    }
+}
+
+/// Arms `DraftPersistDebounce` for a retained same-route composer edit without polling.
+/// Returns `true` only when the 1.0 s max-wait ceiling elapsed (`draft_debounce` stays pending
+/// for [`flush_pending_active_draft`]); schedules a keyed next-frame wake on transition edge cases.
+pub fn arm_draft_persist(
+    r: &crate::Restore, composer: (u64, u64, u64, u64), full: (u64, u64, u64, u64),
+    server: &opencode_kit::servers::ServerKey, now: f64, tx: &mut rune::Tx,
+) -> bool {
+    let Some(prev) = r.versions.get().filter(|p| {
+        p.hydrated == r.hydrated() && now.is_finite()
+            && r.last_seen_route.get() == Some(full.2) && !draft_dirty(r, *p, full, p.hydrated)
+    }) else { tx.wake_after_key(DRAFT_PERSIST_WAKE_KEY, std::time::Duration::ZERO); return false; };
+    step_active_draft_debounce(r, prev, composer, now, || server.clone(), tx)
 }
 
 /// Scheduled per-frame persistence tick: debounces expensive layout/tab/`side`/`side.rest`
@@ -663,46 +489,215 @@ fn flush_drafts_immediate(
 /// draft edits and deletions, crash-recovery route tracking, and draft blob uploads immediately.
 /// Window hide, close (`save_on_close`), and quit (`save_on_quit`) call [`poll_restore_now`].
 pub fn poll_restore_debounced(host: &mut dyn RestoreHost, now: f64, tx: &mut rune::Tx) {
+    let versions = host.restore_versions();
+    let _ = poll_restore_debounced_with(host, now, tx, versions);
+}
+
+enum DebouncedOutcome {
+    Done(Option<RestoreVersions>),
+    Flush(RestoreVersions),
+}
+
+fn prepare_debounced_restore(
+    host: &mut dyn RestoreHost,
+    now: f64,
+    tx: &mut rune::Tx,
+    mut versions: Option<RestoreVersions>,
+) -> DebouncedOutcome {
     let persists = host.persists();
     let mut polled_blobs = false;
-    if persists && host.restore().blobs.has_arrived() {
-        draft_doc::poll_draft_files(host);
+    if persists
+        && (host.restore().blobs.has_arrived() || host.restore().blobs.has_deferred_queue_edit())
+    {
+        if draft_doc::poll_draft_files(host) {
+            host.restore().note_parked_drafts_changed();
+        }
         polled_blobs = true;
+        versions = host.restore_versions();
     }
-    let Some(mut v) = host.restore_versions() else {
+    let Some(mut v) = versions else {
         poll_restore(host);
-        return;
+        return DebouncedOutcome::Done(None);
     };
-    if host.restore().exit_route_ver.get() != Some(v.route) {
-        let active = host.active_session_id().map(str::to_owned);
-        host.set_active_exit_session(active.as_deref());
-        host.restore().exit_route_ver.set(Some(v.route));
-    }
+    sync_exit_route_if_changed(host, v.route);
     if !persists {
         let r = host.restore();
         r.versions.set(Some(v));
-        let mut debounce = r.debounce.get();
-        let _ = debounce.step(PersistDebounceEvent::Flushed);
-        r.debounce.set(debounce);
-        return;
+        r.last_seen_route.set(Some(v.route));
+        mark_debounce_flushed(r);
+        return DebouncedOutcome::Done(Some(v));
     }
+    note_hot_versions(host, v);
     let mut persisted = host.restore().versions.get();
-    if !polled_blobs && persisted.is_none_or(|p| p.attach != v.attach || p.restore != v.restore) {
-        draft_doc::poll_draft_files(host);
-        if let Some(next_v) = host.restore_versions() {
-            v = next_v;
+    if !polled_blobs && persisted.is_none_or(|p| p.attach != v.attach || p.parked_drafts != v.parked_drafts) {
+        if draft_doc::poll_draft_files(host) {
+            host.restore().note_parked_drafts_changed();
+        }
+        v = host.restore_versions().unwrap_or(v);
+    }
+    flush_drafts_debounced(host, &mut v, &mut persisted, now, tx);
+    let debounce_current = if host.restore().draft_debounce.get().is_pending()
+        && let Some(p) = persisted
+    {
+        RestoreVersions { composer: p.composer, attach: p.attach, quote: p.quote, add_menu: p.add_menu, ..v }
+    } else {
+        v
+    };
+    let deferred_ready = host.restore().side_deferred.get() && !host.side_resizing();
+    let event = PersistDebounceEvent::Poll {
+        current: debounce_current,
+        persisted,
+        deferred_ready,
+        busy: host.persist_frame_busy(),
+        now,
+    };
+    match step_cell(&host.restore().debounce, event, PersistDebounce::step) {
+        PersistDebounceEffect::Skip => DebouncedOutcome::Done(Some(v)),
+        PersistDebounceEffect::WakeAt(at) => {
+            tx.wake_at(at);
+            DebouncedOutcome::Done(Some(v))
+        }
+        PersistDebounceEffect::FlushNow => DebouncedOutcome::Flush(v),
+    }
+}
+
+fn poll_restore_debounced_with(
+    host: &mut dyn RestoreHost,
+    now: f64,
+    tx: &mut rune::Tx,
+    versions: Option<RestoreVersions>,
+) -> Option<RestoreVersions> {
+    match prepare_debounced_restore(host, now, tx, versions) {
+        DebouncedOutcome::Done(v) => v,
+        DebouncedOutcome::Flush(v) => {
+            poll_restore_versioned(host, v, false);
+            host.restore_versions()
         }
     }
-    flush_drafts_immediate(host, &mut v, &mut persisted);
-    let deferred_ready = host.restore().side_deferred.get() && !host.side_resizing();
-    let mut debounce = host.restore().debounce.get();
-    let effect = debounce.step(PersistDebounceEvent::Poll { current: v, persisted, deferred_ready, now });
-    host.restore().debounce.set(debounce);
-    match effect {
-        PersistDebounceEffect::Skip => {}
-        PersistDebounceEffect::WakeAt(at) => tx.wake_at(at),
-        PersistDebounceEffect::FlushNow => poll_restore_versioned(host, v, false),
+}
+
+fn persist_tick_is_clean(host: &dyn RestoreHost, versions: Option<RestoreVersions>) -> bool {
+    let r = host.restore();
+    versions.is_some_and(|v| {
+        r.versions.get() == Some(v)
+            && r.exit_route_ver.get() == Some(v.route)
+            && r.last_seen_route.get() == Some(v.route)
+    }) && !r.blobs.has_arrived()
+        && !r.blobs.has_deferred_queue_edit()
+        && !r.side_deferred.get()
+        && matches!(r.debounce.get(), PersistDebounce::Clean)
+        && !r.route_draft_debounce.get().is_pending()
+        && !r.draft_debounce.get().is_pending()
+}
+
+/// Scheduled per-frame persistence, preview, and offline-copy tick sharing one
+/// [`RestoreHost::restore_versions`] read and short-circuiting cleanly when hydrated state,
+/// debounces, and blob queues are idle.
+pub fn poll_persist_tick(
+    host: &mut dyn RestoreHost,
+    now: f64,
+    tx: &mut rune::Tx,
+    is_settings: bool,
+) -> bool {
+    let mut versions = host.restore_versions();
+    if !is_settings && !persist_tick_is_clean(host, versions) {
+        versions = poll_restore_debounced_with(host, now, tx, versions);
     }
+    crate::preview::poll_preview_with(host, false, versions);
+    crate::copies::poll_copies(host, tx)
+}
+
+/// Returns `true` when any draft attachment blob read has arrived or a deferred queue-edit
+/// reconciliation is pending on `r`.
+#[inline]
+pub fn has_pending_restore_blobs(r: &crate::Restore) -> bool {
+    r.blobs.has_arrived() || r.blobs.has_deferred_queue_edit()
+}
+
+/// Returns `Some(next_due_clock)` when `host`'s restore, preview, and copy persistence state is
+/// settled (or waiting strictly on a known monotonic debounce deadline `> now`) with zero pending
+/// blob/copy/side work, so clean-epoch `restore.persist` ticks with `now < next_due_clock` can
+/// return `false` in O(1) without building `restore_versions()` or probing transcripts.
+pub fn clean_tick_next_due(
+    host: &dyn RestoreSideHost,
+    now: f64,
+    is_settings: bool,
+) -> Option<f64> {
+    if !now.is_finite() {
+        return None;
+    }
+    let r = host.restore();
+    if (!is_settings && (!r.hydrated() || r.versions.get().is_none()))
+        || has_pending_restore_blobs(r)
+        || r.side_deferred.get()
+        || r.copies.has_pending()
+        || r.copies.has_deferred()
+        || host.has_aborted_side_writes()
+    {
+        return None;
+    }
+    fn tighten(next_due: &mut f64, now: f64, limit: f64) -> Option<()> {
+        if !limit.is_finite() || now >= limit { return None; }
+        *next_due = next_due.min(limit);
+        Some(())
+    }
+    let mut next_due = f64::INFINITY;
+    if !is_settings {
+        if let PersistDebounce::Pending { due, wake_armed, .. } = r.debounce.get() {
+            tighten(&mut next_due, now, due.min(wake_armed) - 1e-5)?;
+        }
+        if let RouteDraftDebounce::Pending { due, wake_armed, .. } = r.route_draft_debounce.get() {
+            tighten(&mut next_due, now, due.min(wake_armed) - 1e-5)?;
+        }
+        if let DraftPersistDebounce::Pending { due, wake_armed, .. } = r.draft_debounce.get() {
+            tighten(&mut next_due, now, due.min(wake_armed) - 1e-5)?;
+        }
+    }
+    match r.preview_debounce.get() {
+        PreviewRouteDebounce::Unseen => return None,
+        PreviewRouteDebounce::Settled { .. } => {}
+        PreviewRouteDebounce::Waiting { due, .. } => tighten(&mut next_due, now, due - 2e-4)?,
+    }
+    Some(next_due)
+}
+
+/// Like [`poll_persist_tick`], using [`RestoreSideHost`] for zero-`Value` native `SideState`
+/// persistence, off-UI `SideSnapshot` serialization, and liveness-cached preview polling.
+pub fn poll_persist_tick_side(
+    host: &mut dyn RestoreSideHost,
+    now: f64,
+    tx: &mut rune::Tx,
+    is_settings: bool,
+) -> bool {
+    let mut versions = host.restore_versions();
+    let aborted_side = !is_settings && host.has_aborted_side_writes();
+    if !is_settings && (!persist_tick_is_clean(host.as_restore_host(), versions) || aborted_side) {
+        versions = match prepare_debounced_restore(host.as_restore_host_mut(), now, tx, versions) {
+            DebouncedOutcome::Done(Some(v)) if aborted_side && !host.side_resizing() => {
+                poll_restore_versioned_side(host, v, false);
+                host.restore_versions()
+            }
+            DebouncedOutcome::Done(v) => v,
+            DebouncedOutcome::Flush(v) => {
+                poll_restore_versioned_side(host, v, false);
+                host.restore_versions()
+            }
+        };
+    }
+    crate::preview::poll_preview_with_side(host, false, versions);
+    crate::copies::poll_copies(host.as_restore_host_mut(), tx)
+}
+
+/// Immediate or forced persistence using [`RestoreSideHost`]'s native `SideState` boundary.
+pub fn poll_restore_side(host: &mut dyn RestoreSideHost, now: bool) {
+    mark_debounce_flushed(host.restore());
+    if host.persists() && draft_doc::poll_draft_files(host.as_restore_host_mut()) {
+        host.restore().note_parked_drafts_changed();
+    }
+    if let Some(v) = host.restore_versions() {
+        return poll_restore_versioned_side(host, v, now);
+    }
+    poll_restore_mode(host.as_restore_host_mut(), now);
 }
 
 /// Immediate persistence check respecting active panel resize drags. Callers outside the
@@ -719,23 +714,20 @@ pub fn poll_restore_now(host: &mut dyn RestoreHost) {
 }
 
 fn poll_restore_mode(host: &mut dyn RestoreHost, now: bool) {
-    let mut debounce = host.restore().debounce.get();
-    let _ = debounce.step(PersistDebounceEvent::Flushed);
-    host.restore().debounce.set(debounce);
-    if host.persists() {
-        draft_doc::poll_draft_files(host);
+    mark_debounce_flushed(host.restore());
+    if host.persists() && draft_doc::poll_draft_files(host) {
+        host.restore().note_parked_drafts_changed();
     }
     if let Some(v) = host.restore_versions() {
-        poll_restore_versioned(host, v, now);
-        return;
+        return poll_restore_versioned(host, v, now);
     }
     let route = host.route();
     host.set_active_exit_session(route.session_id());
     let stamp = restore_stamp(host);
-    if host.restore().stamp == Some(stamp) {
+    if host.restore().stamp.get() == Some(stamp) {
         return;
     }
-    host.restore_mut().stamp = Some(stamp);
+    host.restore().stamp.set(Some(stamp));
     if !host.persists() {
         return;
     }
@@ -743,10 +735,9 @@ fn poll_restore_mode(host: &mut dyn RestoreHost, now: bool) {
     for (key, value) in window_keys(host) {
         // The closed tabs and the other sessions' panels on disk aren't in memory until the
         // window is hydrated.
-        if matches!(key, "tabs.closed" | "rune.closedDrafts" | "side.rest") && !is_hydrated {
-            continue;
+        if is_hydrated || !matches!(key, "tabs.closed" | "rune.closedDrafts" | "side.rest" | "browser.tabs.rest" | "browser.tabs.icons") {
+            save_window_if_changed(host, key, value);
         }
-        save_window_if_changed(host, key, value);
     }
     for (key, value) in global_keys(host) {
         save_global_if_changed(host, key, value);
@@ -756,14 +747,26 @@ fn poll_restore_mode(host: &mut dyn RestoreHost, now: bool) {
 
 /// `tabs.closed`, as the window keeps it, with the entries this build can't read after its own.
 pub(crate) fn closed_json(closed: &[ClosedTab], unread: &[Value]) -> Value {
-    closed.iter().map(ClosedTab::to_json).chain(unread.iter().cloned()).collect()
+    closed
+        .iter()
+        .map(ClosedTab::to_json)
+        .chain(unread.iter().cloned())
+        .collect()
 }
 
 fn organize_json_of(host: &dyn RestoreHost) -> Value {
     let expanded_map: serde_json::Map<String, Value> = host
         .organize_expanded()
-        .map(|set| organize_expanded_sorted(set).into_iter().map(|k| (k.clone(), Value::Bool(true))).collect())
+        .map(|set| {
+            organize_expanded_sorted(set)
+                .into_iter()
+                .map(|k| (k.clone(), Value::Bool(true)))
+                .collect()
+        })
         .unwrap_or_default();
-    let order = host.organize_order().map(|o| json!(o)).unwrap_or_else(|| json!({}));
+    let order = host
+        .organize_order()
+        .map(|o| json!(o))
+        .unwrap_or_else(|| json!({}));
     json!({ "projectsCollapsed": host.organize_collapsed(), "expanded": expanded_map, "order": order })
 }

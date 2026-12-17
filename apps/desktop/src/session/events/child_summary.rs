@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use opencode_kit::model::{Assistant, Message, Part, Transcript};
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::App;
@@ -86,32 +87,68 @@ impl EventPreCheck {
                 Some((msg_at, a)) => PreDetail::TextStarted { msg_at, parts_len: a.parts.len() },
                 None => PreDetail::Fallback,
             },
-            "session.text.delta" => match find_tail_assistant(t, data) {
-                Some((msg_at, a)) => {
-                    let ordinal = data["ordinal"].as_u64().map(|o| o as usize);
-                    let part_idx = text_slot(&a.parts, ordinal).or_else(|| text_slot(&a.parts, None));
-                    match part_idx.and_then(|k| a.parts.get(k)) {
-                        Some(Part::Text { text }) => {
-                            let (was_nonempty, first_line_settled) = text_line_state_bounded(text);
-                            PreDetail::TextDelta {
-                                msg_at,
-                                parts_len: a.parts.len(),
-                                open: a.completed.is_none(),
-                                was_nonempty,
-                                first_line_settled,
-                            }
-                        }
-                        _ => PreDetail::Fallback,
-                    }
-                }
-                None => PreDetail::Fallback,
-            },
+            "session.text.delta" => {
+                let ordinal = data["ordinal"].as_u64().map(|o| o as usize);
+                text_delta_detail(find_tail_assistant(t, data), ordinal)
+            }
             _ => PreDetail::Fallback,
         };
         Self { len_before, cold_before, detail }
     }
 
+    /// Zero-DOM pre-check for typed `session.text.delta` / `session.reasoning.delta`.
+    pub(super) fn before_delta(
+        t: &Transcript,
+        mid: &str,
+        want_text: bool,
+        ordinal: Option<usize>,
+    ) -> Self {
+        let len_before = t.messages.len();
+        let cold_before = t.cold_chunks().len();
+        let detail = if want_text {
+            text_delta_detail(find_tail_assistant_by_id(t, mid), ordinal)
+        } else {
+            PreDetail::AlwaysInvariant
+        };
+        Self { len_before, cold_before, detail }
+    }
+
+    /// Zero-DOM pre-check for typed `session.{text,reasoning}.{started,ended}`.
+    pub(super) fn before_part_lifecycle(
+        t: &Transcript,
+        mid: &str,
+        is_text: bool,
+        is_ended: bool,
+    ) -> Self {
+        let len_before = t.messages.len();
+        let cold_before = t.cold_chunks().len();
+        let detail = if !is_text {
+            PreDetail::AlwaysInvariant
+        } else if !is_ended {
+            match find_tail_assistant_by_id(t, mid) {
+                Some((msg_at, a)) => PreDetail::TextStarted { msg_at, parts_len: a.parts.len() },
+                None => PreDetail::Fallback,
+            }
+        } else {
+            PreDetail::Fallback
+        };
+        Self { len_before, cold_before, detail }
+    }
+
     pub(super) fn after(self, _ty: &str, data: &Value, dirty: Option<usize>, t: &Transcript) -> SummaryImpact {
+        self.after_with_delta(dirty, t, || data["delta"].as_str().unwrap_or(""))
+    }
+
+    pub(super) fn after_delta(self, delta: &str, dirty: Option<usize>, t: &Transcript) -> SummaryImpact {
+        self.after_with_delta(dirty, t, || delta)
+    }
+
+    fn after_with_delta<'a>(
+        self,
+        dirty: Option<usize>,
+        t: &Transcript,
+        delta: impl FnOnce() -> &'a str,
+    ) -> SummaryImpact {
         let Some(at) = dirty else {
             return SummaryImpact::None;
         };
@@ -147,8 +184,7 @@ impl EventPreCheck {
                 if first_line_settled {
                     return SummaryImpact::None;
                 }
-                let delta = data["delta"].as_str().unwrap_or("");
-                if !was_nonempty && !has_non_whitespace(delta) {
+                if !was_nonempty && !has_non_whitespace(delta()) {
                     return SummaryImpact::None;
                 }
                 if open && was_nonempty {
@@ -160,8 +196,31 @@ impl EventPreCheck {
     }
 }
 
+fn text_delta_detail(tail: Option<(usize, &Assistant)>, ordinal: Option<usize>) -> PreDetail {
+    let Some((msg_at, a)) = tail else {
+        return PreDetail::Fallback;
+    };
+    let part_idx = text_slot(&a.parts, ordinal).or_else(|| text_slot(&a.parts, None));
+    match part_idx.and_then(|k| a.parts.get(k)) {
+        Some(Part::Text { text }) => {
+            let (was_nonempty, first_line_settled) = text.with_str(text_line_state_bounded);
+            PreDetail::TextDelta {
+                msg_at,
+                parts_len: a.parts.len(),
+                open: a.completed.is_none(),
+                was_nonempty,
+                first_line_settled,
+            }
+        }
+        _ => PreDetail::Fallback,
+    }
+}
+
 fn find_tail_assistant<'a>(t: &'a Transcript, data: &Value) -> Option<(usize, &'a Assistant)> {
-    let mid = data["assistantMessageID"].as_str()?;
+    find_tail_assistant_by_id(t, data["assistantMessageID"].as_str()?)
+}
+
+fn find_tail_assistant_by_id<'a>(t: &'a Transcript, mid: &str) -> Option<(usize, &'a Assistant)> {
     if mid.is_empty() {
         return None;
     }
@@ -239,8 +298,12 @@ fn hash_assistant_message(a: &Assistant, settle_text: bool) -> u64 {
                     .hash(&mut h);
             }
             Part::Text { text } => {
-                if has_non_whitespace(text) {
-                    (1u8, settle_text.then(|| first_line_trimmed(text))).hash(&mut h);
+                if !text.is_blank() {
+                    if settle_text {
+                        text.with_str(|s| (1u8, Some(first_line_trimmed(s))).hash(&mut h));
+                    } else {
+                        (1u8, None::<Option<&str>>).hash(&mut h);
+                    }
                 }
             }
             Part::Reasoning { .. } => {}
@@ -454,7 +517,7 @@ pub(super) struct ChildStampCache {
     /// `(keys_epoch, sessions_stamp)` matches.
     family: Vec<FamilyEntry>,
     /// Bounded LRU of incremental per-child semantic summaries keyed by child session ID.
-    per_child: HashMap<String, ChildSummary>,
+    per_child: FxHashMap<String, ChildSummary>,
     /// Bounded LRU whole-call memo keyed by `shown`, valid while
     /// `(transcripts_stamp, sessions_stamp, running_stamp)` matches.
     last: Vec<LastStampMemo>,
@@ -512,6 +575,7 @@ impl ChildStampCache {
         self.shrink_per_child();
     }
 
+    #[cfg(feature = "perf-monitor")]
     pub(super) fn estimated_bytes(&self) -> usize {
         let family_bytes = self
             .family
@@ -545,7 +609,7 @@ impl App {
     /// answer — never child text/reasoning token deltas while running).
     pub(crate) fn shown_transcript_stamp(&self, shown: &str) -> (u64, u64, u64) {
         let t_stamp = (rune::Tracked::id(&self.transcripts), rune::Tracked::version(&self.transcripts));
-        let s_stamp = (rune::Tracked::id(&self.sessions), rune::Tracked::version(&self.sessions));
+        let s_stamp = crate::session_cost::sessions_structural_version(self);
         let r_stamp = (rune::Tracked::id(&self.running), rune::Tracked::version(&self.running));
         let mut cache = self.transcript_edits.stamp_cache.borrow_mut();
         let tick = cache.next_tick();
@@ -571,7 +635,7 @@ impl App {
                     .keys()
                     .filter(|cid| {
                         cid.as_str() != shown
-                            && self.session(cid).is_some_and(|info| {
+                            && self.session_untracked(cid).is_some_and(|info| {
                                 info.parent.as_deref() == Some(shown) || self.descends(cid, shown)
                             })
                     })

@@ -3,32 +3,39 @@
 //! Open tabs keep their hot tail (`Transcript::messages`) uncompressed in RAM for `0.00 ms`
 //! instant tab switching. Older **complete turns** (cut strictly on `Message::User` boundaries)
 //! transition explicitly via [`Packing`] into `~64 KiB` compressed [`ColdChunk`]s (`zstd -1` on
-//! native, `flate2` fast deflate on `wasm32`, falling back to uncompressed bytes when a chunk does
+//! native, `rune-deflate` fast deflate on `wasm32`, falling back to uncompressed bytes when a chunk does
 //! not shrink).
 //!
-//! Unlike [`super::preview`] (which truncates inline attachments > 4 KiB and omits
-//! `Assistant::text_phases`, `Parts::gens`, and explicit `NoticeKind::Job::required`), this codec
-//! preserves **every** field of `Message` bit-for-bit using exhaustive destructuring so adding a
-//! new model field produces a compile error until handled here.
+//! Packing splits cleanly into two steps so UI frames never block on zstd compression:
+//! 1. [`Transcript::prepare_pack_prefix`] snapshots and binary-encodes one complete-turn prefix
+//!    on the UI thread (`< 25 µs`) into a `Send` [`PreparedColdPack`].
+//! 2. [`PreparedColdPack::compress`] runs pure CPU compression off-thread (releasing compressor
+//!    state on return) and [`Transcript::apply_compressed_chunk`] validates and commits the chunk
+//!    in O(1) on the UI thread (discarding stale chunks harmlessly if the transcript mutated).
 //!
 //! Global per-user stores (`USER_FILES`, `user_created`, `user_mentions`, `user_path_attachments`,
 //! `user_comments`, `inbox_payloads`) stay untouched while a `Message::User` is cold-packed: every
 //! live [`ColdChunk`] registers its `user_ids` in a process-global refcounted map and removes them
-//! on `Drop`, so both `retain_user_messages` and `retain_user_files_grace` never evict attachments
-//! for cold-packed user messages and never leak once a transcript is evicted.
+//! on `Drop`, so both `retain_user_messages` and `retain_user_files_grace_detached` never evict
+//! attachments for cold-packed user messages and never leak once a transcript is evicted.
 
 #![forbid(unsafe_code)]
+
+mod codec;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use super::preview::{R, W};
-use super::{
-    Assistant, AssistantCold, Attachment, Compaction, CompactionStatus, Finished, Message, ModelRef, Notice, OptTimestamp, PackedTokens, intern_agent, intern_model, intern_tool_name,
-    NoticeKind, Outcome, Part, Parts, Retry, StepError, TextPhase, Tokens, ToolPart, ToolPayload, ToolStatus,
-    Transcript,
+use rustc_hash::{FxHashMap, FxHashSet};
+
+pub(super) use self::codec::{
+    read_assistant_core, read_compaction, read_notice_core, write_assistant_core, write_compaction,
+    write_notice_core,
 };
+use self::codec::{decode_messages, encode_turns_prefix, hash_exact_prefix};
+use super::preview::{R, W, compress_smaller, hash_raw_bytes};
+use super::{Message, Transcript};
 
 /// Uncompressed payload target per cold chunk (`~38–79 µs` p50 `zstd -1` decompress on native).
 pub const COLD_CHUNK_TARGET_BYTES: usize = 64 * 1024;
@@ -38,9 +45,16 @@ const COLD_VERSION: u8 = 1;
 
 static LIVE_COLD_USER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+static LIVE_COLD_USERS: OnceLock<Mutex<HashMap<Box<str>, usize>>> = OnceLock::new();
+
 fn live_cold_users() -> &'static Mutex<HashMap<Box<str>, usize>> {
-    static MAP: OnceLock<Mutex<HashMap<Box<str>, usize>>> = OnceLock::new();
-    MAP.get_or_init(Default::default)
+    LIVE_COLD_USERS.get_or_init(Default::default)
+}
+
+pub(crate) fn store_bytes() -> usize {
+    let Some(lock) = LIVE_COLD_USERS.get() else { return 0 };
+    let map = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    map.keys().fold(map.capacity().saturating_mul(size_of::<Box<str>>() + size_of::<usize>() + 1), |a, id| a.saturating_add(id.len()))
 }
 
 fn register_user_ids(ids: &[Box<str>]) {
@@ -71,13 +85,6 @@ pub(super) fn is_live_user_id(id: &str) -> bool {
     live_cold_users().lock().unwrap_or_else(PoisonError::into_inner).contains_key(id)
 }
 
-/// Snapshot of every user message ID currently held inside live [`ColdChunk`]s across transcripts.
-pub fn cold_user_message_ids() -> Vec<String> {
-    if LIVE_COLD_USER_COUNT.load(Ordering::Acquire) == 0 { return Vec::new(); }
-    let map = live_cold_users().lock().unwrap_or_else(PoisonError::into_inner);
-    map.keys().map(|id| id.as_ref().to_owned()).collect()
-}
-
 #[derive(Debug)]
 enum ChunkPayload {
     Compressed(Box<[u8]>),
@@ -96,6 +103,9 @@ struct ColdChunkInner {
     last_id: Box<str>,
     min_id: Box<str>,
     max_id: Box<str>,
+    min_created: i64,
+    max_created: i64,
+    has_untimestamped: bool,
     /// Single allocation holding every message ID in this chunk prefixed by varint byte length.
     ids_packed: Box<[u8]>,
     /// User message IDs in this chunk (`< 200 B` typical), registered in `LIVE_COLD_USERS` for
@@ -103,6 +113,7 @@ struct ColdChunkInner {
     user_ids: Box<[Box<str>]>,
     msg_count: u16,
     raw_len: u32,
+    raw_hash: u64,
     payload: ChunkPayload,
 }
 
@@ -119,10 +130,19 @@ impl ColdChunk {
     #[inline] pub fn last_id(&self) -> &str { &self.0.last_id }
     #[inline] pub fn min_id(&self) -> &str { &self.0.min_id }
     #[inline] pub fn max_id(&self) -> &str { &self.0.max_id }
+    #[inline] pub fn min_created(&self) -> i64 { self.0.min_created }
+    #[inline] pub fn max_created(&self) -> i64 { self.0.max_created }
+    #[inline] pub fn has_untimestamped(&self) -> bool { self.0.has_untimestamped }
     #[inline] pub fn msg_count(&self) -> usize { usize::from(self.0.msg_count) }
     #[inline] pub fn raw_len(&self) -> usize { self.0.raw_len as usize }
+    #[inline] pub fn raw_hash(&self) -> u64 { self.0.raw_hash }
     #[inline] pub fn stored_bytes(&self) -> usize { self.0.payload.len() }
+    #[inline] pub fn overhead_bytes(&self) -> usize { size_of::<ColdChunkInner>().saturating_add(self.0.ids_packed.len()) }
     #[inline] pub fn user_ids(&self) -> &[Box<str>] { &self.0.user_ids }
+    /// Opaque allocation identity (`Arc::as_ptr`) for export-time deduplication of shared chunks.
+    #[inline] pub fn ptr_id(&self) -> usize { Arc::as_ptr(&self.0) as usize }
+    /// Whether this chunk's payload is stored compressed (vs uncompressed raw fallback).
+    #[inline] pub fn is_compressed(&self) -> bool { matches!(self.0.payload, ChunkPayload::Compressed(_)) }
 
     /// Exact ID membership check without decompressing the chunk payload.
     pub fn contains_id(&self, id: &str) -> bool {
@@ -135,11 +155,63 @@ impl ColdChunk {
         false
     }
 
+    fn for_each_id(&self, mut f: impl FnMut(&str)) {
+        let mut r = R::new(&self.0.ids_packed);
+        while let Some(raw) = r.raw() { if let Ok(id) = std::str::from_utf8(raw) { f(id); } }
+    }
+
     fn decode(&self) -> Option<Vec<Message>> {
         match &self.0.payload {
             ChunkPayload::Raw(bytes) => decode_messages(bytes),
             ChunkPayload::Compressed(bytes) => decode_messages(&decompress(bytes, self.0.raw_len as usize)?),
         }
+    }
+}
+
+/// Owned binary snapshot of one complete-turn prefix prepared on the UI thread for off-UI
+/// compression via [`Self::compress`]. Holds no `LIVE_COLD_USERS` registration until compressed.
+#[derive(Debug)]
+pub struct PreparedColdPack {
+    first_id: Box<str>,
+    last_id: Box<str>,
+    min_id: Box<str>,
+    max_id: Box<str>,
+    min_created: i64,
+    max_created: i64,
+    has_untimestamped: bool,
+    ids_packed: Box<[u8]>,
+    user_ids: Box<[Box<str>]>,
+    msg_count: u16,
+    raw_len: u32,
+    raw_hash: u64,
+    raw: Vec<u8>,
+}
+
+impl PreparedColdPack {
+    #[inline] pub fn count(&self) -> usize { usize::from(self.msg_count) }
+    #[inline] pub fn first_id(&self) -> &str { &self.first_id }
+    #[inline] pub fn last_id(&self) -> &str { &self.last_id }
+    #[inline] pub fn raw_hash(&self) -> u64 { self.raw_hash }
+
+    /// Pure CPU compression (`zstd -1` on native, `rune-deflate` on `wasm32`) producing a live
+    /// [`ColdChunk`]. Safe to run on any background worker thread; allocates no persistent TLS
+    /// zstd context and registers `user_ids` atomically with `ColdChunkInner` ownership.
+    pub fn compress(self) -> ColdChunk {
+        let payload = compress_or_raw(self.raw);
+        Self::finish(self.first_id, self.last_id, self.min_id, self.max_id, self.min_created, self.max_created, self.has_untimestamped, self.ids_packed, self.user_ids, self.msg_count, self.raw_len, self.raw_hash, payload)
+    }
+
+    /// Stores the binary-encoded payload directly as `ChunkPayload::Raw` with zero UI-thread
+    /// compression cost while registering `user_ids` atomically with `ColdChunkInner` ownership.
+    fn into_raw_chunk(self) -> ColdChunk {
+        let payload = ChunkPayload::Raw(self.raw.into_boxed_slice());
+        Self::finish(self.first_id, self.last_id, self.min_id, self.max_id, self.min_created, self.max_created, self.has_untimestamped, self.ids_packed, self.user_ids, self.msg_count, self.raw_len, self.raw_hash, payload)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(first_id: Box<str>, last_id: Box<str>, min_id: Box<str>, max_id: Box<str>, min_created: i64, max_created: i64, has_untimestamped: bool, ids_packed: Box<[u8]>, user_ids: Box<[Box<str>]>, msg_count: u16, raw_len: u32, raw_hash: u64, payload: ChunkPayload) -> ColdChunk {
+        register_user_ids(&user_ids);
+        ColdChunk(Arc::new(ColdChunkInner { first_id, last_id, min_id, max_id, min_created, max_created, has_untimestamped, ids_packed, user_ids, msg_count, raw_len, raw_hash, payload }))
     }
 }
 
@@ -151,51 +223,140 @@ impl ColdChunk {
 pub enum Packing {
     #[default]
     Hot,
-    Tiered { cold: Vec<ColdChunk> },
+    Tiered {
+        cold: Vec<ColdChunk>,
+        /// `O(1)` `message_id -> chunk_idx` directory (highest chunk index wins, matching `rposition`).
+        id_index: FxHashMap<Box<str>, usize>,
+        /// True if any ID appeared in more than one cold chunk so removals rebuild safely instead
+        /// of dropping an earlier chunk's surviving duplicate.
+        has_duplicates: bool,
+    },
 }
 
 /// Events accepted by [`Packing::step`].
-pub enum PackEvent { PushChunk(ColdChunk), PopLatest, TakeFrom(usize), TakeAll, Clear }
+pub enum PackEvent { PushChunk(ColdChunk), PrependChunks(Vec<ColdChunk>), PopLatest, TakeFrom(usize), TakeAll, Clear }
 
 /// Effects returned by [`Packing::step`].
 pub enum PackEffect { None, Released(Vec<ColdChunk>) }
 
+fn index_cold_chunk(id_index: &mut FxHashMap<Box<str>, usize>, chunk: &ColdChunk, idx: usize) -> bool {
+    let mut dup = false;
+    chunk.for_each_id(|id| {
+        if let Some(slot) = id_index.get_mut(id) { *slot = idx; dup = true; }
+        else { id_index.insert(Box::from(id), idx); }
+    });
+    dup
+}
+
+fn rebuild_cold_index(cold: &[ColdChunk], id_index: &mut FxHashMap<Box<str>, usize>) -> bool {
+    id_index.clear();
+    cold.iter().enumerate().fold(false, |dup, (ci, c)| dup | index_cold_chunk(id_index, c, ci))
+}
+
+fn shrink_cold_index(id_index: &mut FxHashMap<Box<str>, usize>) {
+    if id_index.capacity() > id_index.len().saturating_mul(2).saturating_add(64) { id_index.shrink_to_fit(); }
+}
+
 impl Packing {
-    /// Pure state transition maintaining the non-empty invariant of [`Packing::Tiered`].
+    /// Pure state transition maintaining the non-empty invariant of [`Packing::Tiered`] and its
+    /// `O(1)` `id_index` directory.
     pub fn step(&mut self, event: PackEvent) -> PackEffect {
         match event {
             PackEvent::PushChunk(chunk) => {
                 match self {
-                    Self::Hot => *self = Self::Tiered { cold: vec![chunk] },
-                    Self::Tiered { cold } => cold.push(chunk),
+                    Self::Hot => {
+                        let mut id_index = FxHashMap::with_capacity_and_hasher(chunk.msg_count(), Default::default());
+                        let has_duplicates = index_cold_chunk(&mut id_index, &chunk, 0);
+                        *self = Self::Tiered { cold: vec![chunk], id_index, has_duplicates };
+                    }
+                    Self::Tiered { cold, id_index, has_duplicates } => {
+                        let idx = cold.len();
+                        *has_duplicates |= index_cold_chunk(id_index, &chunk, idx);
+                        cold.push(chunk);
+                    }
+                }
+                PackEffect::None
+            }
+            PackEvent::PrependChunks(mut prefix) => {
+                if prefix.is_empty() { return PackEffect::None; }
+                match self {
+                    Self::Hot => {
+                        let cap: usize = prefix.iter().map(ColdChunk::msg_count).sum();
+                        let mut id_index = FxHashMap::with_capacity_and_hasher(cap, Default::default());
+                        let has_duplicates = rebuild_cold_index(&prefix, &mut id_index);
+                        *self = Self::Tiered { cold: prefix, id_index, has_duplicates };
+                    }
+                    Self::Tiered { cold, id_index, has_duplicates } => {
+                        let added = prefix.len();
+                        for v in id_index.values_mut() { *v += added; }
+                        for (ci, chunk) in prefix.iter().enumerate() {
+                            chunk.for_each_id(|id| match id_index.get_mut(id) {
+                                Some(slot) => { *has_duplicates = true; if ci > *slot { *slot = ci; } }
+                                None => { id_index.insert(Box::from(id), ci); }
+                            });
+                        }
+                        prefix.append(cold);
+                        *cold = prefix;
+                    }
                 }
                 PackEffect::None
             }
             PackEvent::PopLatest => match self {
                 Self::Hot => PackEffect::None,
-                Self::Tiered { cold } => {
+                Self::Tiered { cold, id_index, has_duplicates } => {
                     let Some(chunk) = cold.pop() else { *self = Self::Hot; return PackEffect::None; };
-                    if cold.is_empty() { *self = Self::Hot; }
+                    let popped_idx = cold.len();
+                    if cold.is_empty() {
+                        *self = Self::Hot;
+                    } else {
+                        if *has_duplicates {
+                            *has_duplicates = rebuild_cold_index(cold, id_index);
+                        } else {
+                            chunk.for_each_id(|id| {
+                                if id_index.get(id) == Some(&popped_idx) { id_index.remove(id); }
+                            });
+                        }
+                        shrink_cold_index(id_index);
+                        if cold.capacity() > cold.len().saturating_mul(2).saturating_add(8) {
+                            cold.shrink_to(cold.len().saturating_add(4));
+                        }
+                    }
                     PackEffect::Released(vec![chunk])
                 }
             },
             PackEvent::TakeFrom(idx) => match self {
                 Self::Hot => PackEffect::None,
-                Self::Tiered { cold } if idx >= cold.len() => PackEffect::None,
-                Self::Tiered { cold } if idx == 0 => {
+                Self::Tiered { cold, .. } if idx >= cold.len() => PackEffect::None,
+                Self::Tiered { cold, .. } if idx == 0 => {
                     let taken = std::mem::take(cold);
                     *self = Self::Hot;
                     PackEffect::Released(taken)
                 }
-                Self::Tiered { cold } => {
+                Self::Tiered { cold, id_index, has_duplicates } => {
                     let taken: Vec<ColdChunk> = cold.drain(idx..).collect();
-                    if cold.is_empty() { *self = Self::Hot; }
+                    if cold.is_empty() {
+                        *self = Self::Hot;
+                    } else {
+                        if *has_duplicates || taken.len() >= cold.len() {
+                            *has_duplicates = rebuild_cold_index(cold, id_index);
+                        } else {
+                            for c in &taken {
+                                c.for_each_id(|id| {
+                                    if id_index.get(id).is_some_and(|&v| v >= idx) { id_index.remove(id); }
+                                });
+                            }
+                        }
+                        shrink_cold_index(id_index);
+                        if cold.capacity() > cold.len().saturating_mul(2).saturating_add(8) {
+                            cold.shrink_to(cold.len().saturating_add(4));
+                        }
+                    }
                     PackEffect::Released(taken)
                 }
             },
             PackEvent::TakeAll => match std::mem::take(self) {
                 Self::Hot => PackEffect::None,
-                Self::Tiered { cold } => PackEffect::Released(cold),
+                Self::Tiered { cold, .. } => PackEffect::Released(cold),
             },
             PackEvent::Clear => { *self = Self::Hot; PackEffect::None }
         }
@@ -203,21 +364,59 @@ impl Packing {
 
     #[inline]
     pub fn chunks(&self) -> &[ColdChunk] {
-        match self { Self::Hot => &[], Self::Tiered { cold } => cold }
+        match self { Self::Hot => &[], Self::Tiered { cold, .. } => cold }
     }
 
     #[inline] pub fn is_tiered(&self) -> bool { matches!(self, Self::Tiered { .. }) }
-    pub fn chunk_index_of(&self, id: &str) -> Option<usize> { self.chunks().iter().rposition(|c| c.contains_id(id)) }
-    pub fn contains_id(&self, id: &str) -> bool { self.chunk_index_of(id).is_some() }
+    #[inline]
+    pub fn chunk_index_of(&self, id: &str) -> Option<usize> {
+        match self { Self::Hot => None, Self::Tiered { id_index, .. } => id_index.get(id).copied() }
+    }
+    #[inline] pub fn contains_id(&self, id: &str) -> bool { self.chunk_index_of(id).is_some() }
+
+    /// Owned heap bytes held by the `O(1)` `message_id -> chunk_idx` directory (`0` when `Hot`).
+    pub fn id_index_bytes(&self) -> usize {
+        match self {
+            Self::Hot => 0,
+            Self::Tiered { id_index, .. } => id_index
+                .capacity()
+                .saturating_mul(size_of::<Box<str>>() + size_of::<usize>() + 1)
+                .saturating_add(id_index.keys().fold(0usize, |a, k| a.saturating_add(k.len()))),
+        }
+    }
+
+    #[inline] pub fn vec_bytes(&self) -> usize { match self { Self::Hot => 0, Self::Tiered { cold, .. } => cold.capacity().saturating_mul(size_of::<ColdChunk>()) } }
+
+    /// Total owned heap bytes retained by cold chunks plus the `id_index` directory (`0` when `Hot`).
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Hot => 0,
+            Self::Tiered { cold, .. } => {
+                let chunks: usize = cold.iter().fold(0usize, |acc, c| {
+                    acc.saturating_add(c.overhead_bytes()).saturating_add(c.stored_bytes())
+                        .saturating_add(c.0.first_id.len()).saturating_add(c.0.last_id.len())
+                        .saturating_add(c.0.min_id.len()).saturating_add(c.0.max_id.len())
+                        .saturating_add(c.0.user_ids.len().saturating_mul(size_of::<Box<str>>()))
+                        .saturating_add(c.0.user_ids.iter().fold(0usize, |a, u| a.saturating_add(u.len())))
+                });
+                self.vec_bytes().saturating_add(chunks).saturating_add(self.id_index_bytes())
+            }
+        }
+    }
 }
 
 impl Transcript {
     /// Creates a hot transcript with no cold chunks.
-    pub fn new(session: String, messages: Vec<Message>) -> Self { Self { session, messages, cold: Packing::Hot } }
+    pub fn new(session: String, messages: Vec<Message>) -> Self {
+        let structural_rev = super::transcript::next_transcript_rev();
+        let index = super::turn::IndexCell::new_for(&messages, structural_rev);
+        Self { session, messages, cold: Packing::Hot, append_proofs: super::transcript::TextAppendTracker::Empty, structural_rev, index }
+    }
     #[inline] pub fn has_cold(&self) -> bool { self.cold.is_tiered() }
     #[inline] pub fn cold_chunks(&self) -> &[ColdChunk] { self.cold.chunks() }
     pub fn cold_bytes(&self) -> usize { self.cold.chunks().iter().map(ColdChunk::stored_bytes).sum() }
-    pub fn cold_raw_bytes(&self) -> usize { self.cold.chunks().iter().map(ColdChunk::raw_len).sum() }
+    /// Owned heap bytes held by the cold-chunk `O(1)` ID directory (`0` when hot).
+    pub fn cold_index_bytes(&self) -> usize { self.cold.id_index_bytes() }
     pub fn cold_message_count(&self) -> usize { self.cold.chunks().iter().map(ColdChunk::msg_count).sum() }
     pub fn total_message_count(&self) -> usize { self.cold_message_count().saturating_add(self.messages.len()) }
 
@@ -225,25 +424,174 @@ impl Transcript {
         self.cold.chunks().first().map(ColdChunk::first_id).or_else(|| self.messages.first().map(Message::id))
     }
 
-    /// Exact ID membership across hot `self.messages` and all cold chunks (zero decompression).
+    /// Exact `O(1)` ID membership across hot `self.messages` and all cold chunks (zero decompression).
     pub fn contains_id(&self, id: &str) -> bool {
-        self.messages.iter().any(|m| m.id() == id) || self.cold.contains_id(id)
+        self.contains_hot_id(id) || self.cold.contains_id(id)
     }
 
     /// Whether this transcript holds at least one `Message::User` (hot or cold, zero decompression).
     pub fn has_user_message(&self) -> bool {
-        self.messages.iter().any(|m| matches!(m, Message::User { .. }))
-            || self.cold.chunks().iter().any(|c| !c.user_ids().is_empty())
+        self.has_hot_user_message() || self.cold.chunks().iter().any(|c| !c.user_ids().is_empty())
     }
 
     /// All `Message::User` IDs across cold chunks and hot `self.messages` (oldest first).
     pub fn user_message_ids(&self) -> Vec<&str> {
         let mut out = Vec::new();
         for c in self.cold.chunks() { out.extend(c.user_ids().iter().map(Box::as_ref)); }
-        for m in &self.messages {
-            if let Message::User { id, .. } = m { out.push(id.as_str()); }
-        }
+        self.index.with_synced(&self.messages, self.structural_rev, |idx| {
+            for &mi in idx.user_indices() {
+                if let Some(Message::User { id, .. }) = self.messages.get(mi) { out.push(id.as_str()); }
+            }
+        });
         out
+    }
+
+    /// `Message::User` IDs visible before a staged revert at `boundary` (oldest first).
+    /// Matches `boundary` by position in the transcript first, falling back to ID order only
+    /// when `boundary` is not currently loaded (`opencode#68219`).
+    pub fn visible_user_message_ids(&self, boundary: Option<&str>) -> Vec<&str> {
+        let Some(b) = boundary else { return self.user_message_ids() };
+        if let Some(pos) = self.hot_index_of(b) {
+            let mut out = Vec::new();
+            for c in self.cold.chunks() { out.extend(c.user_ids().iter().map(Box::as_ref)); }
+            self.index.with_synced(&self.messages, self.structural_rev, |idx| {
+                for &mi in idx.user_indices() {
+                    if mi >= pos { break; }
+                    if let Some(Message::User { id, .. }) = self.messages.get(mi) { out.push(id.as_str()); }
+                }
+            });
+            return out;
+        }
+        let mut out = Vec::new();
+        let cold_hit = self.cold.chunk_index_of(b);
+        let in_cold = cold_hit.is_some();
+        let b_ts = (super::transcript::order::synthetic_family(b) == 0)
+            .then(|| super::transcript::order::ulid_timestamp_ms(b))
+            .flatten();
+        for (ci, c) in self.cold.chunks().iter().enumerate() {
+            let hit = cold_hit == Some(ci);
+            for id in c.user_ids() {
+                let id_str = id.as_ref();
+                if id_str == b { return out; }
+                if !in_cold {
+                    let u_ts = super::user_created(id_str)
+                        .filter(|&ts| ts > 0)
+                        .or_else(|| {
+                            (super::transcript::order::synthetic_family(id_str) == 0)
+                                .then(|| super::transcript::order::ulid_timestamp_ms(id_str))
+                                .flatten()
+                        });
+                    if super::transcript::order::id_on_or_after_boundary(id_str, u_ts, b, b_ts) {
+                        continue;
+                    }
+                }
+                out.push(id_str);
+            }
+            if hit { return out; }
+        }
+        if in_cold { return out; }
+        let vis = self.visible_len(Some(b));
+        self.index.with_synced(&self.messages, self.structural_rev, |idx| {
+            for &mi in idx.user_indices() {
+                if mi >= vis { break; }
+                if let Some(Message::User { id, .. }) = self.messages.get(mi) { out.push(id.as_str()); }
+            }
+        });
+        out
+    }
+
+    /// Returns the largest `Message::User`-aligned prefix end `avail` in `1..=raw_avail` leaving
+    /// at least `keep_tail.max(1)` hot messages uncompressed at the tail.
+    pub fn packable_turn_prefix(&self, keep_tail: usize) -> Option<usize> {
+        let raw_avail = self.messages.len().saturating_sub(keep_tail.max(1)).min(usize::from(u16::MAX));
+        (1..=raw_avail).rev().find(|&i| matches!(self.messages[i], Message::User { .. }))
+    }
+
+    /// Exact encoded-byte `(len, hash)` of `self.messages[..count]` streamed directly into a stack
+    /// FNV-1a hasher (`0 B` heap allocation), verifying every field of every `Message` variant
+    /// before committing an off-UI [`ColdChunk`].
+    pub fn prefix_exact_hash(&self, count: usize, _cap_hint: usize) -> Option<(usize, u64)> {
+        if count == 0 || count > self.messages.len() || count > usize::from(u16::MAX) {
+            return None;
+        }
+        Some(hash_exact_prefix(&self.messages[..count]))
+    }
+
+    /// Step 1 of two-phase off-UI cold packing: snapshots and binary-encodes one `~64 KiB`
+    /// complete-turn prefix leaving at least `keep_tail` hot messages uncompressed (`< 25 µs`).
+    pub fn prepare_pack_prefix(&self, keep_tail: usize) -> Option<PreparedColdPack> {
+        let avail = self.packable_turn_prefix(keep_tail)?;
+        let (count, raw) = encode_turns_prefix(&self.messages[..avail]);
+        if count == 0 { return None; }
+        build_prepared_chunk(&self.messages[..count], raw)
+    }
+
+    /// Prepends strictly older disjoint history `messages` before `self.cold.chunks()[0]` as raw
+    /// cold chunk(s) without decompressing any existing cold chunk on the UI thread. Returns `false`
+    /// if incoming IDs are duplicate/empty, overlap any cold/hot message, or fail strict chronological
+    /// separation (`ts < earliest_existing`), so callers fall back to ordered merge.
+    pub fn prepend_cold_messages(&mut self, messages: &[Message]) -> bool {
+        if !self.has_cold() || messages.is_empty() { return false; }
+        let mut earliest_ts = i64::MAX;
+        for c in self.cold.chunks() {
+            if c.has_untimestamped() || c.min_created() <= 0 { return false; }
+            earliest_ts = earliest_ts.min(c.min_created());
+        }
+        for m in &self.messages {
+            let Some(ts) = super::transcript::order::own_created(m) else { return false };
+            earliest_ts = earliest_ts.min(ts);
+        }
+        if earliest_ts == i64::MAX || earliest_ts <= 0 { return false; }
+        let mut seen = FxHashSet::with_capacity_and_hasher(messages.len(), Default::default());
+        for m in messages {
+            let id = m.id();
+            let Some(ts) = super::transcript::order::own_created(m) else { return false };
+            if id.is_empty() || ts >= earliest_ts || !seen.insert(id) || self.contains_id(id) { return false; }
+        }
+        let mut chunks = Vec::new();
+        let mut offset = 0usize;
+        while offset < messages.len() {
+            let end = offset.saturating_add(usize::from(u16::MAX)).min(messages.len());
+            let (count, raw) = encode_turns_prefix(&messages[offset..end]);
+            if count == 0 { return false; }
+            let Some(prepared) = build_prepared_chunk(&messages[offset..offset + count], raw) else { return false };
+            chunks.push(prepared.into_raw_chunk());
+            offset += count;
+        }
+        let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
+        self.cold.step(PackEvent::PrependChunks(chunks));
+        self.advance_structural_rev();
+        self.index.get_mut().on_meta_only(was_synced, &self.messages, self.structural_rev);
+        true
+    }
+
+    /// Step 3 of two-phase off-UI cold packing: validates `(count, first_id, last_id)`, turn
+    /// boundary, settled status, and exact encoded-byte `(raw_len, raw_hash)` against every field
+    /// of `self.messages[..count]`, then commits `chunk`, updates `append_proofs`, drains
+    /// `..count`, and trims excess `Vec` capacity down to `cushion`. Discards stale `chunk`
+    /// harmlessly if any message in the prefix mutated in flight.
+    pub fn apply_compressed_chunk(&mut self, chunk: ColdChunk, first_id: &str, last_id: &str, count: usize, cushion: usize) -> bool {
+        if count == 0
+            || count >= self.messages.len()
+            || chunk.msg_count() != count
+            || chunk.first_id() != first_id
+            || chunk.last_id() != last_id
+            || self.messages[0].id() != first_id
+            || self.messages[count - 1].id() != last_id
+            || !matches!(self.messages[count], Message::User { .. })
+            || self.has_unsettled_work(0..count)
+            || self.prefix_exact_hash(count, chunk.raw_len()) != Some((chunk.raw_len(), chunk.raw_hash()))
+        {
+            return false;
+        }
+        let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
+        self.cold.step(PackEvent::PushChunk(chunk));
+        self.append_proofs.step(super::transcript::AppendEvent::InvalidateMessages(&self.messages[..count]));
+        self.messages.drain(..count);
+        self.advance_structural_rev();
+        super::transcript::shrink_messages_slack(&mut self.messages, cushion);
+        self.index.get_mut().on_drain_prefix(was_synced, count, &self.messages, self.structural_rev);
+        true
     }
 
     /// Packs **at most one** `~64 KiB` chunk of **complete turns** from the oldest end of
@@ -253,43 +601,18 @@ impl Transcript {
     ///
     /// Returns `true` if a chunk was packed (shifting `self.messages` indices from `0`).
     pub fn pack_older_one_chunk(&mut self, keep_tail: usize) -> bool {
-        let raw_avail = self.messages.len().saturating_sub(keep_tail.max(1)).min(usize::from(u16::MAX));
-        // Snap `avail` to a `Message::User` boundary so `self.messages[avail]` opens a turn.
-        let Some(avail) = (1..=raw_avail).rev().find(|&i| matches!(self.messages[i], Message::User { .. })) else {
-            return false;
-        };
-        let (count, raw) = encode_turns_prefix(&self.messages[..avail]);
-        if count == 0 { return false; }
-        let Ok(raw_len) = u32::try_from(raw.len()) else { return false; };
-        let slice = &self.messages[..count];
-        let first_id: Box<str> = slice[0].id().into();
-        let last_id: Box<str> = slice[count - 1].id().into();
-        let (mut min_s, mut max_s) = (slice[0].id(), slice[0].id());
-        let mut ids_w = W::with_capacity(count.saturating_mul(32));
-        let mut user_ids = Vec::new();
-        for m in slice {
-            let id = m.id();
-            if id < min_s { min_s = id; }
-            if id > max_s { max_s = id; }
-            ids_w.s(id);
-            if let Message::User { id, .. } = m { user_ids.push(id.as_str().into()); }
-        }
-        // Allocate every owned buffer BEFORE registering user IDs so registration is immediately
-        // paired with `ColdChunkInner` ownership (no leak if anything above returns early).
-        let min_id: Box<str> = min_s.into();
-        let max_id: Box<str> = max_s.into();
-        let ids_packed: Box<[u8]> = ids_w.into_inner().into_boxed_slice();
-        let user_ids: Box<[Box<str>]> = user_ids.into_boxed_slice();
-        let payload = compress_or_raw(raw);
-        register_user_ids(&user_ids);
-        let chunk = ColdChunk(Arc::new(ColdChunkInner {
-            first_id, last_id, min_id, max_id, ids_packed,
-            user_ids, msg_count: count as u16, raw_len, payload,
-        }));
-        self.cold.step(PackEvent::PushChunk(chunk));
-        self.messages.drain(..count);
-        if self.messages.capacity() > self.messages.len().saturating_add(32) { self.messages.shrink_to_fit(); }
-        true
+        self.pack_older_one_chunk_with_cushion(keep_tail, 0)
+    }
+
+    /// Like [`Self::pack_older_one_chunk`], keeping `slack_cushion` spare slots in `self.messages`
+    /// when shrinking post-pack capacity (`0` for idle background tabs, small cushion for active).
+    pub fn pack_older_one_chunk_with_cushion(&mut self, keep_tail: usize, slack_cushion: usize) -> bool {
+        let Some(prepared) = self.prepare_pack_prefix(keep_tail) else { return false };
+        let count = prepared.count();
+        let first_id = prepared.first_id().to_owned();
+        let last_id = prepared.last_id().to_owned();
+        let chunk = prepared.compress();
+        self.apply_compressed_chunk(chunk, &first_id, &last_id, count, slack_cushion)
     }
 
     /// Prepends the newest cold chunk back into `self.messages` (`< 0.5 ms` for `64 KiB`).
@@ -306,6 +629,18 @@ impl Transcript {
         self.unpack_from(idx)
     }
 
+    /// Targeted cold unpack for a staged or committed revert at `id`: unpacks only from the chunk
+    /// containing `id` (or one chunk earlier when `id` sits at that chunk's start so preceding
+    /// turns remain visible immediately) through the newest cold chunk, keeping older chunks cold.
+    pub fn unpack_to_id_for_revert(&mut self, id: &str) -> usize {
+        if !self.has_cold() { return 0; }
+        if let Some(pos) = self.hot_index_of(id) { return if pos == 0 { self.unpack_latest_cold() } else { 0 }; }
+        match self.cold.chunk_index_of(id) {
+            Some(idx) => self.unpack_from(if idx > 0 && self.cold.chunks()[idx].first_id() == id { idx - 1 } else { idx }),
+            None => self.unpack_all(),
+        }
+    }
+
     /// Unpacks chunks `idx..` back into `self.messages`. Leaves `self.cold` intact on decode error.
     pub fn unpack_from(&mut self, idx: usize) -> usize {
         self.unpack_suffix(idx, PackEvent::TakeFrom(idx))
@@ -317,7 +652,12 @@ impl Transcript {
     }
 
     /// Drops all cold chunks (used when a bridge replacement discards strictly older history).
-    pub fn clear_cold(&mut self) { self.cold.step(PackEvent::Clear); }
+    pub fn clear_cold(&mut self) {
+        let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
+        self.cold.step(PackEvent::Clear);
+        self.advance_structural_rev();
+        self.index.get_mut().on_meta_only(was_synced, &self.messages, self.structural_rev);
+    }
 
     /// Handles `session.compaction.*` against cold chunks:
     /// - For `.started`, reports `(skip = true, unpacked = false)` when already present in cold.
@@ -345,20 +685,35 @@ impl Transcript {
         })
     }
 
-    /// Unpacks only the cold suffix that intersects or follows any message in `fresh`.
-    /// Normal newest-page refreshes (all IDs `>= self.messages[0].id()`) do zero decompression.
+    /// Unpacks only the cold suffix that intersects or may precede/overlap any message in `fresh`.
+    /// Normal newest-page refreshes (zero cold-ID hits and every unanchored message strictly newer
+    /// than all timestamped cold chunks or anchored after a stamped hot head) do zero decompression.
     pub(super) fn unpack_for_merge(&mut self, fresh: &[Message]) -> usize {
+        use super::transcript::order;
         let chunks = self.cold.chunks();
         if chunks.is_empty() || fresh.is_empty() { return 0; }
-        let first_hot = self.messages.first().map(Message::id);
+        let cold_all_stamped = chunks.iter().all(|c| !c.0.has_untimestamped && c.0.max_created > 0);
+        let cold_max_ts = if cold_all_stamped { chunks.iter().map(ColdChunk::max_created).max().unwrap_or(0) } else { 0 };
+        let hot_head_stamped = self.messages.first().and_then(order::own_created).is_some();
+        let mut anchored_hot = false;
         let mut earliest: Option<usize> = None;
         for m in fresh {
             let id = m.id();
-            if let Some(idx) = chunks.iter().rposition(|c| c.contains_id(id)) {
+            if let Some(idx) = self.cold.chunk_index_of(id) {
                 earliest = Some(earliest.map_or(idx, |e| e.min(idx)));
-            } else if first_hot.is_none_or(|h| id < h) {
-                let idx = chunks.iter().position(|c| id <= c.max_id()).unwrap_or(chunks.len() - 1);
-                earliest = Some(earliest.map_or(idx, |e| e.min(idx)));
+            } else if self.hot_index_of(id).is_some() {
+                anchored_hot |= hot_head_stamped;
+            } else if !anchored_hot {
+                let m_ts = order::own_created(m);
+                if cold_all_stamped && m_ts.is_some_and(|ts| ts > cold_max_ts) {
+                    anchored_hot |= hot_head_stamped || self.messages.is_empty();
+                } else {
+                    let idx = match m_ts {
+                        Some(ts) => chunks.iter().position(|c| c.0.has_untimestamped || c.0.max_created == 0 || ts <= c.0.max_created || (c.0.min_created > 0 && ts < c.0.min_created)).unwrap_or(chunks.len() - 1),
+                        None => 0,
+                    };
+                    earliest = Some(earliest.map_or(idx, |e| e.min(idx)));
+                }
             }
         }
         earliest.map_or(0, |idx| self.unpack_from(idx))
@@ -378,8 +733,11 @@ impl Transcript {
         }
         let added = restored.len();
         if added == 0 { return 0; }
+        let was_synced = self.index.get_mut().is_synced(&self.messages, self.structural_rev);
         restored.append(&mut self.messages);
         self.messages = restored;
+        self.advance_structural_rev();
+        self.index.get_mut().on_prepend(was_synced, added, &self.messages, self.structural_rev);
         // Release chunks AFTER `self.messages` holds the restored `Message::User` entries.
         let released = self.cold.step(event);
         drop(released);
@@ -387,22 +745,39 @@ impl Transcript {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn compress_or_raw(raw: Vec<u8>) -> ChunkPayload {
-    match zstd::bulk::compress(&raw, 1) {
-        Ok(c) if c.len() < raw.len() => ChunkPayload::Compressed(c.into_boxed_slice()),
-        _ => ChunkPayload::Raw(raw.into_boxed_slice()),
+fn build_prepared_chunk(slice: &[Message], raw: Vec<u8>) -> Option<PreparedColdPack> {
+    let count = slice.len();
+    if count == 0 || count > usize::from(u16::MAX) { return None; }
+    let raw_len = u32::try_from(raw.len()).ok()?;
+    let raw_hash = hash_raw_bytes(&raw);
+    let (mut min_s, mut max_s) = (slice[0].id(), slice[0].id());
+    let (mut min_created, mut max_created, mut has_untimestamped) = (0i64, 0i64, false);
+    let mut ids_w = W::with_capacity(count.saturating_mul(32));
+    let mut user_ids = Vec::new();
+    for m in slice {
+        let id = m.id();
+        if id < min_s { min_s = id; }
+        if id > max_s { max_s = id; }
+        if let Some(ts) = super::transcript::order::own_created(m) {
+            min_created = if min_created == 0 { ts } else { min_created.min(ts) };
+            max_created = max_created.max(ts);
+        } else { has_untimestamped = true; }
+        ids_w.s(id);
+        if let Message::User { id, .. } = m { user_ids.push(id.as_str().into()); }
     }
+    Some(PreparedColdPack {
+        first_id: slice[0].id().into(), last_id: slice[count - 1].id().into(),
+        min_id: min_s.into(), max_id: max_s.into(), min_created, max_created, has_untimestamped,
+        ids_packed: ids_w.into_inner().into_boxed_slice(), user_ids: user_ids.into_boxed_slice(),
+        msg_count: count as u16, raw_len, raw_hash, raw,
+    })
 }
 
-#[cfg(target_arch = "wasm32")]
 fn compress_or_raw(raw: Vec<u8>) -> ChunkPayload {
-    use std::io::Write as _;
-    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-    if enc.write_all(&raw).is_ok() && let Ok(c) = enc.finish() && c.len() < raw.len() {
-        return ChunkPayload::Compressed(c.into_boxed_slice());
+    match compress_smaller(&raw) {
+        Some((_, c)) => ChunkPayload::Compressed(c.into_boxed_slice()),
+        None => ChunkPayload::Raw(raw.into_boxed_slice()),
     }
-    ChunkPayload::Raw(raw.into_boxed_slice())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -412,276 +787,6 @@ fn decompress(bytes: &[u8], raw_len: usize) -> Option<Vec<u8>> {
 
 #[cfg(target_arch = "wasm32")]
 fn decompress(bytes: &[u8], raw_len: usize) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let mut out = Vec::with_capacity(raw_len);
-    flate2::read::DeflateDecoder::new(bytes)
-        .take(raw_len as u64 + 1)
-        .read_to_end(&mut out)
-        .ok()?;
+    let out = rune_deflate::decompress_raw_limit(bytes, raw_len).ok()?;
     (out.len() == raw_len).then_some(out)
-}
-
-/// Encodes one or more **complete turns** from `messages` directly into a single buffer with a
-/// 3-byte fixed header (`[COLD_VERSION, count_lo, count_hi]`, zero double copy).
-/// Caller guarantees `messages.len() <= u16::MAX` and `messages` ends on a turn boundary.
-fn encode_turns_prefix(messages: &[Message]) -> (usize, Vec<u8>) {
-    if messages.is_empty() { return (0, Vec::new()); }
-    let mut out = W::with_capacity(COLD_CHUNK_TARGET_BYTES.min(8192));
-    out.push(COLD_VERSION);
-    out.push(0);
-    out.push(0);
-    let mut count = 0usize;
-    while count < messages.len() {
-        if count > 0 && out.len() >= COLD_CHUNK_TARGET_BYTES { break; }
-        let turn_end = (count + 1..messages.len())
-            .find(|&i| matches!(messages[i], Message::User { .. }))
-            .unwrap_or(messages.len());
-        let mark = out.len();
-        for m in &messages[count..turn_end] { write_message(&mut out, m); }
-        if count > 0 && out.len() > COLD_CHUNK_MAX_MULTI_BYTES {
-            out.truncate(mark);
-            break;
-        }
-        count = turn_end;
-    }
-    let mut buf = out.into_inner();
-    let [lo, hi] = (count as u16).to_le_bytes();
-    buf[1] = lo;
-    buf[2] = hi;
-    (count, buf)
-}
-
-fn decode_messages(bytes: &[u8]) -> Option<Vec<Message>> {
-    let mut r = R::new(bytes);
-    if r.u8()? != COLD_VERSION { return None; }
-    let n = usize::from(u16::from_le_bytes([r.u8()?, r.u8()?]));
-    let mut out = Vec::with_capacity(n.min(4096));
-    for _ in 0..n { out.push(read_message(&mut r)?); }
-    r.is_eof().then_some(out)
-}
-
-fn write_message(w: &mut W, m: &Message) {
-    match m {
-        Message::User { id, text } => { w.push(0); w.s(id); w.s(text); }
-        Message::Assistant(a) => { w.push(1); write_assistant(w, a); }
-        Message::Note { id, text, failed, step } => { w.push(2); w.s(id); w.s(text); w.b(*failed); write_assistant(w, step); }
-        Message::Compaction(Compaction { id, status, manual, summary, tokens, native, error, created }) => {
-            w.push(3); w.s(id);
-            w.push(match status { CompactionStatus::Running => 0, CompactionStatus::Completed => 1, CompactionStatus::Failed => 2 });
-            w.b(*manual); w.s(summary); write_tokens(w, tokens.as_ref()); w.b(*native);
-            w.b(error.is_some());
-            if let Some((kind, msg)) = error { w.s(kind); w.s(msg); }
-            w.i(*created);
-        }
-        Message::Notice(n) => { w.push(4); write_notice(w, n); }
-    }
-}
-
-fn read_message(r: &mut R<'_>) -> Option<Message> {
-    Some(match r.u8()? {
-        0 => Message::User { id: r.s()?, text: r.s()? },
-        1 => Message::Assistant(read_assistant(r)?),
-        2 => Message::Note { id: r.s()?, text: r.s()?, failed: r.b()?, step: Box::new(read_assistant(r)?) },
-        3 => Message::Compaction(Compaction {
-            id: r.s()?,
-            status: match r.u8()? { 0 => CompactionStatus::Running, 1 => CompactionStatus::Completed, 2 => CompactionStatus::Failed, _ => return None },
-            manual: r.b()?, summary: r.s()?, tokens: read_tokens(r)?, native: r.b()?,
-            error: if r.b()? { Some((r.s()?, r.s()?)) } else { None },
-            created: r.i()?,
-        }),
-        4 => Message::Notice(read_notice(r)?),
-        _ => return None,
-    })
-}
-
-fn write_assistant(w: &mut W, a: &Assistant) {
-    let Assistant { id, completed, parts, cost, tokens, created, first_token, streamed, model, agent, cold } = a;
-    let empty_cold;
-    let AssistantCold { text_phases, error, failure, retry, changed, tokens_overflow: _ } = match cold.as_deref() {
-        Some(c) => c,
-        None => { empty_cold = AssistantCold::default(); &empty_cold }
-    };
-    let full_tokens = tokens.get(cold.as_deref());
-    w.s(id); w.oi(completed.get());
-    w.n(parts.len()); for p in parts { write_part(w, p); }
-    let gens = parts.gens();
-    w.n(gens.len()); for &g in gens { w.u64(g); }
-    w.n(text_phases.len());
-    for &(idx, phase) in text_phases {
-        w.n(idx); w.push(match phase { TextPhase::Commentary => 0, TextPhase::FinalAnswer => 1 });
-    }
-    w.f(*cost); write_tokens(w, full_tokens.as_ref()); w.os(error.as_deref());
-    w.b(failure.is_some());
-    if let Some(StepError { kind, message, status, retry_after_ms, body }) = failure {
-        w.s(kind); w.s(message); w.oi(status.map(i64::from)); w.oi(*retry_after_ms); w.os(body.as_deref());
-    }
-    w.b(retry.is_some());
-    if let Some(Retry { attempt, at, message }) = retry { w.u64(u64::from(*attempt)); w.i(*at); w.s(message); }
-    w.i(*created); w.oi(first_token.get()); w.oi(streamed.get());
-    write_model(w, model.as_deref()); w.os(agent.as_deref());
-    w.n(changed.len()); for c in changed { w.s(c); }
-}
-
-fn read_assistant(r: &mut R<'_>) -> Option<Assistant> {
-    let (id, completed) = (r.s()?, OptTimestamp::from_option(r.oi()?));
-    let items = (0..r.n()?).map(|_| read_part(r)).collect::<Option<Vec<_>>>()?;
-    let gens = (0..r.n()?).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
-    if gens.len() != items.len() { return None; }
-    let parts = Parts::from_raw(items, gens);
-    let text_phases = (0..r.n()?).map(|_| {
-        let idx = r.n()?;
-        let phase = match r.u8()? { 0 => TextPhase::Commentary, 1 => TextPhase::FinalAnswer, _ => return None };
-        Some((idx, phase))
-    }).collect::<Option<Vec<_>>>()?;
-    let (cost, raw_tokens, error) = (r.f()?, read_tokens(r)?, r.os()?);
-    let failure = if r.b()? {
-        Some(StepError {
-            kind: r.s()?, message: r.s()?,
-            status: match r.oi()? { Some(s) => Some(u16::try_from(s).ok()?), None => None },
-            retry_after_ms: r.oi()?, body: r.os()?,
-        })
-    } else { None };
-    let retry = if r.b()? {
-        Some(Retry { attempt: u32::try_from(r.u64()?).ok()?, at: r.i()?, message: r.s()? })
-    } else { None };
-    let (created, first_token, streamed, model, agent) = (
-        r.i()?, OptTimestamp::from_option(r.oi()?), OptTimestamp::from_option(r.oi()?),
-        read_model(r)?, r.os()?.map(|s| intern_agent(&s)),
-    );
-    let changed = (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()?;
-    let mut cold = AssistantCold { text_phases, error, failure, retry, changed, tokens_overflow: None };
-    let tokens = PackedTokens::pack_with_cold(raw_tokens, &mut cold);
-    Some(Assistant { id, completed, parts, cost, tokens, created, first_token, streamed, model, agent, cold: Assistant::box_cold(cold) })
-}
-
-fn write_part(w: &mut W, p: &Part) {
-    match p {
-        Part::Text { text } => { w.push(0); w.s(text); }
-        Part::Reasoning { text, started, completed } => { w.push(1); w.s(text); w.i(*started); w.oi(completed.get()); }
-        Part::Tool(tool) => {
-            let ToolPart { id, name, payload, files, status } = &**tool;
-            w.push(2); w.s(id); w.s(name);
-            w.push(match status { ToolStatus::Pending => 0, ToolStatus::Running => 1, ToolStatus::Completed => 2, ToolStatus::Error => 3 });
-            write_files_lossless(w, files.as_deref().unwrap_or(&[])); payload.write_preview(w);
-        }
-    }
-}
-
-fn read_part(r: &mut R<'_>) -> Option<Part> {
-    Some(match r.u8()? {
-        0 => Part::Text { text: r.s()? },
-        1 => Part::Reasoning { text: r.s()?, started: r.i()?, completed: OptTimestamp::from_option(r.oi()?) },
-        2 => {
-            let id: Box<str> = r.str_slice()?.into();
-            let name = intern_tool_name(r.str_slice()?);
-            let status = match r.u8()? { 0 => ToolStatus::Pending, 1 => ToolStatus::Running, 2 => ToolStatus::Completed, 3 => ToolStatus::Error, _ => return None };
-            let files = read_files_lossless(r)?;
-            let (in_raw, meta_raw) = (r.str_slice()?, r.str_slice()?);
-            let content_out = r.os()?.map(String::into_boxed_str);
-            let meta_out = r.os()?.map(String::into_boxed_str);
-            let err = r.os()?.map(String::into_boxed_str);
-            let ran = r.oi()?;
-            let payload = ToolPayload::from_preview(&name, in_raw, meta_raw, content_out, meta_out, err, ran);
-            let files = (!files.is_empty()).then(|| files.into_boxed_slice());
-            Part::Tool(Box::new(ToolPart { id, name, payload, files, status }))
-        }
-        _ => return None,
-    })
-}
-
-/// Writes full `Attachment::bytes` with NO size truncation (unlike `preview::INLINE_MAX`).
-fn write_files_lossless(w: &mut W, files: &[Attachment]) {
-    w.n(files.len());
-    for Attachment { mime, name, bytes, media } in files {
-        w.s(mime); w.s(name); w.bytes(bytes); w.os(media.as_deref());
-    }
-}
-
-fn read_files_lossless(r: &mut R<'_>) -> Option<Vec<Attachment>> {
-    (0..r.n()?).map(|_| Some(Attachment { mime: r.s()?, name: r.s()?, bytes: Arc::from(r.raw()?), media: r.os()? })).collect()
-}
-
-fn write_tokens(w: &mut W, t: Option<&Tokens>) {
-    w.b(t.is_some());
-    if let Some(Tokens { input, output, cache_read, cache_write, reasoning }) = t {
-        for &v in [input, output, cache_read, cache_write, reasoning] { w.u64(v); }
-    }
-}
-
-fn read_tokens(r: &mut R<'_>) -> Option<Option<Tokens>> {
-    if !r.b()? { return Some(None); }
-    Some(Some(Tokens { input: r.u64()?, output: r.u64()?, cache_read: r.u64()?, cache_write: r.u64()?, reasoning: r.u64()? }))
-}
-
-fn write_model(w: &mut W, m: Option<&ModelRef>) {
-    w.b(m.is_some());
-    if let Some(ModelRef { id, provider, variant }) = m { w.s(id); w.s(provider); w.s(variant); }
-}
-
-fn read_model(r: &mut R<'_>) -> Option<Option<Arc<ModelRef>>> {
-    if !r.b()? { return Some(None); }
-    Some(Some(intern_model(ModelRef { id: r.s()?, provider: r.s()?, variant: r.s()? })))
-}
-
-fn write_outcome(w: &mut W, o: Outcome) {
-    w.push(match o { Outcome::Completed => 0, Outcome::Error => 1, Outcome::Cancelled => 2 });
-}
-
-fn read_outcome(r: &mut R<'_>) -> Option<Outcome> {
-    Some(match r.u8()? { 0 => Outcome::Completed, 1 => Outcome::Error, 2 => Outcome::Cancelled, _ => return None })
-}
-
-fn write_notice(w: &mut W, Notice { id, kind }: &Notice) {
-    w.s(id);
-    match kind {
-        NoticeKind::Agent { agent, previous } => { w.push(0); w.s(agent); w.os(previous.as_deref()); }
-        NoticeKind::Model { model, previous } => { w.push(1); write_model(w, Some(model)); write_model(w, previous.as_deref()); }
-        NoticeKind::Moved { directory, previous } => { w.push(2); w.s(directory); w.os(previous.as_deref()); }
-        NoticeKind::Instructions { sources } => { w.push(3); w.n(sources.len()); for s in sources { w.s(s); } }
-        NoticeKind::Restart => w.push(4),
-        NoticeKind::Finished(Finished { agent, subagent, outcome, data, required, shell, child }) => {
-            w.push(5); w.os(agent.as_deref()); w.b(*subagent); write_outcome(w, *outcome);
-            w.os(data.as_deref()); w.b(*required); w.os(shell.as_deref()); w.os(child.as_deref());
-        }
-        NoticeKind::Text(t) => { w.push(6); w.s(t); }
-        NoticeKind::Idle => w.push(7),
-        NoticeKind::Job { id, description, script, required, body } => {
-            w.push(8); w.s(id); w.s(description);
-            match script {
-                None => w.push(0), Some(Outcome::Completed) => w.push(1),
-                Some(Outcome::Error) => w.push(2), Some(Outcome::Cancelled) => w.push(3),
-            }
-            w.b(*required);
-            w.os(body.as_deref());
-        }
-    }
-}
-
-fn read_notice(r: &mut R<'_>) -> Option<Notice> {
-    let id = r.s()?;
-    let kind = match r.u8()? {
-        0 => NoticeKind::Agent { agent: r.s()?, previous: r.os()? },
-        1 => NoticeKind::Model { model: read_model(r)??, previous: read_model(r)? },
-        2 => NoticeKind::Moved { directory: r.s()?, previous: r.os()? },
-        3 => NoticeKind::Instructions { sources: (0..r.n()?).map(|_| r.s()).collect::<Option<Vec<_>>>()? },
-        4 => NoticeKind::Restart,
-        5 => NoticeKind::Finished(Finished {
-            agent: r.os()?, subagent: r.b()?, outcome: read_outcome(r)?,
-            data: r.os()?, required: r.b()?, shell: r.os()?, child: r.os()?,
-        }),
-        6 => NoticeKind::Text(r.s()?),
-        7 => NoticeKind::Idle,
-        8 => {
-            let (id, description) = (r.s()?, r.s()?);
-            let script = match r.u8()? {
-                0 => None, 1 => Some(Outcome::Completed), 2 => Some(Outcome::Error), 3 => Some(Outcome::Cancelled),
-                _ => return None,
-            };
-            let required = r.b()?;
-            let body = if r.b()? { super::notice::cap_job_body(r.str_slice()?) } else { None };
-            NoticeKind::Job { id, description, script, required, body }
-        }
-        _ => return None,
-    };
-    Some(Notice { id, kind })
 }

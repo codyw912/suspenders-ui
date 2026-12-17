@@ -1,4 +1,4 @@
-//! Pinned sessions and pin groups for Consolidated navigation (`packages/app/src/shell/tabs/pins.ts`,
+//! Pinned sessions and pin groups for the navigation (`packages/app/src/shell/tabs/pins.ts`,
 //! `pinned-area.tsx`, #64668).
 //!
 //! Groups exist only among pins (Arc's folders): grouping a session pins it, and unpinning removes
@@ -257,6 +257,33 @@ impl PinsDoc {
         true
     }
 
+    /// Puts the pins in `order` in that order, in the places they hold now, leaving every other
+    /// pin where it is (New navigation's Pinned section, `shell/navigation/pin_drag.rs`).
+    pub fn reorder(&mut self, order: &[PinRef]) -> bool {
+        let distinct = order.iter().enumerate().all(|(i, r)| !order[..i].contains(r));
+        if !distinct || !order.iter().all(|r| self.is_pinned(r)) {
+            return false;
+        }
+        let mut next = order.iter();
+        let mut changed = false;
+        let mut place = |r: &mut PinRef| {
+            if order.contains(&*r)
+                && let Some(n) = next.next()
+                && *n != *r
+            {
+                *r = n.clone();
+                changed = true;
+            }
+        };
+        for item in &mut self.items {
+            match item {
+                PinItem::Session(r) => place(r),
+                PinItem::Group(g) => g.sessions.iter_mut().for_each(&mut place),
+            }
+        }
+        changed
+    }
+
     /// Starts a new group holding `r`, placed where `r` was pinned or at the end.
     pub fn create_group(&mut self, r: PinRef, id: String, name: String, color: PinColor) -> bool {
         let created = PinItem::Group(PinGroup { id, name, color, sessions: vec![r.clone()] });
@@ -285,6 +312,7 @@ impl PinsDoc {
                 && g.id == group_id
             {
                 g.sessions.push(r);
+                self.collapsed.remove(group_id);
                 self.prune_collapsed();
                 return true;
             }
@@ -442,18 +470,11 @@ pub fn is_current(s: &App, r: &PinRef) -> bool {
 }
 
 pub fn holds(s: &App, tab: &Tab) -> bool {
-    if tab.is_draft() || !(s.settings.navigation_prototype() || s.settings.new_navigation_enabled()) {
+    if tab.is_draft() {
         return false;
     }
     let r = PinRef::new(tab.server.clone(), tab.id.clone());
     state(s).doc.is_pinned(&r)
-}
-
-pub fn holds_session(s: &App, server: &ServerKey, id: &str) -> bool {
-    if !(s.settings.navigation_prototype() || s.settings.new_navigation_enabled()) {
-        return false;
-    }
-    state(s).doc.is_pinned(&PinRef::new(server.clone(), id))
 }
 
 /// Sessions shown for a group: all when open, or only the active session while collapsed.
@@ -602,27 +623,41 @@ pub fn menu_lines(s: &App, server: &ServerKey, session_id: &str) -> Vec<Line> {
     if current_group.is_some() {
         sub = sub.separator().item(Item::new("pin:group-out", t!("tabs.groups.removeFromGroup")));
     }
-    // New navigation groups sessions in `navigation.groups`, not in pin folders (`pinned-area.tsx:629`).
-    if s.settings.new_navigation_enabled() {
-        return vec![Line::Extra(pin_item)];
-    }
-    vec![
-        Line::Extra(pin_item),
-        Line::Sub {
-            id: "pin:group-add".into(),
-            title: t!("tabs.groups.addToGroup").into(),
-            menu: sub,
-        },
-    ]
+    // Navigation groups sessions in `navigation.groups`, not in pin folders (`pinned-area.tsx:629`).
+    let _ = sub;
+    vec![Line::Extra(pin_item)]
 }
 
-pub fn run_menu(s: &mut App, server: &ServerKey, session_id: &str, id: &str) -> bool {
+fn reveal_pin(s: &App, r: &PinRef, tx: &mut Tx) {
+    if crate::servers::registry::is_hidden(s, &r.server) {
+        return;
+    }
+    use crate::tabs::actions::NavSurface;
+    let scope = match s.nav_surface() {
+        NavSurface::Tabs
+            if s.settings.new_navigation.tab_position
+                == opencode_feature_settings::new_navigation::TabPosition::Side =>
+        {
+            "nav-tabs-scroll"
+        }
+        _ => return,
+    };
+    if let Some(g) = state(s).doc.group_of(r) {
+        tx.scroll_into_view_in(scope, format!("pin-group-row-{}", g.id));
+    }
+    tx.scroll_into_view_in(scope, format!("pin-{}", r.key()));
+}
+
+pub fn run_menu(s: &mut App, server: &ServerKey, session_id: &str, id: &str, tx: &mut Tx) -> bool {
     let Some(rest) = id.strip_prefix("pin:") else { return false };
     let r = PinRef::new(server.clone(), session_id);
     match rest {
         "pin" => update(s, |d| d.pin(r)),
         "unpin" => update(s, |d| d.unpin(&r)),
-        "group-new" => new_group(s, r),
+        "group-new" => {
+            new_group(s, r.clone());
+            reveal_pin(s, &r, tx);
+        }
         "group-out" => update(s, |d| d.remove_from_group(&r)),
         _ => match rest.strip_prefix("group-in:") {
             Some(gid) => {
@@ -630,7 +665,14 @@ pub fn run_menu(s: &mut App, server: &ServerKey, session_id: &str, id: &str) -> 
                 if already {
                     update(s, |d| d.remove_from_group(&r));
                 } else {
-                    update(s, |d| d.move_to_group(r, gid));
+                    let mut moved = false;
+                    update(s, |d| {
+                        moved = d.move_to_group(r.clone(), gid);
+                        moved
+                    });
+                    if moved {
+                        reveal_pin(s, &r, tx);
+                    }
                 }
             }
             None => return false,

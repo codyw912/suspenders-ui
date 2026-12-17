@@ -2,48 +2,138 @@
 
 pub use opencode_feature_files::*;
 
+pub(crate) mod pdf;
+pub(crate) mod pose;
 pub(crate) mod reply;
-mod link_tip_stories;
-mod markdown_stories;
-mod stories;
+pub(crate) mod split;
 
-use std::collections::HashMap;
-use std::rc::Rc;
+pub(crate) use self::pose::{
+    code_pose_stamp, html_pose_doc_stamp, narrow_owns_pose, pane_pose_bottom_corners,
+    pose_chrome_stamp,
+};
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
+mod link_tip_stories;
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
+mod markdown_stories;
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
+mod stories;
+mod workspace;
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
-use opencode_kit::client::Server;
-use opencode_kit::wire_error::WireError;
 use opencode_ui::popup::Menu;
 use rune::{DragItem, El, KeyEvent, PopupAnchor, Tx};
 use rune_kit::diff::FileStatus;
 use serde_json::Value;
 use session_view::palette::Pal;
 
-use crate::jobs::Apply;
 use crate::panels::SessionPane;
-use crate::{App, Source};
+use crate::{App, Route, Source};
 
 pub(crate) static FILES: Slot<FilesPane> = Slot::new();
 
+/// Resolves a session's directory (falling back to `draft_dir`) without coercing `App` to `&dyn FilesHost`.
+pub(crate) fn app_link_directory(app: &App, sid: &str) -> String {
+    app.session_untracked(sid)
+        .map(|s| s.directory.as_str())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| app.draft_dir())
+        .to_owned()
+}
+
 impl FilesHost for App {
-    fn files(&self) -> &FilesPane {
-        self.kernel.slots.get(&FILES)
+    crate::kernel::impl_app_slot_methods!(FILES => get: files, untracked: files_untracked, mut: files_mut, touch: touch_files -> FilesPane);
+    crate::kernel::delegate_app_host_methods!(
+        session_directory, draft_directory, live_server_ref, server_label_active,
+        format_wire_error_user, read_write_json, open_external, is_composer_focused,
+        is_side_focused, close_side_tab,
+    );
+    crate::kernel::forward_app_methods! {
+        fn can_open_in(&self) -> bool;
+        fn can_reveal_outside(&self) -> bool;
+        fn open_in_path(&self, rel: &str) -> Option<String>;
+        fn side_open(&self) -> bool;
+        fn active_file_tab(&self) -> Option<(String, Option<String>)>;
+        fn ensure_session_review(&mut self, sid: &str);
+    }
+    crate::kernel::forward_self_to!(crate::open_in =>
+        fn open_in_finder_label(&self) -> &'static str = finder_label;
+        fn open_in_drag_item(&self, rel: &str) -> Option<DragItem> = drag_item;
+        fn open_in_pick(&mut self, rel: &str, id: &str, reveal: bool, tx: &mut Tx) = pick;
+        fn open_in_launch_current(&mut self, rel: &str, remember: bool, reveal: bool) = open_current;
+    );
+    crate::kernel::forward_self_to!(crate::plugin_host =>
+        fn plugin_open_link(&mut self, href: &str, tx: &mut Tx) -> bool = open_link;
+        fn plugin_file_viewer(&self, p: &Pal, sid: &str, directory: &str, path: &str) -> Option<El> = file_viewer;
+    );
+    crate::kernel::forward_self_to!(pdf =>
+        fn sync_pdf_preview(&mut self, sid: &str, path: &str, bytes: std::sync::Arc<[u8]>) = sync_preview;
+        fn close_pdf_preview(&mut self, sid: &str, path: &str) = close_preview;
+        fn forget_pdf_session(&mut self, sid: &str) = forget_session;
+    );
+    crate::kernel::impl_app_spawn_reply_job!(FilesJob, execute_job, apply_reply);
+
+    fn checked_out_active_session_id(&self) -> Option<&str> {
+        match &*self.route {
+            Route::Session { server, id }
+                if !self.live()
+                    || crate::servers::runtime::same_peer_key(
+                        server,
+                        crate::servers::runtime::active(self),
+                    ) =>
+            {
+                Some(id.as_str())
+            }
+            _ => None,
+        }
     }
 
-    fn files_untracked(&self) -> &FilesPane {
-        self.kernel.slots.untracked(&FILES)
-    }
-
-    fn files_mut(&mut self) -> &mut FilesPane {
-        self.kernel.slots.get_mut(&FILES)
-    }
-
-    fn touch_files(&self) {
-        self.kernel.slots.touch(&FILES);
-    }
-
-    fn session_directory(&self, sid: &str) -> Option<&str> {
-        self.session(sid).map(|s| s.directory.as_str())
+    fn session_live_dir_key(&self, sid: &str) -> Option<(String, String)> {
+        let srv = self.live_server_ref()?;
+        if let Some(info) = self.session_untracked(sid) {
+            return (!info.directory.is_empty())
+                .then(|| (srv.base.clone(), info.directory.as_str().to_owned()));
+        }
+        let active = self.checkout.active_untracked();
+        let mut found: Option<(&opencode_kit::servers::ServerKey, Option<String>)> = None;
+        for key in self.checkout.keys_untracked_ref().skip(1) {
+            if crate::servers::runtime::same_peer_key(key, active) {
+                continue;
+            }
+            let Some(dir) = self
+                .checkout
+                .with_parked_nav(key, |link, _, _, _, _| {
+                    link.with_home_data(|_, sessions, _, _, _| {
+                        sessions.iter().find(|s| s.id == sid).map(|s| s.directory.as_str().to_owned())
+                    })
+                })
+                .flatten()
+                .flatten()
+            else {
+                continue;
+            };
+            if let Some((prev, _)) = &found {
+                if !crate::servers::runtime::same_peer_key(prev, key) {
+                    return None;
+                }
+                continue;
+            }
+            found = Some((key, (!dir.is_empty()).then_some(dir)));
+        }
+        let (key, Some(dir)) = found? else { return None };
+        #[cfg(not(target_arch = "wasm32"))]
+        let base = crate::servers::runtime::live_server_for_key(self, key)?.base;
+        #[cfg(target_arch = "wasm32")]
+        let base = {
+            if crate::servers::runtime::signed_out(key) {
+                return None;
+            }
+            crate::servers::runtime::listed()
+                .into_iter()
+                .find(|l| l.key == *key && !l.signed_out)
+                .map(|l| l.server.base)
+                .or_else(|| key.is_sidecar().then(crate::servers::runtime::own_server).flatten().map(|s| s.base))?
+        };
+        Some((base, dir))
     }
 
     fn session_physical_directory(&self, sid: &str) -> Option<String> {
@@ -68,10 +158,6 @@ impl FilesHost for App {
             .map(|pr| opencode_kit::path::basename(&pr.directory).to_owned())
     }
 
-    fn draft_directory(&self) -> &str {
-        self.draft_dir()
-    }
-
     fn draft_physical_directory(&self) -> Option<String> {
         let dir = self.draft_dir();
         if dir.is_empty() {
@@ -89,17 +175,53 @@ impl FilesHost for App {
     /// `sync.data.path.home`), as `App::tilde` reads it.
     fn home_directory(&self) -> std::borrow::Cow<'_, str> {
         let server = crate::servers::runtime::active(self);
-        if server.is_sidecar() {
+        if crate::servers::runtime::is_local_sidecar(server) {
             return self.home.as_str().into();
         }
         crate::servers::health::home(server).unwrap_or_default().into()
     }
 
-    fn live_server(&self) -> Option<&Server> {
-        match &*self.source {
-            Source::Live { server, .. } => Some(server),
-            Source::Fixture => None,
-        }
+    fn markdown_pictures(&self) -> Option<Pictures> {
+        // A tracked read: the store is touched as its pictures land and decode
+        // (`composer_input.attach`), so a file that draws images builds again.
+        let media = &self.composer_ext.attach.store;
+        let store = media.markdown.clone();
+        Some(Pictures {
+            version: store.version(),
+            read: std::rc::Rc::new(move |directory, src| store.image(directory, src)),
+            viewing: media.viewing.as_ref().map(|v| v.id().to_owned()),
+            flight: session_view::images::viewer::flight(self),
+        })
+    }
+
+    fn open_markdown_image(
+        &mut self,
+        id: &str,
+        name: &str,
+        directory: Option<&str>,
+        src: &str,
+        image: rune::Image,
+        tx: &mut Tx,
+    ) {
+        session_view::images::viewer::open_markdown_image(self, id, name, directory, src, image, None, tx);
+    }
+
+    fn math_client(&self) -> Option<&rune_kit::math::Client> {
+        Some(self.kernel.slots.untracked(&crate::app::MATH))
+    }
+
+    fn open_diagram_id(&self) -> Option<u64> {
+        self.timeline_fx.diagram.open_file_id()
+    }
+
+    fn open_diagram(
+        &mut self,
+        id: u64,
+        source: std::rc::Rc<str>,
+        style: std::rc::Rc<rune_kit::MarkdownStyle>,
+        tx: &mut Tx,
+    ) {
+        crate::diagram::open_file(self, id, source, style, tx);
     }
 
     fn fixture_root(&self) -> Option<&Value> {
@@ -108,25 +230,8 @@ impl FilesHost for App {
             .filter(|v| !v.is_null())
     }
 
-    fn server_label(&self) -> String {
-        crate::servers::runtime::label(crate::servers::runtime::active(self))
-    }
-
-    fn format_wire_error(&self, what: &str, error: &WireError) -> String {
-        let server = self.server_label();
-        crate::errors::UserError::from_wire(what, &server, error).description()
-    }
-
-    fn read_json(&self, ns: &str, key: &str) -> Option<Value> {
-        crate::storage::json(ns, key)
-    }
-
-    fn write_json(&self, ns: &str, key: &str, value: &Value) {
-        crate::storage::set_json(ns, key, value);
-    }
-
-    fn open_external(&mut self, url: &str, tx: &mut Tx) {
-        crate::open_in::open_external(tx, url);
+    fn web_link_menu(&mut self, url: &str, press: rune::PointerPress, tx: &mut Tx) -> bool {
+        reply::web_menu(self, url, crate::surfaces::browser::links::LinkSource::FileViewer, press, tx)
     }
 
     fn route_web_link(&mut self, sid: Option<&str>, url: &str, from_file: bool, tx: &mut Tx) {
@@ -135,32 +240,12 @@ impl FilesHost for App {
         } else {
             crate::surfaces::browser::links::LinkSource::Chat
         };
-        self.route_web_or_app_link(sid, url, source, None, tx);
-    }
-
-    fn can_open_in(&self) -> bool {
-        App::can_open_in(self)
-    }
-
-    fn can_reveal_outside(&self) -> bool {
-        App::can_reveal_outside(self)
+        self.route_web_or_app_link(sid, url, source, crate::surfaces::browser::links::LinkOpen::Click, tx);
     }
 
     fn open_in_current(&self) -> Option<OpenInCurrent> {
         let (label, icon, busy) = crate::open_in::current_info(self)?;
         Some(OpenInCurrent { label, icon, busy })
-    }
-
-    fn open_in_finder_label(&self) -> &'static str {
-        crate::open_in::finder_label(self)
-    }
-
-    fn open_in_path(&self, rel: &str) -> Option<String> {
-        App::open_in_path(self, rel)
-    }
-
-    fn open_in_drag_item(&self, rel: &str) -> Option<DragItem> {
-        crate::open_in::drag_item(self, rel)
     }
 
     fn open_in_menu_options(&self, with_current: bool) -> Vec<OpenInMenuOption> {
@@ -183,14 +268,6 @@ impl FilesHost for App {
         }
     }
 
-    fn open_in_pick(&mut self, rel: &str, id: &str, reveal: bool, tx: &mut Tx) {
-        crate::open_in::pick(self, rel, id, reveal, tx);
-    }
-
-    fn open_in_launch_current(&mut self, rel: &str, remember: bool, reveal: bool) {
-        crate::open_in::open_current(self, rel, remember, reveal);
-    }
-
     fn open_in_reveal(&mut self, rel: &str) {
         self.open_in_app_as(crate::open_in::FINDER, rel, false, true);
     }
@@ -199,21 +276,10 @@ impl FilesHost for App {
         crate::open_in::reveal_abs(self, abs_path.to_owned());
     }
 
-    fn side_open(&self) -> bool {
-        App::side_open(self)
-    }
-
-    fn is_composer_focused(&self) -> bool {
-        self.composer.focused
-    }
-
-    fn is_side_focused(&self) -> bool {
-        self.kernel.slots.get(&crate::panels::SIDE).focus.is_focused()
-    }
-
     fn visibility_stamp(&self) -> Option<u64> { reply::visibility_stamp(self) }
-    fn active_file_tab(&self) -> Option<(String, Option<String>)> {
-        App::active_file_tab(self)
+
+    fn is_route_side_effects_armed(&self) -> bool {
+        crate::session::meta::open::is_route_side_effects_armed(self)
     }
 
     fn visible_file_tabs(&self) -> Vec<(String, String)> {
@@ -315,7 +381,7 @@ impl FilesHost for App {
             return Some(sid);
         }
         let pane_w = crate::plugin_host::native::sidebar::current_panel_width(self);
-        self.workspace_panes.panel_sidebar.is_opened(pane_w).then_some(sid)
+        self.workspace_panes.panel_sidebar.is_opened(crate::plugin_host::native::sidebar::Tree::Files, pane_w).then_some(sid)
     }
 
     fn session_open_file_tabs(&self, sid: &str) -> (Vec<String>, Option<String>) {
@@ -362,6 +428,15 @@ impl FilesHost for App {
         tabs
     }
 
+    fn file_tab_opening(&mut self, sid: &str, origin: crate::files::ops::OpenOrigin) {
+        // The Open file launcher's tree is Open file's: a pick there opens the file with its tree
+        // shut, as from anywhere else. Only the tree beside an open file keeps itself shown.
+        let from_launcher = self.session_open_file_tabs(sid).1.as_deref() == Some(data::OPEN_TAB_ID);
+        if origin == crate::files::ops::OpenOrigin::Elsewhere || from_launcher {
+            self.workspace_panes.panel_sidebar.files_tree_shown = false;
+        }
+    }
+
     fn open_side_tab(
         &mut self,
         sid: &str,
@@ -391,10 +466,6 @@ impl FilesHost for App {
         }
     }
 
-    fn close_side_tab(&mut self, tab_key: &str, tx: &mut Tx) {
-        App::close_side_tab(self, tab_key, tx);
-    }
-
     fn set_file_filter(&mut self, query: &str, focus: bool) {
         crate::plugin_host::native::files::sync_picker_filter(self, query, focus);
     }
@@ -421,16 +492,58 @@ impl FilesHost for App {
         });
     }
 
-    fn plugin_open_link(&mut self, href: &str, tx: &mut Tx) -> bool {
-        crate::plugin_host::open_link(self, href, tx)
+    fn html_pose_layer_id(
+        &self,
+        p: &Pal,
+        sid: &str,
+        path: &str,
+    ) -> Option<rune::present::RetainedLayerId> {
+        pose::html_pose_layer_id(self, p, sid, path)
     }
 
-    fn plugin_file_viewer(&self, p: &Pal, sid: &str, directory: &str, path: &str) -> Option<El> {
-        crate::plugin_host::file_viewer(self, p, sid, directory, path)
+    fn code_pose_layer_id(
+        &self,
+        p: &Pal,
+        sid: &str,
+        path: &str,
+    ) -> Option<rune::present::RetainedLayerId> {
+        pose::code_pose_layer_id(self, p, sid, path)
+    }
+
+    fn pdf_file_viewer(
+        &self,
+        p: &Pal,
+        sid: &str,
+        path: &str,
+        bytes: Option<&std::sync::Arc<[u8]>>,
+        size: usize,
+    ) -> Option<El> {
+        Some(pdf::view(self, p, sid, path, bytes, size))
     }
 
     fn opens_as_page(&self, path: &str) -> bool {
-        App::opens_as_page_for_session(self, self.active_session_id(), path)
+        !data::is_outside(path) && App::opens_as_page_for_session(self, self.active_session_id(), path)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_open_outside_html(&mut self, sid: &str, path: &str, tx: &mut Tx) -> bool {
+        let Some((url, spec)) = self.outside_html_preview(sid, path) else { return false };
+        self.show_pane_tab(tx, |s| {
+            s.open_resolved_preview_tab(Some(sid), &url, spec, None, true, None);
+        });
+        true
+    }
+
+    fn can_toggle_window_full_screen(&self) -> bool {
+        self.fixture_run.stage.is_none()
+    }
+
+    fn fullscreen_blocked_by_overlay(&self) -> bool {
+        self.settings_open()
+            || !self.kernel.overlays.is_empty()
+            || self.kernel.slots.get(&crate::switcher::SWITCHER).is_open()
+            || self.kernel.slots.get(&crate::project_switcher::PROJECT_SWITCHER).is_open()
+            || rune::Tracked::untracked(&self.plugins).dialog_open()
     }
 
     fn can_preview_in_browser(&self, sid: &str) -> bool {
@@ -443,329 +556,38 @@ impl FilesHost for App {
         });
     }
 
-    fn try_open_artifact_link(&mut self, sid: &str, href: &str) -> bool {
-        App::try_open_artifact_link(self, sid, href)
-    }
-
-    fn open_page_tab(&mut self, sid: &str, url: &str) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.browser_unsupported() {
-            return;
-        }
-        self.open_new_browser_tab_for_session(Some(sid), url, None, true);
-    }
-
-    fn ensure_session_review(&mut self, sid: &str) {
-        App::ensure_session_review(self, sid);
-    }
 
     fn review_file_status(&self, sid: &str, path: &str) -> Option<FileStatus> {
+        let live_base = self.live_server_ref().map(|s| s.base.as_str());
         self.kernel
             .slots
             .get(&crate::review::REVIEW)
-            .sessions
-            .get(sid)
+            .session_for(sid, live_base)
             .and_then(|sr| sr.meta.iter().find(|m| m.path == path))
             .map(|m| m.status)
     }
 
-    fn spawn_job(&mut self, job: FilesJob) {
-        self.job(move |srv| {
-            let reply = execute_job(srv, job);
-            Box::new(move |s: &mut App, tx: &mut Tx| apply_reply(s, reply, tx)) as Apply
-        });
-    }
-}
-
-/// `true` when non-`file:` tab `plugin:tab_id` (present in `stored.all`) is guaranteed to appear
-/// in `resolve_side_region().strip`, skipping `surfaces_version()`.
-fn active_non_file_tab_listed(
-    app: &App, plugins: &crate::plugin_host::PluginHost, other: &crate::plugin_host::Plugin,
-    plugin: &str, tab_id: &str, view_sid: &str, stored: &crate::panels::SessionTabs,
-) -> bool {
-    use std::hash::{Hash, Hasher};
-    use crate::plugin_host::ui::{panel_cache::{ListedKeyRef, deps_may_reenter}, surfaces::stamp_surface_deps};
-    #[cfg(not(target_arch = "wasm32"))]
-    if other.half.is_builtin(crate::surfaces::browser::PLUGIN) && plugins.mcp_calls.borrow().is_empty()
-        && other.adopted_script().is_some()
-        && let Ok(id) = tab_id.parse::<u64>()
-        && rune::Tracked::untracked(&app.workspace_panes.browser).host.tab(id).is_some()
-        && !crate::plugin_host::native::embeds::is_embed_tab(app, id)
-    { return true; }
-    let (mut list_panels, mut list_len, mut open_buf, mut open_len) = ([([0u8; 64], 0usize); 4], 0usize, [""; 32], 0usize);
-    {
-        let c = other.half.contribs.borrow();
-        if c.panels.iter().any(|p| p.spec.id == tab_id && p.f("list").is_none() && p.f("enabled").is_none() && p.spec.enabled != Some(false)) { return true; }
-        if c.panels.iter().any(|p| p.f("list").is_none() && p.spec.id == tab_id) { return false; }
-        for q in c.panels.iter().filter(|q| q.f("list").is_some() && q.f("enabled").is_none() && q.spec.enabled != Some(false)) {
-            let b = q.spec.id.as_bytes();
-            if list_len == list_panels.len() || b.len() > 64 { return false; }
-            list_panels[list_len].0[..b.len()].copy_from_slice(b);
-            list_panels[list_len].1 = b.len();
-            list_len += 1;
-        }
-        if list_len == 0 { return false; }
-        for k in &stored.all {
-            let Some(kid) = k.strip_prefix(plugin).and_then(|r| r.strip_prefix(':')) else { continue };
-            if c.panels.iter().any(|q| q.f("list").is_none() && q.spec.id == kid) { continue; }
-            if open_len == open_buf.len() { return false; }
-            open_buf[open_len] = kid;
-            open_len += 1;
-        }
-    }
-    let Some(script) = other.adopted_script() else { return false };
-    let mut h = std::hash::DefaultHasher::new();
-    (other.half.surface_version(Some(script)), &open_buf[..open_len]).hash(&mut h);
-    let (asked, map) = (h.finish(), plugins.panel_listed.borrow());
-    list_panels[..list_len].iter().any(|(buf, len)| {
-        std::str::from_utf8(&buf[..*len]).ok().and_then(|pid| map.get(&(plugin, pid, view_sid) as &dyn ListedKeyRef)).is_some_and(|e| {
-            e.asked == asked && !deps_may_reenter(&e.reads) && stamp_surface_deps(app, plugins, &e.reads) == e.read
-                && e.tabs.iter().any(|t| t.instance == tab_id)
-        })
-    })
-}
-
-impl App {
-    /// Returns `(session_id, Some(file_path) | None /* file:open */)` when a `file:*` tab is active & visible:
-    /// the routed session, which the tab draws for (a subagent on its root's strip).
-    pub fn active_file_tab(&self) -> Option<(String, Option<String>)> {
-        if !(self.side_open() || self.fixture_run.stage.is_some()) {
-            return None;
-        }
-        let view_sid = self.active_session_id()?;
-        let plugins = rune::Tracked::untracked(&self.plugins);
-        let (_, fp) = plugins.running().find(|(_, p)| p.manifest.id == "file")?;
-        let (no_panels, all_list, builtin_main_list) = {
-            let c = fp.half.contribs.borrow();
-            let all_list = c.panels.iter().all(|p| p.f("list").is_some());
-            let builtin_main = fp.half.is_builtin("file")
-                && c.panels.len() == 1
-                && c.panels[0].spec.id == "main"
-                && c.panels[0].f("list").is_some()
-                && c.panels[0].f("enabled").is_none()
-                && c.panels[0].spec.enabled != Some(false);
-            (c.panels.is_empty(), all_list, builtin_main)
+    fn on_markdown_selection_change(&mut self, sid: &str, path: &str, scroll_key: &str, selection: MarkdownSelection<'_>, tx: &mut Tx) {
+        let update = match selection {
+            MarkdownSelection::Cleared => crate::quote::SelectionUpdate::Cleared,
+            MarkdownSelection::Dragging => crate::quote::SelectionUpdate::Dragging,
+            MarkdownSelection::Selected { text, truncated, backward, ident, marks } => {
+                crate::quote::SelectionUpdate::Selected { text, truncated, backward, ident, marks }
+            }
         };
-        if no_panels || (all_list && fp.adopted_script().is_none()) {
-            return None;
+        crate::quote::markdown_selection_changed(self, sid, path, scroll_key, update, tx);
+    }
+
+    fn can_quote_markdown_selection(&self, sid: &str, path: &str, selected: &str) -> bool {
+        crate::quote::QuoteHost::quote_session(self) == Some(sid)
+            && crate::quote::QuoteHost::markdown_quote_visible(self, sid, path)
+            && crate::quote::can_quote(self, selected)
+    }
+
+    fn quote_markdown_selection(&mut self, sid: &str, path: &str, selected: &str, tx: &mut Tx) {
+        if self.can_quote_markdown_selection(sid, path, selected) {
+            crate::quote::quote_selected_from(self, selected, crate::quote::file_source(path), false, None, tx);
         }
-        let panel_sid = self.panel_root(view_sid);
-        let side = self.kernel.slots.get(&crate::panels::SIDE);
-        let stored = side.sessions.get(panel_sid).map(|st| &st.tab_state.tabs);
-        if all_list && stored.is_none_or(|s| !s.all.iter().any(|k| k.starts_with("file:"))) {
-            return None;
-        }
-        if let Some(stored) = stored
-            && let Some(act) = stored.active.as_deref()
-            && stored.all.iter().any(|k| k == act)
-        {
-            if let Some(id) = act.strip_prefix("file:") {
-                if builtin_main_list {
-                    if id == data::OPEN_TAB_ID {
-                        return Some((view_sid.to_owned(), None));
-                    }
-                    if let Some(path) = data::file_tab_path(id) {
-                        return Some((view_sid.to_owned(), Some(path)));
-                    }
-                }
-            } else if let Some((plugin, tab_id)) = act.split_once(':')
-                && let Some((_, other)) = plugins.running().find(|(_, p)| p.manifest.id == plugin)
-                && active_non_file_tab_listed(self, plugins, other, plugin, tab_id, view_sid, stored)
-            {
-                return None;
-            }
-        }
-        let reg = self.resolve_side_region()?;
-        let act = reg.active.as_deref()?;
-        let id = act.strip_prefix("file:")?;
-        if id == data::OPEN_TAB_ID {
-            Some((reg.view_session.clone(), None))
-        } else {
-            data::file_tab_path(id).map(|p| (reg.view_session.clone(), Some(p)))
-        }
-    }
-
-    pub fn ensure_workspace_files(&mut self, session_id: &str) {
-        ensure_workspace_files(self, session_id);
-    }
-
-    pub fn refresh_workspace_tree(&mut self, session_id: &str, force: bool) {
-        refresh_workspace_tree(self, session_id, force);
-    }
-
-    pub fn toggle_workspace_dir(&mut self, dir_path: &str) {
-        toggle_workspace_dir(self, dir_path);
-    }
-
-    pub fn ensure_file_loaded(&mut self, session_id: &str, path: &str) {
-        ensure_file_loaded(self, session_id, path);
-    }
-
-    pub fn open_workspace_file(
-        &mut self,
-        path: &str,
-        preview: bool,
-        line: Option<u32>,
-        tx: &mut Tx,
-    ) {
-        open_workspace_file(self, path, preview, line, tx);
-    }
-
-    pub fn open_workspace_file_at(
-        &mut self,
-        path: &str,
-        preview: bool,
-        lines: Option<(u32, u32)>,
-        tx: &mut Tx,
-    ) {
-        open_workspace_file_at(self, path, preview, lines, tx);
-    }
-
-    pub fn open_workspace_file_for_session(
-        &mut self,
-        sid: &str,
-        path: &str,
-        preview: bool,
-        lines: Option<(u32, u32)>,
-        steal_focus: bool,
-        tx: &mut Tx,
-    ) {
-        open_workspace_file_for_session(self, sid, path, preview, lines, steal_focus, tx);
-    }
-
-    pub fn open_workspace_file_viewer(
-        &mut self,
-        sid: &str,
-        path: &str,
-        preview: bool,
-        lines: Option<(u32, u32)>,
-        steal_focus: bool,
-        tx: &mut Tx,
-    ) {
-        open_workspace_file_viewer(self, sid, path, preview, lines, steal_focus, tx);
-    }
-
-    pub fn open_workspace_file_source(
-        &mut self,
-        sid: &str,
-        path: &str,
-        preview: bool,
-        lines: Option<(u32, u32)>,
-        steal_focus: bool,
-        tx: &mut Tx,
-    ) {
-        open_workspace_file_source(self, sid, path, preview, lines, steal_focus, tx);
-    }
-
-    pub fn filtered_sidebar_files(&self, session_id: &str) -> Vec<String> {
-        filtered_sidebar_files(self, session_id)
-    }
-
-    pub fn filtered_files(&self, session_id: &str, query: &str) -> Vec<String> {
-        filtered_files(self, session_id, query)
-    }
-
-    pub fn submit_files_filter(&mut self, tx: &mut Tx) {
-        submit_files_filter(self, tx);
-    }
-
-    pub fn request_sidebar_file_search(&mut self) {
-        request_sidebar_file_search(self);
-    }
-
-    pub fn request_file_search(&mut self, session_id: &str, query: &str) {
-        request_file_search(self, session_id, query);
-    }
-
-    pub fn link_directory(&self, sid: &str) -> String {
-        link_directory(self, sid)
-    }
-
-    pub fn open_reply_link(&mut self, href: &str, tx: &mut Tx) {
-        open_reply_link(self, href, tx);
-    }
-
-    /// Handles `Links:Open` from a third-party plugin or any tool-scoped call: refuses raw UNC,
-    /// `file://`, `oc-preview://`, `workspace://`, and `artifact://` links; opens relative
-    /// workspace files strictly in the Files source viewer (never minting an `oc-preview://`
-    /// grant); ignores outside local files; and routes regular web links safely (refusing
-    /// same-server artifact URLs and marking tool-opened tabs `agent_driven`).
-    pub fn open_restricted_plugin_link(
-        &mut self,
-        sid: Option<&str>,
-        href: &str,
-        agent: bool,
-        tx: &mut Tx,
-    ) {
-        let trimmed = href.trim();
-        if trimmed.is_empty()
-            || browser_policy::is_raw_unc_href(trimmed)
-            || browser_policy::is_file_scheme(trimmed)
-            || browser_policy::preview::is_preview_scheme(trimmed)
-            || browser_policy::preview::is_workspace_scheme(trimmed)
-            || browser_policy::preview::is_artifact_scheme(trimmed)
-        {
-            return;
-        }
-        let Some(sid) = sid.map(str::to_owned) else { return };
-        let dir = link_directory(self, &sid);
-        let home = FilesHost::home_directory(self).into_owned();
-        match crate::files::links::classify(trimmed, "", &dir, &home) {
-            crate::files::links::Link::Inside { path, lines, .. }
-            | crate::files::links::Link::Skill { path, lines }
-            | crate::files::links::Link::Machine { path, lines } => {
-                self.open_workspace_file_source(&sid, &path, false, lines, true, tx);
-            }
-            crate::files::links::Link::Web(url) => {
-                // A plugin's link reaches the OS only as `http(s)`: `mailto:` and app schemes are
-                // copied, never opened and never offered on the review bar.
-                let is_http = url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-                    || url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
-                if !is_http {
-                    if !agent && browser_policy::classify_app_link(&url, browser_policy::AppSchemeSource::Conversation).is_some() {
-                        tx.copy(url.clone());
-                        crate::status_toast::say(self, opencode_i18n::t!("common.copied").to_owned(), String::new());
-                    }
-                    return;
-                }
-                self.route_plugin_web_or_app_link(
-                    Some(&sid),
-                    &url,
-                    crate::browser::links::LinkSource::Chat,
-                    agent,
-                    tx,
-                );
-            }
-            crate::files::links::Link::Heading(_) | crate::files::links::Link::Outside { .. } => {}
-        }
-    }
-
-    pub fn open_link(&mut self, sid: &str, from: Option<&str>, href: &str, tx: &mut Tx) {
-        open_link(self, sid, from, href, tx);
-    }
-
-    pub fn reply_code_links(&self, body: &str, live: bool) -> Option<Rc<HashMap<String, Option<String>>>> {
-        reply_code_links(self, body, live)
-    }
-
-    pub fn toggle_rendered(&mut self, sid: &str, path: &str, tx: &mut Tx) {
-        toggle_rendered(self, sid, path, tx);
-    }
-
-    pub fn set_file_wrap(&mut self, sid: &str, path: &str, wrap: bool) {
-        set_file_wrap(self, sid, path, wrap);
-    }
-
-    pub fn sync_rendered_find(&mut self, sid: &str, path: &str, tx: &mut Tx) -> bool {
-        sync_rendered_find(self, sid, path, tx)
-    }
-
-    pub fn file_find_step(&mut self, sid: &str, path: &str, forward: bool, tx: &mut Tx) {
-        file_find_step(self, sid, path, forward, tx);
-    }
-
-    pub fn scroll_to_heading(&mut self, sid: &str, path: &str, anchor: &str, tx: &mut Tx) {
-        scroll_to_heading(self, sid, path, anchor, tx);
     }
 }
 
@@ -778,14 +600,37 @@ impl Feature<App> for FilesFeature {
     }
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
+        builder.register_slot(&split::WORKSPACE_CODE_SPLIT);
+        #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
         builder.register_slot(&FILES);
-        builder.add_setup("files.waker", |s, w| s.kernel.slots.get_mut(&FILES).set_waker(w));
+        builder.register_slot(&pdf::PDF_PREVIEWS);
+        builder.register_overlay(
+            opencode_kernel::OverlayRegistration::<App>::new("overlay.files.video")
+                .with_render(crate::overlays::layer::MEDIA_LIGHTBOX, |s, cx| {
+                    split::ready_module(s).map_or_else(Vec::new, |m| {
+                        (m.render_video_overlay)(s, &crate::palette::pal(s.dark(cx)), cx)
+                    })
+                })
+                .above("overlay.tool_details")
+                .with_key(|s, ev, tx| split::ready_module(s).is_some_and(|m| (m.key_video_overlay)(s, ev, tx))),
+        );
+        builder.add_setup("files.split_waker", |s, w| {
+            rune::split::set_stale_build_waker(w.clone());
+            s.kernel.slots.get_or_default_mut_untracked(&split::WORKSPACE_CODE_SPLIT).set_waker(w.clone());
+            #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
+            split::init_eager(s, w);
+            #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+            let _ = w;
+        });
         // Precaution: reads `active_session_id()`, which `jobs.poll` closures may mutate.
         builder
             .schedule(crate::tick::stage::INGEST_PAGES, "files.reply_links", |s, _, tx| {
-                poll_reply_links(s, tx)
+                split::ready_module(s).is_some_and(|m| (m.poll_reply_links)(s, tx))
             })
             .after("jobs.poll");
+        builder
+            .schedule(crate::tick::stage::REACT_PANELS, "files.split", |s, _, tx| split::poll(s, tx))
+            .after("panels.poll");
         // Known/precaution: `files.poll` (`finish_file_link`) can open a side tab mutating
         // `panels::SIDE`, while `review.poll` reads `side_open()` (`should_refresh_on_poll`).
         builder

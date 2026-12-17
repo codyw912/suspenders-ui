@@ -6,13 +6,13 @@ use rune_knobs::{Group, Knob};
 
 use crate::App;
 use crate::settings::pages::experimental;
-use crate::settings::preferences::{
-    ChoiceControl, ChoiceCurrent, PreferenceControl, PreferenceRow, SwitchControl, SwitchWrite,
-};
-use crate::settings::{Choice as _, Organize, Settings};
+use crate::settings::preferences::{PreferenceControl, PreferenceRow, SwitchControl, SwitchWrite};
+use crate::settings::Settings;
 
-#[allow(unused_imports)]
-pub use session_view::dock::knobs::{ARRIVE, ARRIVE_SLIDE, FACE_IN, FACE_RISE, FADE_OUT, MORPH_BOUNCE, MORPH_CURVE, MORPH_DURATION, QUESTION_DOCK, QUESTION_MAX};
+/// The panel's knobs as agents read and move them (`knobs_list`, `knobs_set`, `knobs_reset`).
+#[cfg(feature = "knobs")]
+pub(crate) mod agent;
+
 #[allow(unused_imports)]
 pub use session_view::knobs::*;
 
@@ -33,8 +33,6 @@ pub const SLOW: Knob = Knob::choice("Slow motion (0.25x)", &["Off", "On"], 0).ab
 
 const EXPERIMENTAL_GROUP: &str = "Experimental";
 const ON_OFF: &[&str] = &["Off", "On"];
-const ORGANIZE_LABELS: &[&str] = &["One list", "Customize", "Recent", "Consolidated"];
-const ORGANIZE_LABELS_BASIC: &[&str] = &["One list", "Customize"];
 
 const fn exp_switch(name: &'static str, about: &'static str) -> Knob {
     Knob::choice(name, ON_OFF, 0).about(about).hints(ON_OFF)
@@ -55,59 +53,25 @@ struct Mirror {
 const fn bool_f32(on: bool) -> f32 { if on { 1.0 } else { 0.0 } }
 fn is_on(v: f32) -> bool { v > 0.5 }
 
-fn resolve_organize(v: f32) -> Option<Organize> {
-    let opts = Organize::options();
-    opts.get((v.round().max(0.0) as usize).min(opts.len().saturating_sub(1))).copied()
-}
-
 fn read_pref(row: &PreferenceRow, st: &Settings) -> f32 {
     match row.control {
         PreferenceControl::Switch(sw) => bool_f32((sw.get)(st)),
-        PreferenceControl::Choice(ChoiceControl { current: ChoiceCurrent::Static(get), .. })
-            if row.key.target == "settings-sidebar-organize" =>
-        {
-            Organize::options().iter().position(|o| o.name() == get(st)).unwrap_or(0) as f32
-        }
         PreferenceControl::Choice(_) => 0.0,
     }
 }
 
 fn pref_knob(row: &PreferenceRow) -> Knob {
     match row.key.target {
-        "settings-new-navigation" => exp_switch("New navigation", "Tabs or one customizable sessions list"),
-        "settings-tab-groups" => exp_switch("Tab groups", "Group session tabs in vertical sidebar"),
-        "settings-sidebar-sections" => exp_switch("Sidebar sections", "Multi-select side tabs into collapsible headers"),
-        "settings-sidebar-organize" => {
-            let labels = if Organize::options().len() > 2 { ORGANIZE_LABELS } else { ORGANIZE_LABELS_BASIC };
-            Knob::choice("Organize vertical sidebar", labels, 0)
-                .label("Vertical sidebar")
-                .about("How side tabs organize sessions")
-                .hints(labels)
-        }
-        "settings-question-composer" => exp_switch("New question UI", "Answer questions inline inside the composer"),
         "settings-new-code-mode-timeline" => exp_switch("New Code Mode timeline", "Flatten Code Mode scripts into timeline rows"),
+        "settings-transcript-media" => exp_switch("Media in the timeline", "Show the images, video and audio a reply names"),
         "settings-timeline-tiles" => exp_switch("Timeline icon tiles", "Show 22 pt outline timeline icon tiles"),
         "settings-readability" => exp_switch("High-readability timeline", "Narrower prose measure and tuned typography"),
         "settings-snooze-tabs" => exp_switch("Snooze tabs", "Temporarily hide tabs from their menu"),
+        "settings-sources" => SOURCES_ENABLED,
         #[cfg(target_os = "macos")]
         "settings-styled-menus" => exp_switch("Styled menus", "Draw themed menus instead of native macOS"),
         _ => exp_switch(row.title_text(), ""),
     }
-}
-
-fn write_new_nav_cli(s: &mut App, enable: bool) {
-    if enable && !s.settings.new_navigation.seeded {
-        s.settings.new_navigation = crate::settings::new_navigation::seed(
-            s.settings.tab_layout,
-            s.settings.sidebar_organize,
-            s.settings.navigation,
-            s.settings.tab_grouping,
-            &s.settings.new_navigation,
-        );
-    } else {
-        s.settings.new_navigation.enabled = enable;
-    }
-    *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
 }
 
 impl Mirror {
@@ -129,11 +93,6 @@ impl Mirror {
                 SwitchWrite::Host(write) => write(s, is_on(v)),
                 SwitchWrite::HostTx(write) => write(s, is_on(v), tx),
             },
-            PreferenceControl::Choice(ch) if row.key.target == "settings-sidebar-organize" => {
-                if let Some(opt) = resolve_organize(v) {
-                    ch.set.apply(s, opt.name(), tx);
-                }
-            }
             PreferenceControl::Choice(_) => {}
         }
     }
@@ -143,22 +102,13 @@ impl Mirror {
             s.settings.record_glitches = is_on(v);
             return;
         };
-        match row.control {
-            PreferenceControl::Switch(SwitchControl { set: SwitchWrite::Setting(write), .. }) => write(&mut s.settings, is_on(v)),
-            PreferenceControl::Switch(_) if row.key.target == "settings-new-navigation" => write_new_nav_cli(s, is_on(v)),
-            PreferenceControl::Choice(_) if row.key.target == "settings-sidebar-organize" => {
-                if let Some(opt) = resolve_organize(v) {
-                    s.settings.sidebar_organize = opt;
-                    *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
-                }
-            }
-            _ => {}
+        if let PreferenceControl::Switch(SwitchControl { set: SwitchWrite::Setting(write), .. }) = row.control {
+            write(&mut s.settings, is_on(v));
         }
     }
 }
 
-/// Mirror descriptors in `experimental::PREFERENCES` order (`New navigation` precedes legacy
-/// sidebar rows so disabling it unlocks them within the same tick), followed by `Rewind`.
+/// Mirror descriptors in `experimental::PREFERENCES` order, followed by `Rewind`.
 fn mirrors() -> &'static [Mirror] {
     static ALL: std::sync::OnceLock<Vec<Mirror>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
@@ -184,7 +134,7 @@ fn other_knobs_hash(knobs: &rune_knobs::Knobs) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (name, val) in &knobs.values {
-        if name != SOURCES_ENABLED.name && name != SOURCES_ICONS.name && find_mirror(name).is_none() {
+        if name != SOURCES_ICONS.name && find_mirror(name).is_none() {
             name.hash(&mut h);
             (if *val == 0.0 { 0u32 } else { val.to_bits() }).hash(&mut h);
         }
@@ -192,21 +142,10 @@ fn other_knobs_hash(knobs: &rune_knobs::Knobs) -> u64 {
     h.finish()
 }
 
-fn experimental_group(legacy: bool) -> Group {
-    let mut list = Vec::with_capacity(MIRRORED_LEN + 2);
-    for m in mirrors() {
-        let include = match m.row.map(|r| r.key.target) {
-            Some("settings-new-navigation") => crate::settings::new_navigation::available(),
-            Some("settings-tab-groups" | "settings-sidebar-sections" | "settings-sidebar-organize") => legacy,
-            Some("settings-question-composer") => crate::settings::question_composer_available(),
-            _ => true,
-        };
-        if include {
-            list.push(m.knob);
-        }
-    }
-    // Merge `session_view::knobs::EXPERIMENTS` so the panel has one Experimental group.
-    list.push(SOURCES_ENABLED);
+fn experimental_group() -> Group {
+    let mut list = Vec::with_capacity(MIRRORED_LEN + 1);
+    list.extend(mirrors().iter().map(|m| m.knob));
+    // Keep `session_view::knobs::SOURCES_ICONS` in the Experimental group beside the mirrored Sources toggle.
     list.push(SOURCES_ICONS);
     Group::new(EXPERIMENTAL_GROUP, "window", Box::leak(list.into_boxed_slice()))
 }
@@ -235,39 +174,28 @@ pub fn time_scale(s: &App) -> f32 {
     s.diag.knobs.get(&SPEED) * if s.diag.knobs.get(&SLOW) > 0.5 { 0.25 } else { 1.0 }
 }
 
-/// Every knob group in canonical panel order. Each group stays defined in the module it tunes;
-/// listing them explicitly instead of using `rune_register` keeps the registry populated on
-/// `wasm32` too, where `linkme` falls back to an empty slice.
+const TABLES_GROUP: Group =
+    Group::new("Tables", "timeline", &[TABLE_SURFACE, TABLE_WIDTH]).under(EXPERIMENTAL_GROUP);
+const TILES_GROUP: Group =
+    Group::new("Tiles", "timeline", &[TILE_STYLE, TILE_RUNNING]).under(EXPERIMENTAL_GROUP);
+
+/// Every knob group in canonical panel order. Listing them explicitly instead of using
+/// `rune_register` keeps the registry populated on `wasm32` too, where `linkme` falls back to an
+/// empty slice.
 const GROUPS: &[Group] = &[
     Group::new("Global", "window", &[SPEED, SLOW]),
-    Group::new("Composer", "composer", &[CAPSULE_FILL, CAPSULE_RADIUS, CAPSULE_RING, JUMP_PLACE, COMPOSER_FADE]),
+    session_view::jump::GROUP,
     session_view::knobs::CHROME,
-    QUESTION_DOCK,
-    TIMELINE_GROUP,
-    TILES,
-    TABLES,
-    crate::disclosure::GROUP,
-    WORKING,
-    crate::terminal::TERMINAL_GROUP,
-    crate::title_change::TITLE,
-    crate::compaction::GROUP,
-    crate::copied::GROUP,
-    crate::popover::motion::GROUP,
-    crate::stream_pace::GROUP,
-    crate::todos::GROUP,
-    crate::plugin_host::ui::titlebar_pill::GROUP,
-    crate::location_missing::faces::GROUP,
-    crate::quote::place::GROUP,
-    session_view::experiments::GROUP,
-    crate::icons::GROUP,
-    crate::view::sidebar::PEEK_KNOBS,
-    crate::view::sidebar::tab_groups::look::SIDE_TABS,
+    TABLES_GROUP,
+    TILES_GROUP,
+    session_view::media::knobs::GROUP,
+    crate::view::tab_preview::TAB_PREVIEW_KNOBS,
 ];
 
-fn build_groups(legacy_sidebar: bool) -> Vec<Group> {
+fn build_groups() -> Vec<Group> {
     let mut all = Vec::with_capacity(GROUPS.len() + 1);
     all.push(GROUPS[0]);
-    all.push(experimental_group(legacy_sidebar));
+    all.push(experimental_group());
     all.extend_from_slice(&GROUPS[1..]);
     all
 }
@@ -275,21 +203,18 @@ fn build_groups(legacy_sidebar: bool) -> Vec<Group> {
 /// The knob groups the panel shows, in order. Each is defined in the module it tunes.
 pub fn groups() -> &'static [Group] {
     static ALL: std::sync::OnceLock<Vec<Group>> = std::sync::OnceLock::new();
-    ALL.get_or_init(|| build_groups(true))
+    ALL.get_or_init(build_groups)
 }
 
-/// Active knob groups for `s`: hides legacy sidebar experiments while `New navigation` is on,
-/// matching `Settings › Experimental`.
-fn visible_groups(s: &App) -> &'static [Group] {
-    if !s.settings.new_navigation_enabled() {
-        return groups();
-    }
-    static NEW_NAV: std::sync::OnceLock<Vec<Group>> = std::sync::OnceLock::new();
-    NEW_NAV.get_or_init(|| build_groups(false))
+/// Active knob groups for `s`.
+fn visible_groups(_: &App) -> &'static [Group] {
+    groups()
 }
 
 fn persists_knob(group: &Group, knob: &Knob) -> bool {
-    group.name != "Global" && knob.name != crate::terminal::TERM_FONT.name && find_mirror(knob.name).is_none()
+    group.name != "Global"
+        && knob.name != crate::view::tab_preview::TAB_PREVIEW_SURFACE.name
+        && find_mirror(knob.name).is_none()
 }
 
 fn synced_mark(s: &App) -> (u64, u64) {
@@ -520,15 +445,39 @@ fn set_cli_knob(s: &mut App, group: &Group, knob: &Knob, value: f32) {
 }
 
 /// Restores saved non-default ⌥⇧⌘K knob overrides from `rune.dev` (`knobs`) on live launches.
+/// Out-of-range choice indices (such as options pruned after a bakeoff) stay at `knob.default`
+/// instead of clamping to the last surviving option.
 pub fn restore(s: &mut App) {
-    if let Some(serde_json::Value::Object(map)) = crate::storage::json(crate::storage::DEV, STORAGE_KEY) {
+    if let Some(serde_json::Value::Object(mut map)) = crate::storage::json(crate::storage::DEV, STORAGE_KEY) {
+        let legacy_sources = map.remove(SOURCES_ENABLED.name);
+        if let Some(raw) = &legacy_sources
+            && s.settings.sources.is_none()
+            && let Some(v) = raw.as_f64().map(|v| v as f32)
+            && v.is_finite()
+            && (SOURCES_ENABLED.min..=SOURCES_ENABLED.max).contains(&v)
+        {
+            s.change_settings(|x| x.sources = Some(is_on(v)));
+        }
         for g in groups() {
             for knob in g.knobs {
                 if persists_knob(g, knob)
                     && let Some(v) = map.get(knob.name).and_then(serde_json::Value::as_f64)
                 {
-                    s.diag.knobs.set(knob, v as f32);
+                    let v = v as f32;
+                    if !v.is_finite()
+                        || (!knob.labels.is_empty() && !(knob.min..=knob.max).contains(&v))
+                    {
+                        continue;
+                    }
+                    s.diag.knobs.set(knob, v);
                 }
+            }
+        }
+        if legacy_sources.is_some() {
+            if map.is_empty() {
+                crate::storage::delete(crate::storage::DEV, STORAGE_KEY);
+            } else {
+                crate::storage::set_json_owned(crate::storage::DEV, STORAGE_KEY, serde_json::Value::Object(map));
             }
         }
     }
@@ -578,7 +527,7 @@ pub fn persist(s: &App) {
     if out.is_empty() {
         crate::storage::delete(crate::storage::DEV, STORAGE_KEY);
     } else {
-        crate::storage::set_json(crate::storage::DEV, STORAGE_KEY, &serde_json::Value::Object(out));
+        crate::storage::set_json_owned(crate::storage::DEV, STORAGE_KEY, serde_json::Value::Object(out));
     }
 }
 
@@ -595,31 +544,50 @@ pub fn apply_table_look(s: &mut App, name: &str) {
             return;
         }
     };
-    set_cli_knob(s, &TABLES, &TABLE_SURFACE, idx);
+    set_cli_knob(s, &TABLES_GROUP, &TABLE_SURFACE, idx);
 }
 
-/// Applies a Question dock preset by name (`--preset` on the command line); "Desktop" is
-/// the defaults.
+/// Applies a preset by name (`--preset` on the command line) when an active group declares one.
 pub fn apply_preset(s: &mut App, name: &str) {
-    let Some(g) = groups().iter().find(|g| g.name == "Question dock") else { return };
     let name = if name.eq_ignore_ascii_case("desktop") { "Default" } else { name };
-    if s.diag.knobs.preset(g, name).is_none() {
+    let Some(g) = groups().iter().find(|g| !g.presets.is_empty() && s.diag.knobs.preset(g, name).is_some()) else {
         return;
-    }
+    };
     s.diag.knobs.apply(g, name);
     for knob in g.knobs {
         note_cli_override(s, g, knob);
     }
 }
 
+/// A knob one of the stories declares for its own stage, which the panel doesn't hold.
+#[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
+fn story_knob(name: &str) -> Option<(&'static Group, &'static Knob)> {
+    let matches_name = |k: &Knob| k.name.eq_ignore_ascii_case(name) || k.label.eq_ignore_ascii_case(name);
+    crate::stories::scenes_needed().then(|| {
+        crate::stories::stories()
+            .iter()
+            .flat_map(|st| st.knobs)
+            .flat_map(|g| g.knobs.iter().map(move |k| (g, k)))
+            .find(|(_, k)| matches_name(k))
+    })?
+}
+
+/// The browser playground is opened on a story, never from the command line.
+#[cfg(all(target_arch = "wasm32", not(feature = "web-preview")))]
+fn story_knob(_: &str) -> Option<(&'static Group, &'static Knob)> {
+    None
+}
+
 /// Sets one knob from `--knob <name>=<value>`: `name` is its key (`Sources`) or its panel label,
 /// `value` a choice's label (`On`) or a number. An unknown knob or value changes nothing.
 pub fn apply_arg(s: &mut App, pair: &str) {
     let Some((name, value)) = pair.split_once('=') else { return };
+    let matches_name = |k: &Knob| k.name.eq_ignore_ascii_case(name) || k.label.eq_ignore_ascii_case(name);
     let found = groups()
         .iter()
         .flat_map(|g| g.knobs.iter().map(move |k| (g, k)))
-        .find(|(_, k)| k.name.eq_ignore_ascii_case(name) || k.label.eq_ignore_ascii_case(name));
+        .find(|(_, k)| matches_name(k))
+        .or_else(|| story_knob(name));
     let Some((group, knob)) = found else { return };
     let v = knob
         .labels
@@ -704,3 +672,4 @@ pub fn layer(s: &App, dark: bool) -> El {
     let groups = if s.diag.knobs.open { visible_groups(s) } else { &[] };
     rune_knobs::layer(&s.diag.knobs, groups, style, |s: &mut App| &mut s.diag.knobs)
 }
+

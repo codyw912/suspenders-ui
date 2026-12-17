@@ -16,13 +16,13 @@ use crate::App;
 /// `session-header`, `composer-dock`, and `sidebar-contents`.
 pub static PEEK: Slot<SidebarPeekState> = Slot::new();
 
-/// Untracked pointer samples, knob dwell, and queued hover events for the sidebar peek machine so
-/// hovering `peek-edge` / `peek-corridor` never bumps any tracked version.
+/// Untracked pointer samples, knob dwell, and queued hover events for
+/// the sidebar peek/toggle machines so hovering or resizing never bumps tracked versions at rest.
 #[derive(Default)]
 pub(crate) struct PeekInput {
     pointer: Cell<PeekPointer>,
     dwell: Cell<f64>,
-    queued: RefCell<Vec<PeekEvent>>,
+    pub(crate) queued: RefCell<Vec<PeekEvent>>,
 }
 
 pub(crate) static PEEK_INPUT: Slot<PeekInput> = Slot::new();
@@ -182,10 +182,6 @@ impl SidebarPeekState {
         matches!(self, Self::Peeking | Self::Grace { .. })
     }
 
-    pub fn handed_off(self) -> bool {
-        matches!(self, Self::HandingOff { .. })
-    }
-
     /// The next deadline, for a wake.
     pub fn due(self) -> Option<f64> {
         match self {
@@ -289,34 +285,17 @@ impl App {
         }
     }
 
-    /// Settings' Interface layout: saves the choice and starts the switch. It ends a tab drag,
-    /// a rename and the peek first, so nothing is mid-gesture while the tabs fly.
-    pub fn set_tab_layout(&mut self, layout: TabLayout, tx: &mut Tx) {
-        if self.settings.tab_layout != layout {
-            self.change_settings(|s| s.tab_layout = layout);
-        }
-        self.sync_tab_layout(tx);
-    }
-
-    /// Reconciles the shell layout and Consolidated Tabs/List snapshot with current settings.
+    /// Reconciles the shell layout with Settings' Layout and Tab position, and starts the switch.
+    /// It ends a tab drag, a rename and the peek first, so nothing is mid-gesture while the tabs fly.
     pub fn sync_tab_layout(&mut self, tx: &mut Tx) {
-        crate::tabs::navigation_switch::sync(self, tx);
-        let prev = self.layout.motion.target();
+        crate::model_prefs::ensure_layout_stores(self);
         let layout = self.settings.effective_tab_layout();
         if !self.layout.motion.switch(layout, *self.clock) {
             return;
         }
-        if prev == TabLayout::Inbox && layout != TabLayout::Inbox {
-            self.ensure_routed_session_tab();
-        }
         self.gestures.tab_drag.cancel();
         self.finish_rename(true);
         self.peek_event(PeekEvent::Disabled, *self.clock);
-        // The Inbox shows its cards in the switch's own frame when it can, so the active
-        // session's tab has a card to fly into.
-        if layout == TabLayout::Inbox {
-            crate::inbox_model::settle_now(self, tx);
-        }
         tx.animated();
         // The tabs and Home, Search and New session fly between the titlebar and the sidebar,
         // which clip them at either end; they fly above both.
@@ -347,11 +326,12 @@ impl App {
         self.kernel.slots.untracked(&PEEK_INPUT).queued.borrow_mut().push(event);
         tx.wake_after(Duration::ZERO);
     }
+
 }
 
 /// Runs out the machines' deadlines on the poll clock, and wakes for the next one.
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    let dwell = f64::from(s.diag.knobs.get(&crate::view::PEEK_DELAY));
+    let dwell = f64::from(crate::view::PEEK_DELAY);
     let due = |at: Option<f64>| at.is_some_and(|at| now + 1e-9 >= at);
     // Borrow `s.layout` mutably only when the tab-layout switch itself is due, and `PEEK`
     // only when the hover-peek state actually transitions, so regions stay reused.
@@ -377,7 +357,11 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         *s.kernel.slots.get_mut(&PEEK) = next_peek;
     }
 
-    if let Some(at) = [s.layout.motion.due(), next_peek.due()].into_iter().flatten().reduce(f64::min) {
+    if let Some(at) = [s.layout.motion.due(), next_peek.due()]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min)
+    {
         tx.wake_after(Duration::from_secs_f64((at - now).max(0.0)));
     }
     motion_changed || peek_changed

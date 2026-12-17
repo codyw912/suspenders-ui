@@ -10,6 +10,21 @@ const plugin = require("@opencode/plugin");
 const machine = require("./machine");
 const command = require("./command");
 const decode = require("./decode");
+const createBootstrap = require("./bootstrap");
+
+const UNCACHEABLE_PROMPT_RE = /verification code|one-time|otp|token|authenticator|2fa|mfa/i;
+const EXIT_CODE_RE = /^\{"exitCode":(?:-?\d+|null)\}$/;
+const hasOwn = (obj, key) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
+function cacheableSecretKey(prompt) {
+    if (!prompt || prompt.Secret !== true || typeof prompt.Prompt !== "string") return null;
+    const key = prompt.Prompt.trim();
+    return key.length > 0 && !UNCACHEABLE_PROMPT_RE.test(key) ? key : null;
+}
+function resetProcSecrets(conn, clearAll) {
+    conn.pendingSecrets = clearAll || !conn.pendingSecrets ? null : Object.create(null);
+    conn.replayedOnProc = clearAll || !conn.replayedOnProc ? null : new Set();
+    if (clearAll) conn.verifiedSecrets = null;
+}
 
 // How long a started service has to answer, from the tunnel's start or the last prompt.
 const READY_SECONDS = 30;
@@ -28,6 +43,7 @@ module.exports = plugin.defineApp((ctx) => {
     const Askpass = ctx.GetService("Askpass");
 
     const program = App.Platform === "windows" ? "ssh.exe" : "ssh";
+    const canCacheSecrets = (conn) => App.Platform === "windows" && conn.control === null;
 
     // The saved hosts (`servers`); earlier versions saved them as JSON text.
     const saved = Store.Value("servers", []);
@@ -47,14 +63,53 @@ module.exports = plugin.defineApp((ctx) => {
         return out;
     }
 
-    const state = machine.create(readSaved());
+    // Forgotten servers keep their id/targetKey so re-adding the same SSH host reuses its
+    // server key (`ssh:<id>`), preserving pinned projects and Recent/Archived sessions.
+    const forgotten = Store.Value("forgotten", []);
+    function readForgotten() {
+        let value = forgotten.Get();
+        if (typeof value === "string") {
+            value = decode(value);
+        }
+        const out = [];
+        if (Array.isArray(value)) {
+            for (const f of value) {
+                if (
+                    f !== null &&
+                    typeof f === "object" &&
+                    typeof f.id === "string" &&
+                    f.id.length > 0 &&
+                    f.id.length <= 80 &&
+                    /^[A-Za-z0-9-]+$/.test(f.id) &&
+                    typeof f.target === "string" &&
+                    f.target.trim().length > 0
+                ) {
+                    const target = f.target.trim();
+                    out.push({ id: f.id, target, targetKey: command.targetKey(target) });
+                }
+            }
+        }
+        return out.length > machine.FORGOTTEN_LIMIT ? out.slice(-machine.FORGOTTEN_LIMIT) : out;
+    }
+
+    const state = machine.create(readSaved(), readForgotten());
     const conns = {};
     const retries = {};
+    const resolving = {};
     const results = {};
     const order = [];
     let calls = 0;
     let revision = 0;
-    const source = ctx.AddServerSource({ id: "ssh", title: I18n.T("label"), order: 2 });
+    const source = ctx.AddServerSource({
+        id: "ssh",
+        title: I18n.T("label"),
+        order: 2,
+        reconnect: (id) => {
+            task.spawn(async () => {
+                await resolve(id);
+            });
+        },
+    });
     let provided = null;
 
     function publish() {
@@ -91,6 +146,7 @@ module.exports = plugin.defineApp((ctx) => {
         revision += 1;
         provided = Contracts.Provide("ssh", {
             servers,
+            forgotten: state.forgotten.map((f) => ({ id: f.id, target: f.target, targetKey: f.targetKey })),
             revision,
             results,
             request: (kind, payload) => request(kind, payload),
@@ -106,12 +162,64 @@ module.exports = plugin.defineApp((ctx) => {
         }
     }
 
+    function utf8ByteLength(str) {
+        let bytes = 0;
+        for (let i = 0; i < str.length; i += 1) {
+            const cp = str.codePointAt(i);
+            if (cp <= 0x7f) {
+                bytes += 1;
+            } else if (cp <= 0x7ff) {
+                bytes += 2;
+            } else if (cp <= 0xffff) {
+                bytes += 3;
+            } else {
+                bytes += 4;
+                i += 1;
+            }
+        }
+        return bytes;
+    }
+
+    // Unix ControlMaster socket path (Official `packages/gui-plugins/src/ssh/controller.ts:107-114`):
+    // macOS caps `sun_path` at 104 UTF-8 bytes and OpenSSH appends a ~17-byte suffix while binding.
+    // A fresh random suffix prevents multiplexing onto a stale `ControlPersist=60` master after crash.
+    function controlPath() {
+        if (App.Platform === "windows") {
+            return null;
+        }
+        const rand = System.RandomId().replace(/-/g, "").slice(0, 12);
+        const dir = typeof App.TempDir === "function" ? App.TempDir() : "";
+        const base = dir ? dir.replace(/\/+$/, "") : "";
+        const candidate = base ? `${base}/s-${rand}` : "";
+        if (candidate && utf8ByteLength(candidate) <= 84) {
+            return candidate;
+        }
+        return `/tmp/oc-ssh-${rand}`;
+    }
+
+    function closeControl(control, host) {
+        if (!control || !host) {
+            return;
+        }
+        // Spawn detached so plugin disposal or quit never reaps `-O exit` before it closes the master.
+        Process.Spawn({
+            program,
+            args: ["-o", `ControlPath=${control}`, "-O", "exit", host],
+            timeout: 2,
+            detached: true,
+        });
+    }
+
     function stopConn(attempt) {
         const conn = conns[attempt];
         if (!conn) {
             return;
         }
         delete conns[attempt];
+        const control = conn.control;
+        const host = conn.host;
+        conn.control = null;
+        resetProcSecrets(conn, true);
         for (const p of conn.processes) {
             p.Kill();
         }
@@ -121,6 +229,7 @@ module.exports = plugin.defineApp((ctx) => {
         if (conn.listener) {
             conn.listener.Close();
         }
+        closeControl(control, host);
     }
 
     function fail(attempt, failure) {
@@ -129,8 +238,10 @@ module.exports = plugin.defineApp((ctx) => {
             return;
         }
         stopConn(attempt);
-        Console.Error(`[ssh] connect failed (${failure.code}): ${failure.detail.trim()}`);
-        dispatch({ type: "failed", id: conn.id, attempt, code: failure.code, detail: failure.detail });
+        const raw = typeof failure.detail === "string" ? failure.detail.trim() : "";
+        const detail = command.diagnosticDetail(raw) || (EXIT_CODE_RE.test(raw) ? raw : "");
+        Console.Error(`[ssh] connect failed (${failure.code}): ${detail}`);
+        dispatch({ type: "failed", id: conn.id, attempt, code: failure.code, detail });
     }
 
     // Runs `ssh args` (with `stdin`) for `attempt`: its stdout, or why it failed. The attempt's
@@ -141,6 +252,7 @@ module.exports = plugin.defineApp((ctx) => {
         if (!conn) {
             return null;
         }
+        resetProcSecrets(conn);
         const spawnOpts = {
             program,
             args,
@@ -167,22 +279,49 @@ module.exports = plugin.defineApp((ctx) => {
         if (!conns[attempt]) {
             return null;
         }
+        const succeeded = !exit.error && !exit.timedOut && exit.code === 0;
+        if (succeeded && canCacheSecrets(conn) && conn.pendingSecrets && conn.verifiedSecrets) {
+            for (const key of Object.keys(conn.pendingSecrets)) conn.verifiedSecrets[key] = conn.pendingSecrets[key];
+        }
+        resetProcSecrets(conn);
         const out = stdout.join("");
         const err = stderr.join("");
         if (exit.error) {
-            return { ok: false, stdout: out, failure: command.failure("ssh-missing", exit.error) };
+            return { ok: false, exitCode: null, stdout: out, stderr: err, failure: command.failure("ssh-missing", exit.error) };
         }
         if (exit.timedOut) {
-            return { ok: false, stdout: out, failure: command.failure("connection", "timed out") };
+            return { ok: false, exitCode: null, stdout: out, stderr: err, failure: command.failure("connection", "timed out") };
         }
-        if (exit.code === 0) {
-            return { ok: true, stdout: out };
-        }
-        return {
-            ok: false,
-            stdout: out,
-            failure: command.failure("connection", command.failureDetail(exit.code, out, err)),
+        if (exit.code === 0) return { ok: true, stdout: out, stderr: err };
+        const exitCode = exit.code ?? null;
+        return { ok: false, exitCode, stdout: out, stderr: err, failure: command.failure("connection", command.failureDetail(exitCode, out, err)) };
+    }
+
+    // Aligns with `HttpBase::apply_auth` and `probe::probe_with` (`probe.rs:72-77,201-202`):
+    // omit Basic auth when no password is set, and accept any HTTP 200 JSON `/api/info` body
+    // without blocking on server version mismatch.
+    function infoProbeRequest(http) {
+        const req = {
+            url: `${http.url}/api/info`,
+            timeout: 2,
         };
+        if (typeof http.password === "string" && http.password.length > 0) {
+            req.basicAuth = { user: "opencode", password: http.password };
+        }
+        return req;
+    }
+
+    function isHealthyInfo(answer) {
+        return (
+            answer !== null &&
+            answer !== undefined &&
+            answer.ok === true &&
+            answer.status === 200 &&
+            answer.json !== null &&
+            answer.json !== undefined &&
+            typeof answer.json === "object" &&
+            !Array.isArray(answer.json)
+        );
     }
 
     async function health(attempt, http) {
@@ -191,21 +330,18 @@ module.exports = plugin.defineApp((ctx) => {
             if (!conn) {
                 return;
             }
-            const answer = await Http.FetchAsync({
-                url: `${http.url}/api/info`,
-                basicAuth: { user: "opencode", password: http.password },
-                timeout: 2,
-            });
+            const answer = await Http.FetchAsync(infoProbeRequest(http));
             conn = conns[attempt];
             if (!conn) {
                 return;
             }
-            if (answer.ok) {
+            if (isHealthyInfo(answer)) {
                 // Prompts only come while signing in: the listener closes once the tunnel is up.
                 if (conn.listener) {
                     conn.listener.Close();
                     conn.listener = null;
                 }
+                resetProcSecrets(conn, true);
                 dispatch({ type: "ready", id: conn.id, attempt, http });
                 return;
             }
@@ -216,7 +352,7 @@ module.exports = plugin.defineApp((ctx) => {
                 }
             }
             if (!authenticating && System.Now() - conn.deadline >= READY_SECONDS * 1000) {
-                fail(attempt, command.failure("service", conn.tail));
+                fail(attempt, command.failure("service", command.diagnosticDetail(conn.tail) || ""));
                 return;
             }
             await task.wait(0.1);
@@ -239,6 +375,7 @@ module.exports = plugin.defineApp((ctx) => {
         if (!conn) {
             return;
         }
+        resetProcSecrets(conn);
         const spawnOpts = {
             program,
             args: command.tunnelArgs(target, localPort, host, port),
@@ -262,106 +399,52 @@ module.exports = plugin.defineApp((ctx) => {
             if (!c) {
                 return;
             }
-            let detail = c.tail.trim();
-            if (detail.length === 0) {
-                detail = '{"exitCode":' + (exit.code !== null && exit.code !== undefined ? String(exit.code) : "null") + "}";
-            }
+            const detail = command.failureDetail(exit.code, "", c.tail || "");
             fail(attempt, command.failure("connection", detail));
         });
         conn.deadline = System.Now();
-        await health(attempt, { url: `http://127.0.0.1:${localPort}`, password });
+        const http =
+            typeof password === "string" && password.length > 0
+                ? { url: `http://127.0.0.1:${localPort}`, password }
+                : { url: `http://127.0.0.1:${localPort}` };
+        await health(attempt, http);
     }
 
-    // `bootstrap.ts`: the host's registered service, whatever its version, or the CLI installed
-    // and its service started. The local server / bundled CLI version picks which CLI to install.
-    async function bootstrap(attempt, target) {
-        const args = command.sshArgs(target);
-        args.push(target.host, "sh -l -s");
-        const found = await ssh(attempt, args, command.discoverScript(), 600);
-        if (!found) {
-            return;
-        }
-        if (!found.ok) {
-            fail(attempt, found.failure);
-            return;
-        }
-        const r = command.parseRegistration(found.stdout);
-        if (r) {
-            await tunnel(attempt, target, r.url, r.password);
-            return;
-        }
-        const version = Server.Version() || "";
-        if (!command.validVersion(version)) {
-            fail(attempt, command.failure("unpublished", version));
-            return;
-        }
-        const check = await ssh(attempt, args, command.versionScript(`"${command.binaryPath(version)}"`), 600);
-        if (!check) {
-            return;
-        }
-        if (!(check.ok && command.parseVersion(check.stdout) !== null)) {
-            const probe = await ssh(attempt, args, command.PROBE_SCRIPT, 600);
-            if (!probe) {
-                return;
-            }
-            let platform = null;
-            if (probe.ok) {
-                for (const line of probe.stdout.split(/[\r\n]+/)) {
-                    const m = line.match(/^OPENCODE_REMOTE_TARGET=(.*)$/);
-                    if (m) {
-                        platform = m[1];
-                    }
-                }
-            }
-            const url = platform !== null ? command.archiveUrl(platform, version) : null;
-            if (!url) {
-                fail(attempt, command.failure("platform", platform));
-                return;
-            }
-            const installed = await ssh(attempt, args, command.installScript(version, url), 600);
-            if (!installed) {
-                return;
-            }
-            if (!installed.ok) {
-                // The host couldn't fetch it: a version never published reads as such.
-                const head = await Http.FetchAsync({ url, method: "HEAD", timeout: 30 });
-                fail(attempt, command.failure(head.status === 404 ? "unpublished" : "install", installed.failure.detail));
-                return;
-            }
-        }
-        const started = await ssh(attempt, args, command.startScript(version), 600);
-        if (!started) {
-            return;
-        }
-        if (!started.ok) {
-            fail(attempt, started.failure);
-            return;
-        }
-        const registration = command.parseRegistration(started.stdout);
-        if (!registration) {
-            fail(attempt, command.failure("service"));
-            return;
-        }
-        await tunnel(attempt, target, registration.url, registration.password);
-    }
+    const bootstrap = createBootstrap({ Http, Server, isActive: (a) => Boolean(conns[a]), ssh, tunnel, fail });
 
     async function connect(id, attempt, config) {
+        const cacheSecrets = App.Platform === "windows";
         const conn = {
             id,
             listener: null,
             prompts: {},
             processes: [],
             tunnel: null,
+            control: null,
+            host: null,
             tail: "",
             deadline: System.Now(),
+            pendingSecrets: cacheSecrets ? Object.create(null) : null,
+            verifiedSecrets: cacheSecrets ? Object.create(null) : null,
+            replayedOnProc: cacheSecrets ? new Set() : null,
         };
         conns[attempt] = conn;
         try {
             const listener = Askpass.Listen();
             conn.listener = listener;
             listener.Prompted.Connect((prompt) => {
-                if (!conns[attempt]) {
+                if (!conns[attempt] || !conn.listener) {
                     prompt.Respond(null);
+                    return;
+                }
+                const key = canCacheSecrets(conn) ? cacheableSecretKey(prompt) : null;
+                if (key && ((conn.replayedOnProc && conn.replayedOnProc.has(key)) || hasOwn(conn.pendingSecrets, key))) {
+                    if (conn.verifiedSecrets) delete conn.verifiedSecrets[key];
+                    if (conn.pendingSecrets) delete conn.pendingSecrets[key];
+                } else if (key && hasOwn(conn.verifiedSecrets, key)) {
+                    if (conn.replayedOnProc) conn.replayedOnProc.add(key);
+                    conn.deadline = System.Now();
+                    prompt.Respond(conn.verifiedSecrets[key]);
                     return;
                 }
                 conn.prompts[prompt.Id] = prompt;
@@ -387,6 +470,25 @@ module.exports = plugin.defineApp((ctx) => {
         if (!target) {
             fail(attempt, command.failure("input"));
             return;
+        }
+        // Share one Unix SSH master across discovery/install/tunnel so password/2FA prompts once
+        // (`packages/gui-plugins/src/ssh/controller.ts:107-114`), unless the target overrides it.
+        const control =
+            !command.hasOption(target.args, "controlmaster") && !command.hasOption(target.args, "controlpath")
+                ? controlPath()
+                : null;
+        if (control) {
+            conn.control = control;
+            conn.host = target.host;
+            resetProcSecrets(conn, true);
+            target.args.unshift(
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPersist=60",
+                "-o",
+                `ControlPath=${control}`
+            );
         }
         const args = command.sshArgs(target);
         args.push("-G", target.host);
@@ -422,6 +524,8 @@ module.exports = plugin.defineApp((ctx) => {
         const t = effect.type;
         if (t === "save") {
             saved.Set(effect.configs);
+        } else if (t === "save.forgotten") {
+            forgotten.Set(effect.forgotten);
         } else if (t === "attempt.stop") {
             const r = retries[effect.attempt];
             if (r !== undefined) {
@@ -433,6 +537,8 @@ module.exports = plugin.defineApp((ctx) => {
             const conn = conns[effect.attempt];
             const prompt = conn && conn.prompts[effect.prompt];
             if (prompt) {
+                const key = canCacheSecrets(conn) ? cacheableSecretKey(prompt) : null;
+                if (key && conn.pendingSecrets && typeof effect.value === "string") conn.pendingSecrets[key] = effect.value;
                 prompt.Respond(effect.value);
             }
         } else if (t === "retry.schedule") {
@@ -455,13 +561,64 @@ module.exports = plugin.defineApp((ctx) => {
             return;
         }
         draining = true;
-        while (queue.length > 0) {
-            for (const effect of machine.step(state, queue.shift())) {
-                run(effect);
+        try {
+            while (queue.length > 0) {
+                for (const effect of machine.step(state, queue.shift())) {
+                    run(effect);
+                }
+            }
+        } finally {
+            draining = false;
+        }
+        publish();
+    }
+
+    function findServer(id) {
+        for (const r of state.servers) {
+            if (r.config.id === id) {
+                return r;
             }
         }
-        draining = false;
-        publish();
+        return null;
+    }
+
+    // Sleep/wake & dropped-stream recovery (Official `packages/gui-plugins/src/ssh/controller.ts:344-365`):
+    // probe the active tunnel with a 2 s timeout and restart immediately if dead rather than waiting
+    // ~45 s for OpenSSH ServerAlive keepalives to time out.
+    async function resolve(id) {
+        const r = findServer(id);
+        if (!r) {
+            return;
+        }
+        const p = r.phase;
+        if (p.kind === "ready" && p.http) {
+            const attempt = p.attempt;
+            if (resolving[id] === attempt) {
+                return;
+            }
+            resolving[id] = attempt;
+            try {
+                const answer = await Http.FetchAsync(infoProbeRequest(p.http));
+                if (isHealthyInfo(answer)) {
+                    return;
+                }
+                const now = findServer(id);
+                if (now && now.phase.kind === "ready" && now.phase.attempt === attempt) {
+                    dispatch({ type: "reconnect", id, attempt });
+                }
+            } finally {
+                if (resolving[id] === attempt) {
+                    delete resolving[id];
+                }
+            }
+            return;
+        }
+        if (
+            (p.kind === "failed" && p.retry !== null && p.retry !== undefined) ||
+            (p.kind === "disconnected" && r.saved !== null && r.saved !== undefined)
+        ) {
+            dispatch({ type: "reconnect", id });
+        }
     }
 
     // A window's request: its outcome shows in the contract's `results` under the id returned.
@@ -473,6 +630,10 @@ module.exports = plugin.defineApp((ctx) => {
                 type: "start",
                 config: { id: p.id, target: p.target, name: p.name || "" },
                 background: p.background === true,
+            });
+        } else if (kind === "resolve") {
+            task.spawn(async () => {
+                await resolve(p.id);
             });
         } else if (kind === "respond") {
             dispatch({ type: "respond", id: p.id, prompt: p.prompt, value: p.value });
@@ -501,7 +662,18 @@ module.exports = plugin.defineApp((ctx) => {
         }
     });
 
+    if (App.BeforeQuit) {
+        App.BeforeQuit.Connect(() => {
+            for (const attempt of Object.keys(conns)) {
+                stopConn(attempt);
+            }
+        });
+    }
+
     ctx.Disposing.Connect(() => {
+        for (const attempt of Object.keys(conns)) {
+            stopConn(attempt);
+        }
         if (provided) {
             provided.Withdraw();
         }

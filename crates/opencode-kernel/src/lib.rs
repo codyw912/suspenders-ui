@@ -18,6 +18,28 @@ pub mod slots;
 
 use std::fmt;
 
+/// Writes a formatted diagnostic line to stderr, ignoring I/O errors so a detached or broken
+/// standard error handle (such as on Windows GUI launches) never panics.
+#[doc(hidden)]
+#[inline]
+pub fn __diag_eprintln(args: fmt::Arguments<'_>) {
+    let mut out = std::io::stderr().lock();
+    if std::io::Write::write_fmt(&mut out, args).is_ok() {
+        std::io::Write::write_all(&mut out, b"\n").ok();
+    }
+}
+
+/// Writes a diagnostic line to stderr without panicking on broken or detached standard handles.
+#[macro_export]
+macro_rules! diag_eprintln {
+    () => {{
+        ::std::io::Write::write_all(&mut ::std::io::stderr(), b"\n").ok();
+    }};
+    ($($arg:tt)*) => {
+        $crate::__diag_eprintln(::std::format_args!($($arg)*))
+    };
+}
+
 pub use commands::{CommandEntry, CommandRegistry, CommandTitle, SlashComplete};
 pub use feature::Feature;
 pub use host::{AppEnv, AppFeedback, AppOverlays};
@@ -71,11 +93,6 @@ impl<S> Kernel<S> {
         &self.features
     }
 
-    /// Returns `true` if a feature with `id` was registered.
-    pub fn has_feature(&self, id: &str) -> bool {
-        self.features.contains(&id)
-    }
-
     /// Advances the overlay stack state machine and returns effects for the shell to apply.
     pub fn step_overlay(&mut self, event: OverlayEvent) -> Vec<OverlayEffect> {
         overlay::step(&mut self.overlays, event)
@@ -86,17 +103,18 @@ impl<S> Kernel<S> {
         self.overlay_dispatcher.register(id, on_dismiss);
     }
 
-    /// Steps the topmost overlay with [`OverlayEvent::Escape`], restores focus if recorded, and
-    /// invokes any registered dismiss callback. Returns `true` when an overlay was dismissed.
-    ///
-    /// Hosts that embed [`Kernel<S>`] inside `S` can step [`Self::overlays`] and clone
-    /// [`Self::overlay_dispatcher`] (O(1)) before calling [`OverlayDispatcher::apply_effects`].
-    pub fn dismiss_top_overlay(&mut self, state: &mut S, tx: &mut rune::Tx) -> bool {
-        let effects = self.step_overlay(OverlayEvent::Escape);
-        if effects.is_empty() {
-            return false;
-        }
-        self.overlay_dispatcher.apply_effects(&effects, state, tx)
+    /// Approximate heap bytes owned by the kernel's own tables and registries (disjoint from
+    /// per-feature state values stored inside `slots`), deduplicating shared `Arc` tables against
+    /// `seen`.
+    pub fn estimated_bytes(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        self.features
+            .capacity()
+            .saturating_mul(size_of::<&'static str>())
+            .saturating_add(self.slots.estimated_bytes())
+            .saturating_add(self.overlays.estimated_bytes())
+            .saturating_add(self.overlay_dispatcher.estimated_bytes(seen))
+            .saturating_add(self.scheduler.estimated_bytes(seen))
+            .saturating_add(self.commands.estimated_bytes())
     }
 }
 
@@ -234,12 +252,6 @@ impl<S> KernelBuilder<S> {
     /// Registers a tracked state slot seeded with `T::default()` before the window starts.
     pub fn register_slot<T: Default + 'static>(&mut self, slot: &'static Slot<T>) -> &mut Self {
         self.kernel.slots.insert(slot, T::default());
-        self
-    }
-
-    /// Registers a tracked state slot seeded with `val` before the window starts.
-    pub fn register_slot_with<T: 'static>(&mut self, slot: &'static Slot<T>, val: T) -> &mut Self {
-        self.kernel.slots.insert(slot, val);
         self
     }
 

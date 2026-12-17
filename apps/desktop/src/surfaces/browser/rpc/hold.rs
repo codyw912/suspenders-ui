@@ -4,11 +4,12 @@
 //! Decouples background rendering unthrottle from security-sticky `agent_driven` so idle
 //! agent tabs return to 1 FPS + `was_hidden(1)` + released GPU textures once work finishes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use opencode_kit::servers::ServerKey;
 use rune::time::Instant;
+use rustc_hash::FxHashSet;
 
 use super::session::SessionAttachment;
 use crate::App;
@@ -87,26 +88,69 @@ pub(super) fn acquire_now(att: &mut SessionAttachment, app: &mut App, host_id: u
     att.hold_touched.push(host_id);
 }
 
+/// Minimum wake floor for [`RpcWake::step`] to avoid spinning on near-due deadlines.
+const RPC_WAKE_FLOOR: Duration = Duration::from_millis(10);
+
 /// Explicit timer-arming state for browser RPC polling deadlines so each deadline is scheduled
 /// once instead of re-pushing a wake on every poll.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum RpcWake {
     #[default]
     Idle,
-    Armed(Instant),
+    Armed {
+        requested_due: Instant,
+        armed_at: Instant,
+    },
 }
 
 impl RpcWake {
+    /// True when this wake is still armed in the future and already covers `want`, including
+    /// when a near-due deadline was clamped to `RPC_WAKE_FLOOR` (`armed_at > requested_due`).
+    #[inline]
+    pub(super) fn covers(self, now: Instant, want: Option<Instant>) -> bool {
+        match (self, want) {
+            (Self::Idle, None) => true,
+            (Self::Armed { requested_due, armed_at }, Some(at)) => {
+                armed_at > now && (armed_at <= at || requested_due <= at)
+            }
+            _ => false,
+        }
+    }
+
+    /// Earliest due instant tracked by this wake (`None` when `Idle`).
+    #[inline]
+    pub(super) fn next_due(self) -> Option<Instant> {
+        match self {
+            Self::Idle => None,
+            Self::Armed { requested_due, armed_at } => Some(requested_due.min(armed_at)),
+        }
+    }
+
     pub(super) fn step(&mut self, now: Instant, want: Option<Instant>) -> Option<Duration> {
         match (*self, want) {
             (_, None) => {
                 *self = Self::Idle;
                 None
             }
-            (Self::Armed(prev), Some(at)) if prev > now && prev <= at => None,
+            (Self::Armed { requested_due, armed_at }, Some(at)) if armed_at > now => {
+                if armed_at <= at || requested_due <= at {
+                    return None;
+                }
+                let delay = at.saturating_duration_since(now).max(RPC_WAKE_FLOOR);
+                let candidate_armed = now + delay;
+                if armed_at <= candidate_armed {
+                    // Existing physical wake fires no later than a new 10 ms floor wake: keep it
+                    // and tighten `requested_due` so `next_due()` reflects the earlier deadline.
+                    *self = Self::Armed { requested_due: requested_due.min(at), armed_at };
+                    None
+                } else {
+                    *self = Self::Armed { requested_due: at, armed_at: candidate_armed };
+                    Some(delay)
+                }
+            }
             (_, Some(at)) => {
-                let delay = at.saturating_duration_since(now).max(Duration::from_millis(10));
-                *self = Self::Armed(now + delay);
+                let delay = at.saturating_duration_since(now).max(RPC_WAKE_FLOOR);
+                *self = Self::Armed { requested_due: at, armed_at: now + delay };
                 Some(delay)
             }
         }
@@ -123,6 +167,15 @@ impl RpcHoldManager {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.states.is_empty()
+    }
+
+    /// Clears every active/cooldown hold immediately and re-throttles any still-open tabs.
+    pub fn clear(&mut self, app: &mut App) {
+        for hid in std::mem::take(&mut self.states).into_keys() {
+            if app.workspace_panes.browser.host.tab(hid).is_some() {
+                app.workspace_panes.browser.host.set_tab_unthrottled(hid, false);
+            }
+        }
     }
 
     /// Returns `Some(earliest_cooldown_wake)` when every tracked hold and busy-session agent tab
@@ -188,8 +241,9 @@ impl RpcHoldManager {
         {
             return None;
         }
-        let mut ongoing_tabs: HashSet<u64> = HashSet::new();
-        let mut touched_tabs: HashSet<u64> = HashSet::new();
+        // Host tab ids are host-minted `u64`s: `FxHashSet` skips SipHash on every sync.
+        let mut ongoing_tabs: FxHashSet<u64> = FxHashSet::default();
+        let mut touched_tabs: FxHashSet<u64> = FxHashSet::default();
         for att in sessions.values_mut() {
             for hid in att.hold_touched.drain(..) {
                 if app.workspace_panes.browser.host.tab(hid).is_some() {

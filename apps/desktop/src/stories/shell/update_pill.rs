@@ -13,8 +13,6 @@ use crate::stories::{Story, Trigger, replay, stage};
 const SIDE: &str = "story-update-side";
 const TOP: &str = "story-update-top";
 
-const KNOBS: &[rune_knobs::Group] = &[titlebar_pill::GROUP];
-
 const VARIANTS: &[(&str, usize)] = &[("Ready", 0), ("Installing", 1)];
 
 const KEYS: &[Trigger] = &[
@@ -43,7 +41,7 @@ fn busy(s: &App) -> bool {
 }
 
 fn pill(s: &App, p: &Pal, key: &'static str, vertical: bool) -> El {
-    let pill = Pill { key, label: "Update".into(), title: Some("Restart to update".into()), icon: rune::IconSource::Static(&DOWNLOAD), busy: busy(s), pressed: false, popover_backed: false, popover_open: false };
+    let pill = Pill { key, label: "Update".into(), title: Some("Restart to update".into()), icon: rune::IconSource::Static(&DOWNLOAD), busy: busy(s), working: false, pressed: false, popover_backed: false, popover_open: false };
     titlebar_pill::view(s, p, vertical, pill, Some(|_: &mut App, _: &mut Tx| {}))
 }
 
@@ -55,5 +53,5 @@ fn view(s: &App, p: &Pal) -> El {
 }
 
 rune_register::register!(crate::stories::STORY_LIST: Story = [
-    Story { path: "Components/Update pill", scene: |s| stage(s, view), knobs: KNOBS, keys: KEYS, variants: VARIANTS },
+    Story { path: "Components/Update pill", scene: |s| stage(s, view), knobs: &[], keys: KEYS, variants: VARIANTS },
 ]);

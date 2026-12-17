@@ -9,13 +9,13 @@
 //!   a page that adds nothing stopping the paging instead of looping. Each session has its own,
 //!   keyed by (server, session).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use opencode_kit::servers::Route;
 use rune::machine::{Attempt, Effects, Seq};
 use rune::time::Instant;
+use rustc_hash::FxHashMap;
 
 /// The latest page size fetched on session open.
 pub const LATEST: usize = 12;
@@ -149,15 +149,16 @@ pub enum History {
 }
 
 pub enum HistoryEvent<'a> {
-    /// The latest page painted, leaving `cursor` above it.
-    Latest { key: Key, cursor: &'a str, oldest: Option<Oldest>, now: Instant },
+    /// An authoritative latest page painted, leaving `cursor` above it (`None`: already at the session start).
+    Latest { key: Key, cursor: Option<&'a str>, oldest: Option<Oldest>, now: Instant },
     /// The reader stands near the top.
     NearTop { now: Instant },
     /// The window polls.
     Tick { now: Instant },
     /// The history page asked for with `sent` landed with `cursor` above it (`None`: the start),
-    /// raw server oldest position `oldest`, and `added` newly-inserted UI messages.
-    Landed { sent: &'a str, cursor: Option<String>, oldest: Option<Oldest>, added: usize },
+    /// raw server oldest position `oldest`, `added` newly-inserted UI messages, and whether a
+    /// boot-preview gap island under the preview is still open (`gap_open`).
+    Landed { sent: &'a str, cursor: Option<String>, oldest: Option<Oldest>, added: usize, gap_open: bool, now: Instant },
     /// The history read for `sent` failed.
     Failed { sent: &'a str, now: Instant },
     /// The history read for `sent` was rejected with `400 InvalidCursorError`. When `exhaust` is
@@ -169,6 +170,9 @@ pub enum HistoryEvent<'a> {
     /// The transcript was replaced by a newer read that does not adjoin what was loaded, leaving
     /// `cursor` above it (`None`: the start): older pages continue from there.
     Replaced { cursor: Option<String> },
+    /// The transcript was replaced after a reconnect bridge step failed before `cursor`: arm the
+    /// cooldown (`History::Failed`) directly so scrolling up retries after `COOLDOWN`.
+    ReplacedFailed { cursor: String, now: Instant },
 }
 
 #[derive(Debug, PartialEq)]
@@ -203,13 +207,18 @@ impl History {
         let keep = || state.cloned();
         match (state, event) {
             (_, HistoryEvent::Replaced { cursor }) => (Some(cursor.map_or(History::Exhausted, |cursor| History::Idle { cursor, oldest: None })), Effects::none()),
+            (_, HistoryEvent::ReplacedFailed { cursor, now }) => (
+                Some(History::Failed { cursor, oldest: None, until: now + COOLDOWN }),
+                Effects::two(Repaint, WakeAfter(COOLDOWN)),
+            ),
             (Some(current), HistoryEvent::InvalidCursor { sent, exhaust }) if current.cursor() == Some(sent) => {
                 (exhaust.then_some(History::Exhausted), Effects::one(Repaint))
             }
-            (None, HistoryEvent::Latest { key, cursor, oldest, now }) => (
+            (None, HistoryEvent::Latest { key, cursor: Some(cursor), oldest, now }) => (
                 Some(History::Expanding { due: now + EXPAND_AFTER, key, cursor: cursor.to_owned(), oldest }),
                 Effects::one(WakeAfter(EXPAND_AFTER)),
             ),
+            (None, HistoryEvent::Latest { cursor: None, .. }) => (Some(History::Exhausted), Effects::none()),
             (Some(History::Expanding { due, key, cursor, oldest }), HistoryEvent::Tick { now }) => {
                 if *due <= now {
                     (
@@ -220,8 +229,21 @@ impl History {
                     (keep(), Effects::one(WakeAfter(due.saturating_duration_since(now))))
                 }
             }
-            (Some(History::Filling { cursor: expected, oldest: prev, .. }), HistoryEvent::Landed { sent, cursor, oldest, added }) if sent == expected => {
-                (Some(above(expected, prev.as_ref(), cursor, oldest, added)), Effects::one(Settle))
+            (Some(History::Filling { cursor: expected, oldest: prev, .. }), HistoryEvent::Landed { sent, cursor, oldest, added, gap_open, now }) if sent == expected => {
+                let next_state = above(expected, prev.as_ref(), cursor, oldest, added);
+                if gap_open && let History::Idle { cursor: next_cursor, oldest: next_oldest } = next_state {
+                    let mut effects = Effects::two(
+                        Read { key: None, cursor: next_cursor.clone(), limit: FIRST },
+                        WakeAfter(LOAD_TIMEOUT),
+                    );
+                    effects.push(Settle);
+                    (
+                        Some(History::Filling { cursor: next_cursor, oldest: next_oldest, attempt: seq.next(), at: now }),
+                        effects,
+                    )
+                } else {
+                    (Some(next_state), Effects::one(Settle))
+                }
             }
             (Some(History::Filling { cursor: expected, oldest, .. }), HistoryEvent::Failed { sent, now }) if sent == expected => (
                 Some(History::Failed { cursor: expected.clone(), oldest: oldest.clone(), until: now + COOLDOWN }),
@@ -256,16 +278,16 @@ impl History {
                     (keep(), Effects::one(WakeAfter(until.saturating_duration_since(now))))
                 }
             }
-            (Some(History::Loading { cursor: expected, oldest: prev, .. }), HistoryEvent::Landed { sent, cursor, oldest, added }) if sent == expected => {
+            (Some(History::Loading { cursor: expected, oldest: prev, .. }), HistoryEvent::Landed { sent, cursor, oldest, added, .. }) if sent == expected => {
                 (Some(above(expected, prev.as_ref(), cursor, oldest, added)), Effects::one(Repaint))
             }
             (Some(History::Loading { cursor: expected, oldest, .. }), HistoryEvent::Failed { sent, now }) if sent == expected => (
                 Some(History::Failed { cursor: expected.clone(), oldest: oldest.clone(), until: now + COOLDOWN }),
                 Effects::two(Repaint, WakeAfter(COOLDOWN)),
             ),
-            (Some(History::Loading { cursor: expected, oldest, slow, .. }), HistoryEvent::Discarded { sent, now }) if sent == expected => (
-                Some(History::Loading { cursor: expected.clone(), oldest: oldest.clone(), attempt: seq.next(), at: now, slow: *slow }),
-                Effects::two(Read { key: None, cursor: expected.clone(), limit: OLDER }, WakeAfter(if *slow { LOAD_TIMEOUT } else { HOLD })),
+            (Some(History::Loading { cursor: expected, oldest, .. }), HistoryEvent::Discarded { sent, .. }) if sent == expected => (
+                Some(History::Idle { cursor: expected.clone(), oldest: oldest.clone() }),
+                Effects::one(Repaint),
             ),
             (Some(History::Loading { cursor, oldest, attempt, at, slow }), HistoryEvent::Tick { now }) => {
                 let waited = now.saturating_duration_since(*at);
@@ -355,16 +377,18 @@ impl Bridge {
     }
 }
 
-/// Every session's history, by (server, session).
+/// Every session's history, by server, then session. Nested so a lookup borrows both ids (the
+/// per-frame `get`/`awaits`/`has_cursor` reads allocate nothing); both keys are ids the app
+/// itself holds, so `FxHashMap` is safe here.
 #[derive(Default)]
 pub struct Histories {
-    map: HashMap<(ServerId, String), History>,
+    map: FxHashMap<ServerId, FxHashMap<String, History>>,
     seq: Seq,
 }
 
 impl Histories {
     pub fn get(&self, server: &str, id: &str) -> Option<&History> {
-        self.map.get(&(server.to_owned(), id.to_owned()))
+        self.map.get(server)?.get(id)
     }
 
     /// Whether session `id` on `server` is actively awaiting a history read for `cursor`.
@@ -377,32 +401,84 @@ impl Histories {
         self.get(server, id).and_then(History::cursor) == Some(cursor)
     }
 
+    /// Steps session `id`'s history; only a history that starts allocates its keys.
     pub fn step(&mut self, server: &str, id: &str, event: HistoryEvent<'_>) -> Effects<HistoryEffect> {
-        let key = (server.to_owned(), id.to_owned());
-        let (next, effects) = History::step(self.map.get(&key), &mut self.seq, event);
-        match next {
-            Some(next) => self.map.insert(key, next),
-            None => self.map.remove(&key),
-        };
+        if let Some(sessions) = self.map.get_mut(server)
+            && let Some(cur) = sessions.get_mut(id)
+        {
+            let (next, effects) = History::step(Some(&*cur), &mut self.seq, event);
+            match next {
+                Some(next) => *cur = next,
+                None => {
+                    sessions.remove(id);
+                    if sessions.is_empty() {
+                        self.map.remove(server);
+                    }
+                }
+            }
+            return effects;
+        }
+        let (next, effects) = History::step(None, &mut self.seq, event);
+        if let Some(next) = next {
+            match self.map.get_mut(server) {
+                Some(sessions) => {
+                    sessions.insert(id.to_owned(), next);
+                }
+                None => {
+                    let mut sessions = FxHashMap::default();
+                    sessions.insert(id.to_owned(), next);
+                    self.map.insert(server.to_owned(), sessions);
+                }
+            }
+        }
         effects
+    }
+
+    /// Earliest pending history deadline on `server` (including `History::Expanding` when
+    /// `routed_session` matches a session tab whose server is parked behind Settings).
+    pub fn parked_next_due(&self, server: &str, routed_session: Option<&str>) -> Option<Instant> {
+        let sessions = self.map.get(server)?;
+        let mut earliest: Option<Instant> = None;
+        for (id, h) in sessions {
+            let due = match *h {
+                History::Expanding { due, .. } if routed_session == Some(id.as_str()) => due,
+                History::Filling { at, .. } => at + LOAD_TIMEOUT,
+                History::Loading { at, slow, .. } => at + if slow { LOAD_TIMEOUT } else { HOLD },
+                _ => continue,
+            };
+            earliest = Some(earliest.map_or(due, |prev| if due < prev { due } else { prev }));
+        }
+        earliest
     }
 
     /// The sessions whose history waits on a timer, on `server`.
     pub fn timed(&self, server: &str) -> Vec<String> {
         self.map
-            .iter()
-            .filter(|((s, _), h)| s == server && matches!(h, History::Expanding { .. } | History::Filling { .. } | History::Loading { .. }))
-            .map(|((_, id), _)| id.clone())
+            .get(server)
+            .into_iter()
+            .flatten()
+            .filter(|(_, h)| matches!(h, History::Expanding { .. } | History::Filling { .. } | History::Loading { .. }))
+            .map(|(id, _)| id.clone())
             .collect()
     }
 
     /// Retains histories on `server` only for sessions `keep` names (leaves other servers intact).
     pub fn retain(&mut self, server: &str, keep: &dyn Fn(&str) -> bool) {
-        self.map.retain(|(s, id), _| s != server || keep(id));
+        if let Some(sessions) = self.map.get_mut(server) {
+            sessions.retain(|id, _| keep(id));
+            if sessions.is_empty() {
+                self.map.remove(server);
+            }
+        }
     }
 
     pub fn forget(&mut self, server: &str, id: &str) {
-        self.map.remove(&(server.to_owned(), id.to_owned()));
+        if let Some(sessions) = self.map.get_mut(server)
+            && sessions.remove(id).is_some()
+            && sessions.is_empty()
+        {
+            self.map.remove(server);
+        }
     }
 
     /// A new pool reads every history again.

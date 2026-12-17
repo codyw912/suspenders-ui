@@ -6,7 +6,9 @@
 const mcp = {};
 
 const MAX_TEXT_BYTES = 32 * 1024;
-const UNSUPPORTED = "The browser isn't available on this platform yet in OpenCode (Rune)";
+const UNSUPPORTED = "The browser isn't available on this platform yet in OpenCode";
+const encoder = new TextEncoder();
+const encoderBuffer = new Uint8Array(MAX_TEXT_BYTES);
 
 const ACTIONABLE = new Set([
     "button",
@@ -20,30 +22,14 @@ const ACTIONABLE = new Set([
 ]);
 
 function truncate(s) {
-    let bytes = 0;
-    let cutIndex = 0;
-    let cutBytes = 0;
-    let truncated = false;
-    let i = 0;
-    while (i < s.length) {
-        const cp = s.codePointAt(i);
-        const step = cp > 0xffff ? 2 : 1;
-        const cpBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-        if (!truncated) {
-            if (bytes + cpBytes <= MAX_TEXT_BYTES) {
-                cutIndex = i + step;
-                cutBytes = bytes + cpBytes;
-            } else {
-                truncated = true;
-            }
-        }
-        bytes += cpBytes;
-        i += step;
-    }
-    if (!truncated) {
+    // PsychoScript's codePointAt() re-encodes the whole string on every call, so count UTF-8 bytes once
+    // and let encodeInto find the longest whole-character prefix that fits.
+    const bytes = Buffer.byteLength(s, "utf8");
+    if (bytes <= MAX_TEXT_BYTES) {
         return s;
     }
-    return `${s.slice(0, cutIndex)}… [truncated ${bytes - cutBytes} bytes]`;
+    const fit = encoder.encodeInto(s, encoderBuffer);
+    return `${s.slice(0, fit.read)}… [truncated ${bytes - fit.written} bytes]`;
 }
 
 const QUOTE_MAP = {
@@ -91,29 +77,23 @@ mcp.create = function (ctx, Browser, Layout) {
         return tab;
     }
 
-    // Sessions whose agent used these tools, and which of them run a turn: such a session's next
-    // turn may well open a page again, so the engine starts as the turn does when none of its
-    // pages is open (every turn would start it for the many that never open one).
-    const used = new Set();
-    const busy = new Set();
+    // Sessions whose agent used these tools, mapped to the routed session owning their browser
+    // tabs: such a session's next turn may well open a page again, so the engine starts as the
+    // turn begins when none of its pages is open (every turn would start it for the many that
+    // never open one).
+    const used = new Map();
     let watchingSessions = false;
     function ensureSessionWatch() {
         if (watchingSessions) {
             return;
         }
-        // Host signals register lazily on first getter read (`services/mod.rs`), so defer
-        // reading `Sessions.Changed` until an agent actually invokes a browser tool.
-        ctx.GetService("Sessions").Changed.Connect((session) => {
-            if (!used.has(session.id)) {
-                return;
-            }
-            const started = session.busy && !busy.has(session.id);
-            if (session.busy) {
-                busy.add(session.id);
-            } else {
-                busy.delete(session.id);
-            }
-            if (started && Browser.Tabs(session.id).length === 0) {
+        // Listen for `session.execution.started` across all servers instead of `Sessions.Changed`
+        // so browser MCP sessions never subscribe to per-delta session sweeps. Re-firing on
+        // steer/compaction is harmless because `Browser.Prepare(30)` is idempotent.
+        ctx.GetService("Server").OnEvent("session.execution.started", { server: "*" }).Connect((event) => {
+            const sid = event && event.data && typeof event.data === "object" ? event.data.sessionID : null;
+            const owner = typeof sid === "string" ? used.get(sid) : undefined;
+            if (typeof owner === "string" && Browser.Tabs(owner).length === 0) {
                 Browser.Prepare(30);
             }
         });
@@ -134,15 +114,37 @@ mcp.create = function (ctx, Browser, Layout) {
     }
 
     async function waitEngine(created) {
-        for (let i = 0; i < 600; i++) {
-            if (Browser.Engine().state !== "starting") {
-                break;
+        const startedAt = Date.now();
+        let startingSince = null;
+        while (true) {
+            const st = Browser.Engine().state;
+            if (st === "downloading" || st === "verifying") {
+                startingSince = null;
+                if (Date.now() - startedAt >= 300000) {
+                    break;
+                }
+                await task.wait(0.2);
+                continue;
             }
-            await task.wait(0.05);
+            if (st === "starting") {
+                const now = Date.now();
+                if (startingSince == null) {
+                    startingSince = now;
+                }
+                if (now - startingSince >= 30000 || now - startedAt >= 300000) {
+                    break;
+                }
+                await task.wait(0.05);
+                continue;
+            }
+            break;
         }
         const eng = Browser.Engine();
         if (eng.state === "ready") {
             return;
+        }
+        if (eng.state === "downloading" || eng.state === "verifying") {
+            throw new Error("Browser engine is still downloading; try again in a moment");
         }
         if (created != null) {
             created.Close();
@@ -156,12 +158,14 @@ mcp.create = function (ctx, Browser, Layout) {
         if (eng.state === "starting") {
             throw new Error("Browser engine is still starting; try again in a moment");
         }
-        throw new Error("Browser engine isn't installed yet in OpenCode (Rune)");
+        throw new Error("Browser engine isn't installed yet in OpenCode");
     }
 
     // Answer once the page says where it went (it changed address and stopped loading, was refused
     // after `beforeRejected`, or failed), as Desktop's navigate answers after the load; at most 10 s.
-    async function waitLoad(tab, before, beforeRejected) {
+    // When `idleGraceTicks` is set (reusing a tab already at the target URL), exit after that
+    // grace if loading never flips true (e.g. instant local/mock/same-document navigation).
+    async function waitLoad(tab, before, beforeRejected, idleGraceTicks = null) {
         let loaded = tab.Loading();
         for (let i = 0; i < 100; i++) {
             const st = Browser.Engine().state;
@@ -169,6 +173,9 @@ mcp.create = function (ctx, Browser, Layout) {
                 break;
             }
             if (tab.Rejected() > beforeRejected || tab.LoadError() != null || ((loaded || tab.Url() !== before) && !tab.Loading())) {
+                break;
+            }
+            if (idleGraceTicks != null && !loaded && i >= idleGraceTicks) {
                 break;
             }
             await task.wait(0.1);
@@ -239,6 +246,31 @@ mcp.create = function (ctx, Browser, Layout) {
     handle("browser_open", async (args, sid) => {
         checkEngine();
         const normalized = normalizeUrl(typeof args.url === "string" ? args.url : "about:blank", sid);
+        if (typeof Browser.OpenOrReuseAgentTabAsync === "function") {
+            const opened = await Browser.OpenOrReuseAgentTabAsync({ url: normalized, sessionId: sid, background: true });
+            if (opened == null) {
+                throw new Error(UNSUPPORTED);
+            }
+            const { tab, reused, beforeUrl, beforeRejected } = opened;
+            if (reused) {
+                await waitEngine(null);
+                await waitLoad(tab, beforeUrl, beforeRejected, 12);
+                if (tab.Rejected() > beforeRejected) {
+                    throw new Error(refusalMessage(tab.Refusal() || "browser.address.web"));
+                }
+                return { tabID: id(tab), url: tab.Url() };
+            }
+            await waitEngine(tab);
+            if (normalized !== "about:blank") {
+                await waitLoad(tab, "", 0);
+            }
+            if (tab.Rejected() > 0) {
+                const refused = tab.Refusal() || "browser.address.web";
+                tab.Close();
+                throw new Error(refusalMessage(refused));
+            }
+            return { tabID: id(tab), url: tab.Url() };
+        }
         const tab = await Browser.OpenAsync({ url: normalized, sessionId: sid, background: true });
         if (tab == null) {
             throw new Error(UNSUPPORTED);
@@ -455,16 +487,15 @@ mcp.create = function (ctx, Browser, Layout) {
             if (typeof fn !== "function") {
                 throw new Error(`Unknown browser tool '${name}'`);
             }
-            used.add(context.sessionId);
-            const sessions = ctx.GetService("Sessions");
-            const current = typeof sessions.Get === "function" ? sessions.Get(context.sessionId) : null;
-            if (current == null || current.busy) {
-                busy.add(context.sessionId);
-            } else {
-                busy.delete(context.sessionId);
+            const targetSid = context.targetSessionId || context.sessionId;
+            if (targetSid) {
+                if (context.sessionId) {
+                    used.set(context.sessionId, targetSid);
+                }
+                used.set(targetSid, targetSid);
             }
             ensureSessionWatch();
-            return fn(args, context.sessionId);
+            return fn(args, targetSid);
         },
     };
 };

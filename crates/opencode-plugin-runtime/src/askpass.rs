@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -193,7 +193,16 @@ fn listen(ctx: &mut HostCtx<'_>, b: &Bindings, vm: u64) -> JsResult<Val> {
     });
     (b.on_listen)(vm, id);
     let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
+        .map(|p| {
+            let s = p.display().to_string();
+            #[cfg(windows)]
+            if let Some(rest) = s.strip_prefix(r"\\?\")
+                && !rest.as_bytes().get(..4).is_some_and(|h| h.eq_ignore_ascii_case(b"UNC\\"))
+            {
+                return rest.to_owned();
+            }
+            s
+        })
         .unwrap_or_default();
     let display = std::env::var_os("DISPLAY")
         .map(|d| d.to_string_lossy().into_owned())
@@ -213,9 +222,9 @@ fn listen(ctx: &mut HostCtx<'_>, b: &Bindings, vm: u64) -> JsResult<Val> {
     let respond = ctx.new_local_fn("respond", move |ctx, args| {
         let prompt = arg_str(ctx, args, 0).map_err(|e| e.to_val(ctx))?;
         let answer = arg_opt_str(ctx, args, 1).map_err(|e| e.to_val(ctx))?;
-        if let Ok(mut a) = answers.answers.lock() {
-            a.push((prompt, answer));
-        }
+        // Pushed under the mutex, notified once it is free: `wait` re-checks the list under the
+        // same mutex before every `wait_timeout`, so no wakeup is lost.
+        push_locked(&answers.answers, (prompt, answer));
         answers.answered.notify_all();
         Ok(Val::UNDEFINED)
     });
@@ -300,12 +309,17 @@ pub fn drain(owner: &Rc<()>, vm: u64) -> Vec<(String, Data)> {
     out
 }
 
+/// Pushes `item` under a guard scoped to this call, so callers notify or wake strictly after
+/// the mutex is released.
+fn push_locked<T>(list: &Mutex<Vec<T>>, item: T) {
+    let Ok(mut items) = list.lock() else { return };
+    items.push(item);
+}
+
 fn serve(socket: &TcpListener, token: &str, shared: &Shared, waker: Option<&rune::Waker>) {
     let mut next = 0u64;
     let note = |n: Note| {
-        if let Ok(mut all) = shared.notes.lock() {
-            all.push(n);
-        }
+        push_locked(&shared.notes, n);
         if let Some(w) = waker {
             w();
         }
@@ -340,8 +354,10 @@ fn serve(socket: &TcpListener, token: &str, shared: &Shared, waker: Option<&rune
             text: v["text"].as_str().unwrap_or_default().to_owned(),
             confirm: v["confirm"].as_bool().unwrap_or(false),
         });
-        let answer = wait(shared, &id);
-        if let Some(value) = answer {
+        let nonblocking = stream.set_nonblocking(true).is_ok();
+        let answer = wait(shared, &id, nonblocking.then_some(&stream));
+        let blocking_ok = !nonblocking || stream.set_nonblocking(false).is_ok();
+        if blocking_ok && let Some(value) = answer {
             let mut stream = stream;
             stream
                 .write_all(format!("{}\n", serde_json::json!({ "value": value })).as_bytes())
@@ -351,16 +367,39 @@ fn serve(socket: &TcpListener, token: &str, shared: &Shared, waker: Option<&rune
     }
 }
 
-fn wait(shared: &Shared, id: &str) -> Option<String> {
+/// Non-blocking check for whether the askpass helper exited and closed its socket.
+fn peer_disconnected(stream: &TcpStream) -> bool {
+    let mut buf = [0u8; 1];
+    match stream.peek(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+fn wait(shared: &Shared, id: &str, stream: Option<&TcpStream>) -> Option<String> {
     let started = Instant::now();
     let mut answers = shared.answers.lock().ok()?;
     while !shared.closed.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(300) {
         if let Some(at) = answers.iter().position(|(p, _)| p == id) {
             return answers.remove(at).1;
         }
+        if stream.is_some_and(peer_disconnected) {
+            return None;
+        }
         answers = shared
             .answered
-            .wait_timeout(answers, Duration::from_millis(500))
+            .wait_timeout(answers, Duration::from_millis(100))
             .ok()?
             .0;
     }

@@ -1,6 +1,6 @@
 //! Settings › Appearance (`settings/appearance/appearance.tsx`): Color scheme, Theme (with Learn
 //! more), the UI, Code and Terminal fonts as 220 pt fields in their own faces, Zoom, Reduce
-//! motion, Smooth timeline, and this app's Text rendering.
+//! motion, Smooth timeline, Text rendering, and Renderer.
 
 use opencode_i18n::{key, t};
 use opencode_ui::palette::Pal;
@@ -8,12 +8,12 @@ use opencode_ui::popup::PopupHost;
 use opencode_ui::terminal_font::{
     ResolveMode, TERMINAL_FALLBACK, is_live_resolvable, resolve_custom,
 };
-use rune::{El, Family, Link, LinkPaint, Span, TextEdit, TextStyle, Tx, text};
+use rune::{El, Family, Link, LinkPaint, Span, TextEdit, TextStyle, Tx, col, el, text};
 
 use super::{BODY, header, page, select, select_some, text_field, text_field_with_commit};
 use crate::host::SettingsHost;
 use crate::preferences::{self, ChoiceCurrent, ChoiceWrite, PreferenceKey, PreferencePage, PreferenceRow, RowDescription, map_options};
-use crate::types::{CODE_FONTS, ReduceMotion, Scheme, TERMINAL_FONTS, TextRenderer, UI_FONTS, ZOOM_LEVELS};
+use crate::types::{CODE_FONTS, Font, ReduceMotion, Renderer, RendererOverride, Scheme, TERMINAL_FONTS, TextRenderer, UI_FONTS, ZOOM_LEVELS};
 use crate::{Settings, list, setting, setting_with};
 
 /// Desktop's defaults, shown as each field's placeholder (`sansDefault`, `monoDefault`,
@@ -118,22 +118,24 @@ fn find(names: &[&str], typed: &str) -> Option<usize> {
     names.iter().position(|n| squash(n) == typed)
 }
 
+fn resolve_bundled_font<'a>(fonts: &[Font], typed: &'a str) -> (usize, &'a str) {
+    let names: Vec<&str> = fonts.iter().map(|f| f.name).collect();
+    match if typed.is_empty() { Some(0) } else { find(&names, typed) } {
+        Some(i) => (i, ""),
+        None => (0, typed),
+    }
+}
+
 fn ui_changed(s: &mut dyn SettingsHost, tx: &mut Tx) {
     let typed = s.settings_pages().fonts.ui.text.trim().to_owned();
-    let names: Vec<&str> = UI_FONTS.iter().map(|f| f.name).collect();
-    match if typed.is_empty() { Some(0) } else { find(&names, &typed) } {
-        Some(i) => s.set_ui_font(i, "", tx),
-        None => s.set_ui_font(0, &typed, tx),
-    }
+    let (index, custom) = resolve_bundled_font(&UI_FONTS, &typed);
+    s.set_ui_font(index, custom, tx);
 }
 
 fn code_changed(s: &mut dyn SettingsHost, tx: &mut Tx) {
     let typed = s.settings_pages().fonts.code.text.trim().to_owned();
-    let names: Vec<&str> = CODE_FONTS.iter().map(|f| f.name).collect();
-    match if typed.is_empty() { Some(0) } else { find(&names, &typed) } {
-        Some(i) => s.set_code_font(i, "", tx),
-        None => s.set_code_font(0, &typed, tx),
-    }
+    let (index, custom) = resolve_bundled_font(&CODE_FONTS, &typed);
+    s.set_code_font(index, custom, tx);
 }
 
 fn terminal_target(typed: &str) -> (usize, &str) {
@@ -166,34 +168,29 @@ fn terminal_changed(s: &mut dyn SettingsHost, tx: &mut Tx) {
     }
 }
 
-fn terminal_commit(s: &mut dyn SettingsHost, tx: &mut Tx) {
+fn take_pending_terminal_font(s: &mut dyn SettingsHost) -> Option<(usize, String)> {
     let effect = step_terminal_edit(
         &mut s.settings_pages_mut().fonts.terminal_edit,
         TerminalFontEvent::Commit,
     );
     if effect != TerminalFontEffect::Apply {
-        return;
+        return None;
     }
     let typed = s.settings_pages().fonts.terminal.text.trim().to_owned();
     let (index, custom) = terminal_target(&typed);
-    if !terminal_matches_saved(s.settings(), index, custom) {
-        s.set_terminal_font(index, custom, tx);
+    (!terminal_matches_saved(s.settings(), index, custom)).then(|| (index, custom.to_owned()))
+}
+
+fn terminal_commit(s: &mut dyn SettingsHost, tx: &mut Tx) {
+    if let Some((index, custom)) = take_pending_terminal_font(s) {
+        s.set_terminal_font(index, &custom, tx);
     }
 }
 
 /// Flushes an un-committed custom terminal font edit when leaving Appearance or closing Settings.
 pub(crate) fn commit_terminal_font_on_leave(s: &mut dyn SettingsHost) {
-    let effect = step_terminal_edit(
-        &mut s.settings_pages_mut().fonts.terminal_edit,
-        TerminalFontEvent::Commit,
-    );
-    if effect != TerminalFontEffect::Apply {
-        return;
-    }
-    let typed = s.settings_pages().fonts.terminal.text.trim().to_owned();
-    let (index, custom) = terminal_target(&typed);
-    if !terminal_matches_saved(s.settings(), index, custom) {
-        s.apply_terminal_font(index, custom);
+    if let Some((index, custom)) = take_pending_terminal_font(s) {
+        s.apply_terminal_font(index, &custom);
     }
 }
 
@@ -234,12 +231,22 @@ const SMOOTH_TIMELINE: PreferenceRow = PreferenceRow::switch(
     Settings::smooth_timeline,
     |x, on| x.smooth_timeline = Some(on),
 )
+.read_host(|host| host.settings().effective_smooth_timeline(host.is_settled_software()))
 .keywords("motion animation pending working queue steer tray delivery");
 
 pub(crate) const PREFERENCES: &[PreferenceRow] = &[COLOR_SCHEME, REDUCE_MOTION, SMOOTH_TIMELINE];
 
 fn pick_text_renderer(s: &mut dyn SettingsHost, id: &str, _tx: &mut Tx) {
     s.set_text_renderer(TextRenderer::parse(Some(id)));
+}
+
+fn pick_renderer(s: &mut dyn SettingsHost, id: &str, _tx: &mut Tx) {
+    s.set_renderer(Renderer::parse(Some(id)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn restart_to_apply(s: &mut dyn SettingsHost, tx: &mut Tx) {
+    s.relaunch(tx);
 }
 
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
@@ -258,7 +265,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .spans(vec![Span::new(more_start, more_start + more.len()).color(p.accent)])
         .link(Link::new(more_start..more_start + more.len(), "https://opencode.ai/docs/themes").role("link").label(more).hover(LinkPaint::new().color(p.accent_hover)))
         .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx));
-    let current_zoom = s.zoom();
+    let current_zoom = s.zoom_level();
     let zoom_pct = st.zoom_percent(current_zoom);
     let mut levels: Vec<(String, String)> = ZOOM_LEVELS
         .iter()
@@ -365,6 +372,25 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 ),
             ),
         ),
+        (
+            "settings-renderer",
+            setting_with(
+                p,
+                "settings-renderer",
+                t!("rune.renderer.title"),
+                renderer_about(s, p),
+                select(
+                    s,
+                    p,
+                    "settings-renderer-select",
+                    t!("rune.renderer.title"),
+                    Renderer::ALL.iter().map(|r| (r.name().to_owned(), r.label().to_owned())).collect(),
+                    st.renderer.name(),
+                    pick_renderer,
+                ),
+                false,
+            ),
+        ),
     ];
     let card = list(p, "appearance-list", super::rows(s, p, 20.0, rows));
     page(p, "settings-appearance-page", header(p, t!("settings.general.section.appearance"), t!("settings.appearance.description")), card)
@@ -376,4 +402,55 @@ fn text_rendering_note(s: &dyn SettingsHost) -> String {
         Some(reason) if !reason.is_empty() => format!("{} {reason}.", t!("rune.textRendering.description")),
         _ => t!("rune.textRendering.description").to_owned(),
     }
+}
+
+/// Renderer's description, live GPU/CPU status, optional override note, and inline `Restart to apply`
+/// button stacked below the status line so the right-hand select never shifts horizontally.
+fn renderer_about<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+    let desc = if cfg!(target_arch = "wasm32") {
+        t!("rune.renderer.description.web")
+    } else {
+        t!("rune.renderer.description")
+    };
+    let effective_launch = s.renderer_override().map_or_else(|| s.launch_renderer(), RendererOverride::renderer);
+    let active = if s.active_renderer().is_cpu() {
+        t!("rune.renderer.active.cpu")
+    } else if effective_launch == Renderer::Cpu {
+        t!("rune.renderer.active.gpuForEffect")
+    } else {
+        t!("rune.renderer.active.gpu")
+    };
+    let status = match s.renderer_override() {
+        Some(RendererOverride::Env(mode)) => format!("{active} {}", t!("rune.renderer.override.env", mode = mode.label())),
+        Some(RendererOverride::Flag(mode)) => format!("{active} {}", t!("rune.renderer.override.flag", mode = mode.label())),
+        None => active.to_owned(),
+    };
+    let mut block = col()
+        .gap(6.0)
+        .child(text(desc).font(BODY).color(p.muted).wrap())
+        .child(text(status).key("setting-settings-renderer-status").font(BODY).color(p.muted).wrap());
+    if let Some(restart) = renderer_restart_button::<H>(s, p) {
+        block = block.child(el().pt(2.0).self_start().child(restart));
+    }
+    block
+}
+
+/// Inline `Restart to apply` button shown beneath the status line on desktop when the chosen
+/// renderer differs from the launch mode and no external CLI/env override is active.
+#[cfg(not(target_arch = "wasm32"))]
+fn renderer_restart_button<H: SettingsHost + 'static>(s: &H, p: &Pal) -> Option<El> {
+    if s.renderer_override().is_some() || s.settings().renderer == s.launch_renderer() {
+        return None;
+    }
+    Some(
+        opencode_ui::widgets::button(t!("rune.renderer.restart"), rune_kit::ButtonVariant::Neutral)
+            .on_press(|s: &mut H, tx: &mut Tx| restart_to_apply(s, tx))
+            .build(&opencode_ui::palette::kit(p))
+            .key("settings-renderer-restart"),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn renderer_restart_button<H: SettingsHost + 'static>(_s: &H, _p: &Pal) -> Option<El> {
+    None
 }

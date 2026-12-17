@@ -120,7 +120,7 @@ fn engine_msg_heap_bytes(msg: &EngineMsg) -> usize {
 
 impl BrowserHost {
     /// Approximate heap bytes retained by [`BrowserHost`]: open/hibernated tab metadata,
-    /// software-fallback CPU `ByteFrame`s, favicon caches, queued CDP/IPC payloads (`held`),
+    /// software-fallback CPU frames (`ByteFrame` or pure-CPU `Pixels`), favicon caches, queued CDP/IPC payloads (`held`),
     /// site permissions & zoom tables, remote proxy configs, and extension action snapshots.
     /// Excludes GPU-backed shared textures (`SharedTexture`, `IOSurface`, `dmabuf`) which live
     /// outside Rust `GlobalAlloc`.
@@ -227,7 +227,7 @@ impl BrowserHost {
                     .capacity()
                     .saturating_mul(size_of::<Result<String, String>>()),
             )
-            .saturating_add(self.copied_texts.capacity().saturating_mul(size_of::<String>()));
+            .saturating_add(self.copied_texts.capacity().saturating_mul(size_of::<crate::prompts::CopiedText>()));
 
         for (_, res) in self.cdp_responses.values() {
             let v = match res { Ok(v) | Err(v) => v };
@@ -243,8 +243,8 @@ impl BrowserHost {
             let s = match img { Ok(s) | Err(s) => s };
             total = total.saturating_add(s.capacity());
         }
-        for txt in &self.copied_texts {
-            total = total.saturating_add(txt.capacity());
+        for entry in &self.copied_texts {
+            total = total.saturating_add(entry.text.capacity());
         }
         for (_, u) in &self.pending_opens {
             total = total.saturating_add(u.capacity());
@@ -253,10 +253,16 @@ impl BrowserHost {
             total = total.saturating_add(u.capacity());
         }
         if let Ok(held) = self.held.try_borrow() {
-            total = total.saturating_add(held.capacity().saturating_mul(size_of::<EngineMsg>()));
-            for msg in held.iter() {
+            total = total.saturating_add(held.capacity().saturating_mul(size_of::<(u64, EngineMsg)>()));
+            for (_, msg) in held.iter() {
                 total = total.saturating_add(engine_msg_heap_bytes(msg));
             }
+        }
+        #[cfg(feature = "engine")]
+        if let Ok(guard) = self.cpu_slots.try_lock()
+            && let Some(slots) = guard.as_ref()
+        {
+            total = total.saturating_add(slots.estimated_bytes());
         }
         total
     }

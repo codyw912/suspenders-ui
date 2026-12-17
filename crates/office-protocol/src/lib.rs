@@ -5,11 +5,14 @@
 //! the installed office engine survives across desktop updates unless `PROTOCOL_VERSION` or
 //! `OFFICE_ENGINE_REVISION` changes.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
+#![cfg_attr(target_os = "macos", deny(unsafe_code))]
 
 pub mod cjk;
 pub mod gpu;
 mod links;
+#[cfg(target_os = "macos")]
+pub mod mach;
 
 use std::io::{self, Read, Write};
 
@@ -21,15 +24,15 @@ pub use gpu::{
     GpuLaneOffer, GpuLaneStatus, GpuPixelFormat, GpuPoolSlot, GpuSlotRelease, GpuTransportKind,
     MACOS_GPU_POOL_SLOTS, MAX_GPU_POOL_BYTES, MAX_GPU_POOL_SLOTS,
 };
-pub use links::{HyperlinkRegion, link_location, link_url};
+pub use links::{HyperlinkRegion, link_location, link_url, link_url_parts};
 
 /// Wire protocol version verified in the initial `Hello` handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Maximum JSON header payload accepted in one frame (16 MiB).
 pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum binary payload accepted in one frame (256 MiB: covers 4096x4096 RGBA8 bitmaps and large OOXML files).
-pub const MAX_BIN_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum binary payload accepted in one frame (512 MiB: covers 4096x4096 RGBA8 bitmaps and large OOXML files).
+pub const MAX_BIN_BYTES: usize = 512 * 1024 * 1024;
 
 /// A range of cells, zero-based and inclusive: top, left, bottom, right.
 pub type Range = [u32; 4];
