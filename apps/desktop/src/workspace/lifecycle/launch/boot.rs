@@ -102,13 +102,9 @@ pub fn unwind_check_if_asked() {
     std::process::exit(if caught && alone && dropped == 34 { 0 } else { 1 });
 }
 
-/// Window title (`"OpenCode"` on stable, `"OpenCode Dev"` on dev/local, or `OPENCODE_RUNE_WINDOW_TITLE`).
+/// Window title (`"Suspenders"`, or `OPENCODE_RUNE_WINDOW_TITLE`).
 pub fn window_title() -> &'static str {
-    #[cfg(not(target_arch = "wasm32"))]
-    let fallback = win_install::default_name(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"));
-    #[cfg(target_arch = "wasm32")]
-    let fallback = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") { Some("stable") => "OpenCode", Some("beta") => "OpenCode (Rune) Beta", _ => "OpenCode Dev" };
-    option_env!("OPENCODE_RUNE_WINDOW_TITLE").unwrap_or(fallback)
+    option_env!("OPENCODE_RUNE_WINDOW_TITLE").unwrap_or("Suspenders")
 }
 
 /// The build's identity: its name, its app id (the Windows AppUserModelID, the uninstall
@@ -166,7 +162,7 @@ pub fn apply_app_icon() { rune::set_app_icon_resource(1); }
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 pub fn apply_app_icon() {
     #[cfg(target_os = "linux")]
-    rune::set_app_id(product().linux_id());
+    rune::set_app_id("suspenders-desktop");
     #[cfg(all(target_os = "macos", not(bundle_assets)))]
     {
         let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/icon.icns"))).is_some_and(|icon| icon.is_file());

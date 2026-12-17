@@ -669,7 +669,7 @@ fn probe_initial() -> Option<ConnectedService> {
     let file = registration_file_cached()?;
     let required = bundled_probe_version();
     let found = service::discover(&file, required.as_deref())?;
-    let password = found.endpoint.password.filter(|p| !p.is_empty())?;
+    let password = found.endpoint.password.filter(|p| !p.is_empty());
     let origin = service::normalize_origin(&found.endpoint.url)?;
     let bundled_version = if reuse { None } else { cli::resolve_version_fast(isolated) };
     let adopted = found.version.map(|version| version_notice::AdoptedService {
@@ -677,7 +677,7 @@ fn probe_initial() -> Option<ConnectedService> {
         version,
     });
     Some(ConnectedService {
-        http: HttpBase::new(origin).with_password(password),
+        http: HttpBase { url: origin, username: None, password },
         adopted,
         bundled_version,
     })
@@ -697,11 +697,11 @@ fn registration_file(reuse: bool, isolated: bool, env: Option<&BTreeMap<String, 
         if let Some(custom) = var("OPENCODE_DESKTOP_REUSE_SERVICE_FILE").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(custom));
         }
-        return service::state_dir_with(var).map(|d| d.join("opencode").join("service.json"));
+        return service::state_dir_with(var).map(|d| d.join("suspenders").join("service.json"));
     }
     let state = if isolated { crate::dirs::data()? } else { service::state_dir_with(var)? };
     let name = opencode_kit::local_service::registration_filename(var);
-    Some(state.join("opencode").join(name))
+    Some(state.join("suspenders").join(name))
 }
 
 /// BackgroundService.ensure (packages/desktop/src/main/service/background-service.ts:52-156).
@@ -740,16 +740,8 @@ fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBoo
     };
 
     let mut command = resolved.command.clone();
-    command.push("serve".into());
-    command.push("--service".into());
-    if isolated {
-        // 0x0c0c = 3084 (background-service.ts:67): fixed port prevents two isolated servers
-        // from booting against the same database.
-        command.push("--hostname".into());
-        command.push("0.0.0.0".into());
-        command.push("--port".into());
-        command.push(0x0c0c_u16.to_string());
-    }
+    command.push("--bind".into());
+    command.push(if isolated { "127.0.0.1:7701".into() } else { "127.0.0.1:7700".into() });
 
     let run = |req_version: Option<&str>| {
         service::ensure(
@@ -777,11 +769,7 @@ fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBoo
         Err(err) => return Err(err),
     };
 
-    let password = discovered
-        .endpoint
-        .password
-        .filter(|p| !p.is_empty())
-        .ok_or_else(|| "V2 CLI background service did not provide authentication".to_owned())?;
+    let password = discovered.endpoint.password.filter(|p| !p.is_empty());
     let origin = service::normalize_origin(&discovered.endpoint.url)
         .ok_or_else(|| format!("Invalid background service URL: {}", discovered.endpoint.url))?;
 
@@ -793,7 +781,7 @@ fn ensure_service(mode: ConnectMode, policy: VersionPolicy, disposed: &AtomicBoo
         version,
     });
     Ok(ConnectedService {
-        http: HttpBase::new(origin).with_password(password),
+        http: HttpBase { url: origin, username: None, password },
         adopted,
         bundled_version,
     })

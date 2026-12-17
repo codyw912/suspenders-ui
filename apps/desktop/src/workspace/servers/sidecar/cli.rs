@@ -23,9 +23,9 @@ use opencode_servers::sidecar::ConnectMode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Canonical internal error returned when no OpenCode CLI executable can be resolved.
+/// Canonical internal error returned when no suspendersd executable can be resolved.
 pub(super) const ERR_CLI_NOT_FOUND: &str =
-    "OpenCode CLI executable not found. Install OpenCode or run opencode serve --service.";
+    "suspendersd executable not found. Install suspenders or start suspendersd manually.";
 
 /// The first --version after an update can take several seconds while antivirus scans it
 /// (desktop-cli.ts:17).
@@ -168,15 +168,15 @@ fn packaged() -> bool {
 }
 
 fn executable_name() -> &'static str {
-    if cfg!(windows) { "opencode-cli.exe" } else { "opencode-cli" }
+    if cfg!(windows) { "suspendersd.exe" } else { "suspendersd" }
 }
 
 fn dev_executable_name() -> &'static str {
-    if cfg!(windows) { "opencode-cli-dev.exe" } else { "opencode-cli-dev" }
+    if cfg!(windows) { "suspendersd.exe" } else { "suspendersd" }
 }
 
 fn cli_binary_name() -> &'static str {
-    if cfg!(windows) { "opencode.exe" } else { "opencode" }
+    if cfg!(windows) { "suspendersd.exe" } else { "suspendersd" }
 }
 
 fn current_arch() -> &'static str {
