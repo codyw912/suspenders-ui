@@ -22,16 +22,76 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const state = {
         durability: null,
+        durabilityError: null,
         setup: null,
         nodes: [],
         checkpoints: [],
+        checkpointsSessionId: null,
+        checkpointsError: null,
         profile: "local",
         backupDir: "",
         busy: false,
     };
 
+    let globalRefreshSeq = 0;
+    let checkpointRefreshSeq = 0;
+
     function redraw() {
         changed.Fire();
+    }
+
+    function currentRoutedId() {
+        const routed = Sessions.Routed();
+        return routed && routed.id ? routed.id : null;
+    }
+
+    function extractDurabilityReport(payload) {
+        if (payload == null || typeof payload !== "object") return null;
+        if (payload.report != null && typeof payload.report === "object") {
+            return payload.report;
+        }
+        if (Array.isArray(payload.hands) || typeof payload.degraded_hands === "number") {
+            return payload;
+        }
+        return null;
+    }
+
+    function extractCheckpoints(payload) {
+        if (Array.isArray(payload)) return payload;
+        if (payload != null && typeof payload === "object" && Array.isArray(payload.checkpoints)) {
+            return payload.checkpoints;
+        }
+        return null;
+    }
+
+    async function safeRequest(method, path, body) {
+        try {
+            if (body !== undefined) {
+                return await Server.RequestAsync(method, path, body);
+            }
+            return await Server.RequestAsync(method, path);
+        } catch (err) {
+            return { ok: false, error: err && err.message ? err.message : String(err) };
+        }
+    }
+
+    function syncSessionChange(nextSid) {
+        if (state.checkpointsSessionId !== nextSid) {
+            state.checkpointsSessionId = nextSid;
+            state.checkpoints = [];
+            state.checkpointsError = null;
+            checkpointRefreshSeq += 1;
+            return true;
+        }
+        return false;
+    }
+
+    function visibleCheckpointsFor(sessionId) {
+        const sid = sessionId || currentRoutedId();
+        if (!sid || state.checkpointsSessionId !== sid) {
+            return [];
+        }
+        return state.checkpoints;
     }
 
     backupDirEditor.Changed.Connect((text) => {
@@ -40,8 +100,11 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     function isDegraded() {
-        const d = state.durability;
+        const d = extractDurabilityReport(state.durability);
         if (d == null) return false;
+        if (typeof d.degraded_hands === "number" && d.degraded_hands > 0) {
+            return true;
+        }
         const hands = Array.isArray(d.hands) ? d.hands : [];
         for (const h of hands) {
             if (h && h.degraded === true) {
@@ -66,16 +129,63 @@ module.exports = plugin.defineWindow((ctx) => {
         return I18n.T("pill.local");
     }
 
+    function refreshCheckpoints(targetSid) {
+        const sid = targetSid !== undefined ? targetSid : currentRoutedId();
+        syncSessionChange(sid);
+        if (!Server.IsLive() || !sid) {
+            redraw();
+            return;
+        }
+        const seq = ++checkpointRefreshSeq;
+        task.spawn(async () => {
+            const cpRes = await safeRequest(
+                "GET",
+                `/v1/sessions/${Server.EncodeUri(sid)}/checkpoints`
+            );
+            // Ignore stale or out-of-order results after a newer request or session switch.
+            if (seq !== checkpointRefreshSeq || currentRoutedId() !== sid) {
+                return;
+            }
+            const cps = cpRes && cpRes.ok ? extractCheckpoints(cpRes.json) : null;
+            if (cps !== null) {
+                state.checkpointsSessionId = sid;
+                state.checkpoints = cps;
+                state.checkpointsError = null;
+            } else {
+                state.checkpointsSessionId = sid;
+                state.checkpoints = [];
+                state.checkpointsError =
+                    (cpRes && (cpRes.error || cpRes.text)) || "Checkpoint request failed";
+            }
+            redraw();
+        });
+    }
+
     function refreshAll() {
-        if (!Server.IsLive()) return;
+        const sid = currentRoutedId();
+        syncSessionChange(sid);
+        if (!Server.IsLive()) {
+            redraw();
+            return;
+        }
+        const reqSeq = ++globalRefreshSeq;
+        refreshCheckpoints(sid);
         task.spawn(async () => {
             const [durRes, setupRes, nodesRes] = await Promise.all([
-                Server.RequestAsync("GET", "/v1/durability"),
-                Server.RequestAsync("GET", "/v1/setup"),
-                Server.RequestAsync("GET", "/v1/nodes"),
+                safeRequest("GET", "/v1/durability"),
+                safeRequest("GET", "/v1/setup"),
+                safeRequest("GET", "/v1/nodes"),
             ]);
-            if (durRes && durRes.ok && durRes.json) {
-                state.durability = durRes.json;
+            if (reqSeq !== globalRefreshSeq) {
+                return;
+            }
+            const report = durRes && durRes.ok ? extractDurabilityReport(durRes.json) : null;
+            if (report !== null) {
+                state.durability = report;
+                state.durabilityError = null;
+            } else {
+                state.durabilityError =
+                    (durRes && (durRes.error || durRes.text)) || "Durability request failed";
             }
             if (setupRes && setupRes.ok && setupRes.json) {
                 state.setup = setupRes.json;
@@ -89,23 +199,34 @@ module.exports = plugin.defineWindow((ctx) => {
             if (nodesRes && nodesRes.ok && Array.isArray(nodesRes.json)) {
                 state.nodes = nodesRes.json;
             }
-            const routed = Sessions.Routed();
-            if (routed && routed.id) {
-                const cpRes = await Server.RequestAsync(
-                    "GET",
-                    `/v1/sessions/${Server.EncodeUri(routed.id)}/checkpoints`
-                );
-                if (cpRes && cpRes.ok && Array.isArray(cpRes.json)) {
-                    state.checkpoints = cpRes.json;
+            redraw();
+        });
+    }
+
+    if (Sessions && Sessions.RoutedChanged && typeof Sessions.RoutedChanged.Connect === "function") {
+        Sessions.RoutedChanged.Connect((session) => {
+            const nextSid = (session && session.id) || currentRoutedId();
+            if (syncSessionChange(nextSid)) {
+                redraw();
+                if (nextSid && Server.IsLive()) {
+                    refreshCheckpoints(nextSid);
                 }
             }
-            redraw();
         });
     }
 
     Server.Connected.Connect((up) => {
         if (up) {
             refreshAll();
+        } else {
+            globalRefreshSeq += 1;
+            checkpointRefreshSeq += 1;
+            state.durability = null;
+            state.durabilityError = null;
+            state.checkpoints = [];
+            state.checkpointsSessionId = null;
+            state.checkpointsError = null;
+            redraw();
         }
     });
     if (Server.IsLive()) {
@@ -115,12 +236,13 @@ module.exports = plugin.defineWindow((ctx) => {
     function createCheckpoint() {
         const routed = Sessions.Routed();
         if (!routed || !routed.id || state.busy) return;
+        const targetSid = routed.id;
         state.busy = true;
         redraw();
         task.spawn(async () => {
-            const res = await Server.RequestAsync(
+            const res = await safeRequest(
                 "POST",
-                `/v1/sessions/${Server.EncodeUri(routed.id)}/checkpoints`,
+                `/v1/sessions/${Server.EncodeUri(targetSid)}/checkpoints`,
                 {}
             );
             state.busy = false;
@@ -149,7 +271,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 clear_backup_dir: trimmed.length === 0,
                 completed: true,
             };
-            const res = await Server.RequestAsync("POST", "/v1/setup", body);
+            const res = await safeRequest("POST", "/v1/setup", body);
             state.busy = false;
             if (res && res.ok) {
                 Toast.Success(I18n.T("toast.setup.ok"));
@@ -234,7 +356,7 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.AddPopover({
         id: "hands",
         title: I18n.T("popover.title"),
-        render: (_view, _props) => {
+        render: (_view, props) => {
             const setup = state.setup;
             const profile = (setup && setup.durability_profile) || "local";
             const msbLine =
@@ -242,8 +364,49 @@ module.exports = plugin.defineWindow((ctx) => {
                     ? `MicroVM: ready (${setup.msb_version || "msb"})`
                     : "MicroVM: not detected (using local Hands)";
             const nodesLine = `Connected nodes: ${state.nodes.length}`;
-            const cpLine = `Checkpoints (session): ${state.checkpoints.length}`;
+            const cps = visibleCheckpointsFor(props && props.sessionId);
+            const cpLine = `Checkpoints (session): ${cps.length}`;
             const statusColor = isDegraded() ? "status-danger" : "text-muted";
+
+            const children = [
+                ui.text(I18n.T("popover.title"), {
+                    size: 13,
+                    weight: "semibold",
+                    color: "text-chrome",
+                }),
+                ui.text(`Profile: ${profile}`, { size: 12, color: statusColor }),
+                ui.text(msbLine, { size: 12, color: "text-muted" }),
+                ui.text(nodesLine, { size: 12, color: "text-muted" }),
+                ui.text(cpLine, { size: 12, color: "text-muted" }),
+            ];
+            if (state.durabilityError) {
+                children.push(
+                    ui.text(`Durability refresh failed: ${state.durabilityError}`, {
+                        size: 12,
+                        color: "status-danger",
+                        wrap: true,
+                    })
+                );
+            }
+            children.push(
+                ui.row({ gap: 6, pt: 4 }, [
+                    ui.button({
+                        key: "suspenders-btn-cp",
+                        text: I18n.T("popover.checkpoint"),
+                        variant: "neutral",
+                        size: "small",
+                        disabled: state.busy,
+                        onPress: createCheckpoint,
+                    }),
+                    ui.button({
+                        key: "suspenders-btn-setup",
+                        text: I18n.T("popover.setup"),
+                        variant: "ghost",
+                        size: "small",
+                        onPress: openSetupDialog,
+                    }),
+                ])
+            );
 
             return ui.col(
                 {
@@ -255,30 +418,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     fill: "surface-1",
                     shadow: "floating",
                 },
-                [
-                    ui.text(I18n.T("popover.title"), { size: 13, weight: "semibold", color: "text-chrome" }),
-                    ui.text(`Profile: ${profile}`, { size: 12, color: statusColor }),
-                    ui.text(msbLine, { size: 12, color: "text-muted" }),
-                    ui.text(nodesLine, { size: 12, color: "text-muted" }),
-                    ui.text(cpLine, { size: 12, color: "text-muted" }),
-                    ui.row({ gap: 6, pt: 4 }, [
-                        ui.button({
-                            key: "suspenders-btn-cp",
-                            text: I18n.T("popover.checkpoint"),
-                            variant: "neutral",
-                            size: "small",
-                            disabled: state.busy,
-                            onPress: createCheckpoint,
-                        }),
-                        ui.button({
-                            key: "suspenders-btn-setup",
-                            text: I18n.T("popover.setup"),
-                            variant: "ghost",
-                            size: "small",
-                            onPress: openSetupDialog,
-                        }),
-                    ]),
-                ]
+                children
             );
         },
     });
