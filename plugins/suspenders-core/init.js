@@ -32,6 +32,7 @@ module.exports = plugin.defineWindow((ctx) => {
         nodesError: null,
         sessionId: null,
         sessionStateKind: "loading", // "loading" | "ready" | "no_hand" | "error"
+        sessionRecoveryState: null, // "no_hand" | "unprotected" | "healthy" | "degraded" | null
         sessionHandId: null,
         sessionStatus: null,
         sessionCheckpoints: [],
@@ -66,25 +67,36 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function extractSessionCheckpointsPayload(payload) {
         if (Array.isArray(payload)) {
-            return { handId: null, status: null, checkpoints: payload };
+            return {
+                handId: null,
+                recoveryState: null,
+                explicitNoHand: false,
+                status: null,
+                checkpoints: payload,
+            };
         }
         if (payload != null && typeof payload === "object" && Array.isArray(payload.checkpoints)) {
+            const handId = typeof payload.hand_id === "string" ? payload.hand_id : null;
+            const recoveryState =
+                typeof payload.recovery_state === "string" ? payload.recovery_state : null;
+            const status =
+                payload.status && typeof payload.status === "object" ? payload.status : null;
+            const explicitNoHand =
+                recoveryState === "no_hand" ||
+                (recoveryState === null &&
+                    Object.prototype.hasOwnProperty.call(payload, "hand_id") &&
+                    payload.hand_id === null &&
+                    status === null &&
+                    payload.checkpoints.length === 0);
             return {
-                handId: typeof payload.hand_id === "string" ? payload.hand_id : null,
-                status: payload.status && typeof payload.status === "object" ? payload.status : null,
+                handId,
+                recoveryState,
+                explicitNoHand,
+                status,
                 checkpoints: payload.checkpoints,
             };
         }
         return null;
-    }
-
-    function isNoActiveHandResponse(res) {
-        if (!res || res.ok) return false;
-        const combined = `${res.error || ""} ${res.text || ""}`.toLowerCase();
-        if (combined.includes("no active hand")) {
-            return res.status === 404 || res.status === undefined;
-        }
-        return false;
     }
 
     async function safeRequest(method, path, body) {
@@ -102,6 +114,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (state.sessionId !== nextSid) {
             state.sessionId = nextSid;
             state.sessionStateKind = nextSid ? "loading" : "ready";
+            state.sessionRecoveryState = null;
             state.sessionHandId = null;
             state.sessionStatus = null;
             state.sessionCheckpoints = [];
@@ -182,7 +195,8 @@ module.exports = plugin.defineWindow((ctx) => {
             return {
                 kind: "no_hand",
                 sessionId: sid,
-                reason: state.sessionError || "This session has no active compute Hand.",
+                reason:
+                    "No compute Hand is attached yet. Workspace checkpoint protection starts once a tool or terminal attaches a Hand.",
             };
         }
         if (state.sessionStateKind === "error") {
@@ -205,7 +219,7 @@ module.exports = plugin.defineWindow((ctx) => {
                   ? "unprotected"
                   : st && st.healthy === true
                     ? "healthy"
-                    : null);
+                    : state.sessionRecoveryState);
 
         const lastCp = cps.length > 0 ? cps[cps.length - 1] : null;
         const latestCheckpointId =
@@ -462,9 +476,18 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             if (cpRes && cpRes.ok) {
                 const parsed = extractSessionCheckpointsPayload(cpRes.json);
-                if (parsed !== null) {
+                if (parsed !== null && parsed.explicitNoHand) {
+                    state.sessionId = sid;
+                    state.sessionStateKind = "no_hand";
+                    state.sessionRecoveryState = "no_hand";
+                    state.sessionHandId = null;
+                    state.sessionStatus = null;
+                    state.sessionCheckpoints = [];
+                    state.sessionError = null;
+                } else if (parsed !== null) {
                     state.sessionId = sid;
                     state.sessionStateKind = "ready";
+                    state.sessionRecoveryState = parsed.recoveryState;
                     state.sessionHandId = parsed.handId;
                     state.sessionStatus = parsed.status;
                     state.sessionCheckpoints = parsed.checkpoints;
@@ -472,22 +495,16 @@ module.exports = plugin.defineWindow((ctx) => {
                 } else {
                     state.sessionId = sid;
                     state.sessionStateKind = "error";
+                    state.sessionRecoveryState = null;
                     state.sessionHandId = null;
                     state.sessionStatus = null;
                     state.sessionCheckpoints = [];
                     state.sessionError = "Malformed session checkpoint response";
                 }
-            } else if (isNoActiveHandResponse(cpRes)) {
-                state.sessionId = sid;
-                state.sessionStateKind = "no_hand";
-                state.sessionHandId = null;
-                state.sessionStatus = null;
-                state.sessionCheckpoints = [];
-                state.sessionError =
-                    (cpRes && (cpRes.error || cpRes.text)) || "Session has no active Hand";
             } else {
                 state.sessionId = sid;
                 state.sessionStateKind = "error";
+                state.sessionRecoveryState = null;
                 state.sessionHandId = null;
                 state.sessionStatus = null;
                 state.sessionCheckpoints = [];
@@ -558,6 +575,26 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
+    function connectRecoveryRefreshEvent(prefix) {
+        if (!Server || typeof Server.OnEvent !== "function") return;
+        const sig = Server.OnEvent(prefix);
+        if (!sig || typeof sig.Connect !== "function") return;
+        sig.Connect((ev) => {
+            if (!Server.IsLive()) return;
+            const routedSid = currentRoutedId();
+            if (!routedSid) return;
+            const data = ev && ev.data && typeof ev.data === "object" ? ev.data : ev;
+            const evSid =
+                (data && typeof data.sessionID === "string" && data.sessionID) ||
+                (data && typeof data.session_id === "string" && data.session_id) ||
+                null;
+            if (evSid && evSid !== routedSid) return;
+            refreshCheckpoints(routedSid);
+        });
+    }
+    connectRecoveryRefreshEvent("suspenders.recovery.");
+    connectRecoveryRefreshEvent("session.execution.");
+
     Server.Connected.Connect((up) => {
         if (up) {
             refreshAll();
@@ -573,6 +610,7 @@ module.exports = plugin.defineWindow((ctx) => {
             state.nodesError = null;
             state.sessionId = null;
             state.sessionStateKind = "loading";
+            state.sessionRecoveryState = null;
             state.sessionHandId = null;
             state.sessionStatus = null;
             state.sessionCheckpoints = [];
