@@ -29,7 +29,7 @@ pub(super) fn column(s: &App, p: &Pal, selected: Option<&model::Project>, wide: 
     // `h-7 pl-1.5 pr-3`: Projects in muted 530, and, with one server, the large ghost-muted
     // folder-add button (disabled while it's down).
     let mut header = row().key("home-projects-header").w_full().h(28.0).pl(6.0).pr(12.0).center_y().child(text(t!("home.projects")).font(HOME_MED).color(p.muted)).child(spacer());
-    if s.kernel.slots.get(&crate::projects::HOME_STATE).servers.len() <= 1 {
+    if !super::servers::grouped(s) {
         let add = el().key("home-add-project").role("button").label_static(t!("home.project.add")).help(t!("home.project.add")).size(28.0, 28.0).radius(6.0).focus_inset(p).center();
         let add = if failed { add.opacity(0.5).disabled(true).hit().cursor(rune::Cursor::NotAllowed) } else { add.hover(p.hover).press(p.pressed).on_press(|s: &mut App, tx: &mut Tx| add_project(s, tx)) };
         header = header.child(add.child(icon(&ic::FOLDER_ADD_LEFT, 16.0).color(p.icon_muted)));
@@ -220,7 +220,7 @@ pub(super) fn project_row(s: &App, p: &Pal, server: &ServerKey, proj: &model::Pr
             .hover(surface)
             .on_secondary_press(move |s: &mut App, _: rune::PointerPress, tx: &mut Tx| open_menu(s, &ctx_server, &ctx_id, &ctx_dir, tx))
             .child(nav)
-            .child(if menu_open || hover_none { actions } else { actions.group_opacity(0.0, 1.0) });
+            .child(if active || menu_open || hover_none { actions } else { actions.group_opacity(0.0, 1.0) });
         if active || menu_open {
             r = r.fill(surface);
         }
@@ -327,8 +327,13 @@ impl App {
     pub(crate) fn new_session_in(&mut self, dir: &str, tx: &mut Tx) {
         self.close_settings();
         self.project_state.home_menu_open = false;
+        let server = crate::servers::runtime::active(self).clone();
+        self.sidebar_inbox.branches.enqueue(&server, [dir.to_owned()]);
         *self.default_dir = dir.to_owned();
         self.new_draft_tab(tx);
+        if self.fixture_run.stage.is_none() && crate::auto_focus_composer(tx) {
+            self.composer.focused = true;
+        }
         tx.settle();
     }
 
@@ -355,7 +360,7 @@ fn scoped_server(s: &App, selected: Option<&model::Project>) -> Option<String> {
     }
     let servers = &s.kernel.slots.get(&crate::projects::HOME_STATE).servers;
     let key = crate::projects::home::server(s);
-    (servers.len() > 1).then(|| servers.iter().find(|v| v.key == key).map(|v| v.label.clone())).flatten()
+    (super::servers::grouped(s)).then(|| servers.iter().find(|v| v.key == key).map(|v| v.label.clone())).flatten()
 }
 
 /// The picker's label (`label()`): the chosen project, else the scoped server, else All projects.
@@ -377,7 +382,7 @@ pub(super) fn dropdown_trigger(s: &App, p: &Pal, selected: Option<&model::Projec
     // With several servers, the focused one's name under it, muted at 70%
     // (`leading-[var(--line-height-compact)]`); not when the first line already names it.
     let name = text(label).key("name").font(UI).color(p.text).truncate().dir(rune::Direction::Auto);
-    let server = (scoped.is_none() && s.kernel.slots.get(&crate::projects::HOME_STATE).servers.len() > 1).then(|| {
+    let server = (scoped.is_none() && super::servers::grouped(s)).then(|| {
         let key = crate::projects::home::server(s);
         s.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().find(|v| v.key == key).map(|v| text(v.label.clone()).key("server").font(UI).color(p.muted).opacity(0.7).truncate().dir(rune::Direction::Auto))
     });

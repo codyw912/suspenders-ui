@@ -171,12 +171,15 @@ fn drive_requested() -> bool {
 }
 
 /// Shared launch eligibility for first-launch onboarding: persisting main window attached to the
-/// local sidecar, outside stories, Drive runs, disabled local server, and non-local `--server`.
+/// local sidecar, outside stories, Drive runs, explicit `--server`, `--no-local-server`, disabled
+/// local server, and non-local `--server`.
 pub(crate) fn eligible_for_onboarding(s: &App) -> bool {
     s.persists()
         && !s.window.is_settings()
         && rune::Tracked::untracked(&s.fixture_run.stage).is_none()
         && !drive_requested()
+        && !crate::servers::has_explicit_server()
+        && !crate::servers::no_local_server_override()
         && !crate::servers::local_server_disabled()
         && crate::servers::runtime::is_local_sidecar(crate::servers::runtime::active(s))
 }
@@ -282,7 +285,8 @@ pub(crate) fn first_launch(s: &mut App, tx: &mut Tx) {
             PendingWait::Settled => {}
         }
     }
-    let should_trigger = on_empty_home && only_sidecar;
+    let has_registered_projects = s.projects.iter().any(|p| p.id != "global");
+    let should_trigger = on_empty_home && only_sidecar && !has_registered_projects;
     let directory = if should_trigger {
         let Some(dir) = documents_dir().map(|d| d.join(opencode_i18n::t!("desktop.onboarding.defaultProject"))) else {
             crate::view::splash::reveal_now(s, tx);

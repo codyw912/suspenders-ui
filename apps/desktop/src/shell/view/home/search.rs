@@ -105,7 +105,7 @@ fn placeholder(s: &App, selected: Option<&model::Project>) -> String {
     }
     let key = crate::projects::home::server(s);
     let servers = &s.kernel.slots.get(&crate::projects::HOME_STATE).servers;
-    match servers.iter().find(|v| v.key == key).filter(|_| servers.len() > 1) {
+    match servers.iter().find(|v| v.key == key).filter(|_| super::servers::grouped(s)) {
         Some(v) => opencode_i18n::t!("home.sessions.search.placeholder.scoped", scope = v.label),
         None => opencode_i18n::t!("home.sessions.search.placeholder").into(),
     }

@@ -75,7 +75,8 @@ pub fn list(s: &App) -> Vec<Entry> {
         if let Some(auth) = own.as_ref().and_then(|o| o.auth_header()) {
             own_http = own_http.with_password(auth);
         }
-        out.push(Entry { conn: ServerConn::Sidecar { http: own_http, display_name: None, label: None }, name: String::new() });
+        let label = crate::servers::has_explicit_server().then(|| "Server".to_owned());
+        out.push(Entry { conn: ServerConn::Sidecar { http: own_http, display_name: None, label }, name: String::new() });
     }
     for x in crate::servers::list() {
         let name = x.label();
@@ -134,18 +135,22 @@ pub fn can_hide(s: &App, key: &ServerKey) -> bool {
     visible(s).iter().any(|e| e.key() != *key)
 }
 
+fn is_local_builtin_conn(conn: &ServerConn) -> bool {
+    conn.is_local_builtin() && !crate::servers::has_explicit_server()
+}
+
 /// What lists call `conn` (`servers.label`): its own name; the app's own local server by the
-/// hostname it last reported, else "This computer"; another (including a remote primary server) by
-/// its address.
+/// hostname it last reported, else "This computer"; another (including an explicit `--server` or
+/// remote primary server) by its address.
 pub fn label(conn: &ServerConn) -> String {
-    let local = conn.is_local_builtin();
+    let local = is_local_builtin_conn(conn);
     let hostname = local.then(|| crate::servers::health::hostname(&conn.key())).flatten();
     server_label(conn, local, hostname.as_deref(), opencode_i18n::t!("server.thisComputer"))
 }
 
 /// "This computer" beside the app's own local server, unless its name says it (`servers.hint`).
 pub fn hint(conn: &ServerConn) -> Option<String> {
-    server_hint(conn.is_local_builtin(), &label(conn), opencode_i18n::t!("server.thisComputer"))
+    server_hint(is_local_builtin_conn(conn), &label(conn), opencode_i18n::t!("server.thisComputer"))
 }
 
 /// `label` for the server keyed `key`.
@@ -160,7 +165,7 @@ pub fn tag_of(s: &App, key: &ServerKey) -> Option<String> {
     if visible(s).len() < 2 {
         return None;
     }
-    list(s).into_iter().find(|e| e.key() == *key).filter(|e| !e.conn.is_local_builtin()).map(|e| label(&e.conn))
+    list(s).into_iter().find(|e| e.key() == *key).filter(|e| !is_local_builtin_conn(&e.conn)).map(|e| label(&e.conn))
 }
 
 /// The connection to `conn`'s server the probes and the folder picker use: the app's own as

@@ -16,11 +16,13 @@ use opencode_servers::health::Indicator;
 /// The chevron's turn (`transition-transform duration-150 ease-in-out`).
 const TURN: Spring = Spring::new(0.15, 0.0);
 
-/// Home groups its projects by server: more than one is listed, or one is signing in
-/// (`view.tsx:247-251`).
+/// Home groups its projects by server: more than one is listed, one is signing in, or the
+/// window targets an explicit/non-local server so the selected server and workspace stay distinct.
 pub(super) fn grouped(s: &App) -> bool {
     let servers = &s.kernel.slots.get(&crate::projects::HOME_STATE).servers;
-    servers.len() > 1 || servers.iter().any(|v| v.sign_in_required() || v.connecting())
+    servers.len() > 1
+        || servers.iter().any(|v| v.sign_in_required() || v.connecting() || !v.conn.is_local_builtin())
+        || (crate::servers::has_explicit_server() && !servers.is_empty())
 }
 
 /// The groups, `gap-4` in the column (`gap-1` in the narrow dropdown); each `gap-1`, its row
@@ -34,9 +36,10 @@ pub(super) fn groups(s: &App, p: &Pal, dropdown: bool, width: f32) -> El {
         let mut group = col().key(["home-server-", v.key.as_str()].concat()).w_full().gap(4.0).child(server_row(s, p, v, selected, collapsed));
         let signing = v.sign_in_required() || v.connecting();
         let projects = projects_of(s, v);
+        let ready = v.healthy() || (v.loaded && !v.failed());
         if signing {
             group = group.child(hairline(p)).child(row().key("authenticate").w_full().px(6.0).py(4.0).child(authenticate_button(p, v)));
-        } else if v.healthy() && !projects.is_empty() && !collapsed {
+        } else if ready && !projects.is_empty() && !collapsed {
             let mut rows = col().key("projects").w_full().gap(4.0);
             for proj in &projects {
                 let active = sel.server.as_ref() == Some(&v.key) && sel.directory.as_deref().is_some_and(|d| same_dir(d, &proj.directory));
@@ -73,7 +76,7 @@ fn server_row(s: &App, p: &Pal, v: &ServerView, selected: bool, collapsed: bool)
     let key = v.key.clone();
     let menu = menu_key(&key);
     let menu_open = s.popup.open_at(&menu);
-    let healthy = v.healthy();
+    let healthy = v.healthy() || (v.loaded && !v.failed());
     let auth = v.sign_in_required();
     let incompatible = v.incompatible();
     let dimmed = !healthy && !incompatible;

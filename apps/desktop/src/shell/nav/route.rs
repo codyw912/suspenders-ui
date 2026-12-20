@@ -31,8 +31,15 @@ impl crate::App {
         if crate::view::home::connection_required(self) {
             return false;
         }
-        if self.default_dir.is_empty() && let Some(dir) = crate::start_location::server_directory(self) {
-            *self.default_dir = dir.to_owned();
+        if self.default_dir.is_empty()
+            && let Some(dir) = self
+                .used_projects()
+                .first()
+                .map(|p| p.directory.clone())
+                .or_else(|| self.projects.iter().find(|p| p.id != "global").map(|p| p.directory.clone()))
+                .or_else(|| crate::start_location::server_directory(self).map(str::to_owned))
+        {
+            *self.default_dir = dir;
         }
         self.new_draft_tab(tx);
         if crate::auto_focus_composer(tx) {

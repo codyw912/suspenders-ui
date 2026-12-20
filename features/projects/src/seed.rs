@@ -51,8 +51,11 @@ enum SeedSource {
     /// and loaded sessions (excluding `closedProjectIDs`), retaining unresolved persisted IDs
     /// without overwriting saved storage on boot.
     StaleFallback,
-    /// Genuinely fresh profile with no persisted `usedProjectIDs` and no legacy worktrees:
-    /// Home starts empty (`opencode#13626`, `opencode#60570`).
+    /// Server has registered non-global projects on a fresh profile (or unclosed projects not yet
+    /// recorded locally): surface them in memory without overwriting saved storage on boot.
+    ServerProjects,
+    /// Genuinely fresh profile with no persisted `usedProjectIDs`, no legacy worktrees, and no
+    /// registered server projects: Home starts empty (`opencode#13626`, `opencode#60570`).
     FreshEmpty,
 }
 
@@ -150,6 +153,17 @@ fn match_legacy_worktrees(host: &dyn ProjectsHost, worktrees: &[String], closed:
         }
     }
     LegacyMatches { unclosed, any_closed }
+}
+
+fn server_registered_projects(host: &dyn ProjectsHost, closed: &ClosedIndex<'_>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut used = Vec::new();
+    let ids = crate::unique_projects(host)
+        .into_iter()
+        .filter(|p| p.id != "global" && !closed.contains_project(p))
+        .map(|p| p.id.clone());
+    push_unique(&mut seen, &mut used, ids);
+    used
 }
 
 fn recover_from_tabs_and_sessions(
@@ -252,6 +266,17 @@ fn reconcile(host: &dyn ProjectsHost, seed: &ProjectSeed, closed: &ClosedIndex<'
                 added_legacy = true;
             }
         }
+        // Surface any newly registered, unclosed non-global server projects alongside persisted ones.
+        for id in server_registered_projects(host, closed) {
+            let dir_key = host.project(&id).map(|p| same_directory_key(&p.directory));
+            let dir_covered = dir_key.as_ref().is_some_and(|k| persisted_live_dirs.contains(k));
+            if !dir_covered && persisted_seen.insert(id.clone()) {
+                if let Some(k) = dir_key {
+                    persisted_live_dirs.insert(k);
+                }
+                used.push(id);
+            }
+        }
         return Reconciled {
             source: if added_legacy { SeedSource::LegacyWorktrees } else { SeedSource::Persisted },
             used,
@@ -287,7 +312,15 @@ fn reconcile(host: &dyn ProjectsHost, seed: &ProjectSeed, closed: &ClosedIndex<'
         }
     }
 
-    // 5. Genuinely fresh profile (no `usedProjectIDs`, no legacy worktrees) or explicitly empty.
+    // 5. Fresh profile (or saved list with no remaining live entries): surface registered
+    //    non-global server projects that the user has not explicitly closed.
+    let registered = server_registered_projects(host, closed);
+    if !registered.is_empty() {
+        push_unique(&mut persisted_seen, &mut persisted_unclosed, registered);
+        return Reconciled { source: SeedSource::ServerProjects, used: persisted_unclosed };
+    }
+
+    // 6. Genuinely fresh profile with no registered server projects, or all projects closed.
     Reconciled {
         source: if saved.used_ids.is_some() { SeedSource::Persisted } else { SeedSource::FreshEmpty },
         used: persisted_unclosed,

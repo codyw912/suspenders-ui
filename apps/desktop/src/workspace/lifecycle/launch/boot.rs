@@ -682,6 +682,18 @@ impl App {
         // Keep a restored Route::Session until `connect` verifies it via `Request::Lookup`
         // (it may be a subagent, archived Inbox session, or older than 500 roots).
         self.sort_projects();
+        if crate::arg("--directory").is_none()
+            && (self.default_dir.is_empty()
+                || (*self.default_dir == *self.home
+                    && (crate::servers::has_explicit_server() || crate::servers::no_local_server_override())))
+            && let Some(dir) = self
+                .used_projects()
+                .first()
+                .map(|p| p.directory.clone())
+                .or_else(|| self.projects.iter().find(|p| p.id != "global").map(|p| p.directory.clone()))
+        {
+            *self.default_dir = dir;
+        }
     }
 }
 

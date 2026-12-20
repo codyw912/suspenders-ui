@@ -151,6 +151,9 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     let grid_max = if scope { SCOPED_MAX } else { GRID_MAX };
     let grid_w = panel.min(grid_max) - 2.0 * pad;
     let column_w = if tier == Tier::Wide && !scope { (grid_w - PROJECTS_W - GRID_GAP).min(SESSIONS_MAX) } else { grid_w };
+    let selected = s.home_selected();
+    let has_scope_bar = servers::grouped(s) || selected.is_some();
+    let header_top = tier.header_top() + if has_scope_bar { 32.0 } else { 0.0 };
     // Isolate `home-grid` (projects column, search, grouped session rows) from raw `panel_w`
     // above `grid_max`: wide-window sidebar toggles still update `gutter_end` on the outer
     // scroller while reusing the entire `home-grid` subtree untouched.
@@ -158,13 +161,14 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
         shared_stamp(s, p),
         tier as u8,
         scope,
+        has_scope_bar,
         column_w.to_bits(),
         if tier == Tier::Wide && !scope { panel_h.to_bits() } else { 0 },
         320.0f32.min(window_h * 0.4).to_bits(),
     );
     let grid = rune::region_with("home-grid", grid_inputs, || {
         let selected = s.home_selected();
-        let sessions = sessions_column(s, p, selected, tier, scope, column_w, window_h);
+        let sessions = sessions_column(s, p, selected, tier, scope, has_scope_bar, header_top, column_w, window_h);
         match tier {
             _ if scope => col().key("home-grid").w_full().max_w(SCOPED_MAX).px(pad).child(sessions),
             Tier::Wide => row().key("home-grid").w_full().max_w(GRID_MAX).px(pad).gap(GRID_GAP).child(projects::column(s, p, selected, true, panel_h)).child(sessions),
@@ -192,7 +196,7 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     // The thumb sits in the sessions column's 12 pt gutter under its sticky header, in a track as
     // long as the page below it, shown while the pointer is on that column (`route.tsx:34-40`,
     // `sessions/view.tsx`'s `home-session-scroll-track`).
-    let bar = ScrollBarStyle::scroll_view(&crate::palette::kit(p)).hover_target().track_offset(tier.header_top(), gutter_end(panel, grid_max, pad));
+    let bar = ScrollBarStyle::scroll_view(&crate::palette::kit(p)).hover_target().track_offset(header_top, gutter_end(panel, grid_max, pad));
     let scroller = session_view::scroller::scroller("home")
         .bar(session_view::scroller::Bar::Styled(bar))
         .build::<App>(p, viewport, col().key("home-content").w_full().items_center().child(grid))
@@ -220,7 +224,8 @@ fn gutter_end(panel: f32, grid_max: f32, pad: f32) -> f32 {
 }
 
 /// `HomeSessionsView`: the sticky search header, then the sessions grouped by day.
-fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Tier, scoped: bool, width: f32, window_h: f32) -> El {
+#[allow(clippy::too_many_arguments)]
+fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Tier, scoped: bool, has_scope_bar: bool, header_top: f32, width: f32, window_h: f32) -> El {
     let show_project = selected.is_none();
     let can_create = selected.is_some() || !s.used_projects().is_empty() || crate::start_location::no_project(s);
     let open = s.kernel.slots.get(&crate::restore::RESTORE).inbox.home_automations;
@@ -232,17 +237,20 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     let labels_w = (width - 12.0 - 12.0 - 16.0 - row::ROW_GAP).max(0.0);
 
     // `sticky top-0 bg-base pb-1 pt-6 md:pb-3 md:pt-12`.
-    let mut header = col().key("home-sessions-header").w_full().pt(tier.pick(24.0, 48.0)).pb(tier.pick(4.0, 12.0)).fill(p.bg_base).sticky_top(0.0);
+    let mut header = col().key("home-sessions-header").w_full().pt(tier.pick(24.0, 48.0)).pb(tier.pick(4.0, 12.0)).gap(if has_scope_bar { 8.0 } else { 0.0 }).fill(p.bg_base).sticky_top(0.0);
     let home_main = crate::plugin_host::home_main_slots(s, p);
     let show_new_btn = !groups.is_empty() && can_create;
     header = header.child(search::field(s, p, selected, width, window_h, tier == Tier::Narrow, scoped));
+    if has_scope_bar {
+        header = header.child(scope_bar(s, p, selected));
+    }
     if show_new_btn && home_main.is_empty() {
         // `absolute right-0 top-[108px] z-20`: on the first group's line, staying while the list
         // scrolls, under the search's results (`z-30`), and after the search in Tab order, as in
         // Desktop's DOM. `right-0` is physical, so it stays on the right right to left as well.
         // Pinned to the line's end, which mirrors: Desktop's `right-0` stays physical in a right-to-left
         // interface and lands on the first group's name; this sits at the left, clear of it.
-        header = header.child(new_session_button(p).pin(None, Some(tier.header_top()), Some(0.0), None).paint_order(-1));
+        header = header.child(new_session_button(p).pin(None, Some(header_top), Some(0.0), None).paint_order(-1));
     }
 
     // The groups' `pt-1 md:pt-3 pb-16`; the empty state sits straight in the list.
@@ -264,7 +272,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         let title = group.title;
         // `sticky h-7 ps-1.5 md:ps-3`, the label `text-muted [font-weight:440]`.
         let mut head = row().key(format!("h-{title}")).w_full().h(28.0).pl(tier.pick(6.0, 12.0)).center_y()
-            .fill(p.bg_base).sticky_top(tier.header_top()).stuck_fade(16.0, 16.0).child(text(title).font(HOME).color(p.muted));
+            .fill(p.bg_base).sticky_top(header_top).stuck_fade(16.0, 16.0).child(text(title).font(HOME).color(p.muted));
         if n == 0 {
             // Only the first header carries `.home-session-group-header::before` and `::after`
             // (`packages/app/src/home/sessions/view.tsx` `elevated={index === 0}`,
@@ -352,6 +360,73 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         .children((!home_main.is_empty()).then(|| col().key("plugin-home-main").w_full().pb(12.0).gap(8.0).children(home_main)))
         .child(list)
         .scroll_bar_hover("home")
+}
+
+/// Compact context bar under Home's search field distinguishing the selected server and workspace.
+fn scope_bar(s: &App, p: &Pal, selected: Option<&model::Project>) -> El {
+    let key = crate::projects::home::server(s);
+    let server_label = s
+        .kernel
+        .slots
+        .get(&crate::projects::HOME_STATE)
+        .servers
+        .iter()
+        .find(|v| v.key == key)
+        .map_or_else(|| crate::servers::registry::label_of(s, &key), |v| v.label.clone());
+    let server_btn = row()
+        .key("home-scope-server")
+        .role("button")
+        .label(format!("Server: {server_label}"))
+        .h(24.0)
+        .px(6.0)
+        .gap(5.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .radius(4.0)
+        .hover(p.hover)
+        .press(p.pressed)
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            tx.instant();
+            crate::projects::home::focus(s, &key);
+            picked(s, tx);
+        })
+        .child(icon(&ic::SERVER, 13.0).color(if selected.is_none() { p.icon } else { p.icon_muted }))
+        .child(text(server_label).key("name").font(UI_SMALL).color(if selected.is_none() { p.text } else { p.muted }).truncate());
+    let sep = text("/").key("home-scope-sep").font(UI_SMALL).color(p.faint).a11y_hidden();
+    let workspace = match selected {
+        Some(proj) => row()
+            .key("home-scope-workspace")
+            .h(24.0)
+            .px(6.0)
+            .gap(5.0)
+            .center_y()
+            .shrink()
+            .min_w(0.0)
+            .help(proj.directory.clone())
+            .child(crate::icons::badge(s, p, Some(proj), &proj.name))
+            .child(text(proj.name.clone()).key("name").font(UI_SMALL).color(p.text).truncate()),
+        None => row()
+            .key("home-scope-workspace")
+            .h(24.0)
+            .px(6.0)
+            .gap(5.0)
+            .center_y()
+            .shrink()
+            .min_w(0.0)
+            .child(icon(&ic::FOLDER, 13.0).color(p.icon_muted))
+            .child(text(t!("home.projects.all")).key("name").font(UI_SMALL).color(p.muted).truncate()),
+    };
+    row()
+        .key("home-scope-bar")
+        .w_full()
+        .h(24.0)
+        .px(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(server_btn)
+        .child(sep)
+        .child(workspace)
 }
 
 fn new_session_row(p: &Pal, key: &'static str, px: f32, icon_color: Color, label_color: Color, label_font: TextStyle) -> El {

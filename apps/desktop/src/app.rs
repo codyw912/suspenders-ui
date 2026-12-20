@@ -240,7 +240,7 @@ impl App {
         let home = dirs::home();
         App {
             kernel: crate::kernel::build(),
-            default_dir: arg("--directory").unwrap_or_else(|| home.clone()).into(),
+            default_dir: arg("--directory").unwrap_or_else(|| if servers::has_explicit_server() || servers::no_local_server_override() { String::new() } else { home.clone() }).into(),
             home: home.into(),
             sidebar_open: (!flag("--sidebar-closed")).into(),
             sidebar_w: view::SIDEBAR_W.into(),
